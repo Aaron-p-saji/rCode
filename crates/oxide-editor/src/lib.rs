@@ -8,5 +8,5 @@ pub mod piece_tree;
 pub mod position;
 
 pub use model::{ModelContentChange, TextEdit, TextModel, TextModelContentChangedEvent};
-pub use piece_tree::PieceTreeTextBuffer;
+pub use piece_tree::{PieceTreeBuilder, PieceTreeTextBuffer};
 pub use position::{EndOfLine, Position, Range, Selection};
