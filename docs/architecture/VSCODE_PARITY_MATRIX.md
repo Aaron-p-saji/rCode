@@ -26,8 +26,10 @@
 | `src/vs/editor/common/core/` & `cursor/` | `Position`, `Range`, `Selection`, `MultiCursorState`, `LanguageConfiguration` | `oxide-editor::{position,cursor,lang_config}` | Phase 0–1 | **Implemented (Phase 1)** |
 | `src/vs/editor/common/diff/` & `viewModel/` | `DecorationStore`, `FoldingModel`, soft-wrap `ViewModel`, Myers O(ND) diff | `oxide-editor::{decorations,folding,view_model,diff}` | Phase 1 | **Implemented (Phase 1)** |
 | `src/vs/editor/common/languages/` | Dual Tree-sitter scope map + TextMate `.tmLanguage.json` tokenizer & `ThemeScopeMatcher` | `oxide-editor::highlight` | Phase 1 | **Implemented (Phase 1)** |
-| `src/vs/workbench/api/common/extHost.protocol.ts` | `MainContext` & `ExtHostContext` RPC proxy shapes | `oxide-rpc::protocol` | Phase 0–3 | **Implemented (Core)** |
-| `src/vs/workbench/services/extensions/common/rpcProtocol.ts` | Framed RPC `MessageType`, request/cancel/reply mux | `oxide-rpc::framing` | Phase 0–3 | **Implemented (Core)** |
+| `src/vs/workbench/api/common/extHost.protocol.ts` | `MainContext` & `ExtHostContext` RPC proxy shapes + live `MainThread*` P0 bindings | `oxide-rpc::protocol`, `oxide-workbench::rpc_handlers` | Phase 0–3 | **Implemented (Phase 3)** |
+| `src/vs/workbench/services/extensions/common/rpcProtocol.ts` | Framed 13-byte binary `RpcPeer`, OS Named Pipe / UDS transports, request/cancel/reply mux | `oxide-rpc::{framing,transport}` | Phase 0–3 | **Implemented (Phase 3)** |
+| `src/vs/workbench/api/node/extHostExtensionService.ts` | Isolated JS Extension Host worker (`ProcessJsHostBackend`, watchdog) + `require('vscode')` P0 shim | `oxide-ext-host::{process_host,js_shim}` | Phase 3 | **Implemented (Phase 3)** |
+| `src/vs/workbench/contrib/languages/` & LSP client | Native Tier 1 LSP 3.17 JSON-RPC 2.0 client (`LspClient`, `LspManager`) + `DiagnosticStore`/`OutputChannelStore`/`StatusBarStore` | `oxide-workbench::{contrib::lsp,diagnostics,output}` | Phase 3 | **Implemented (Phase 3)** |
 | `src/vs/workbench/browser/layout.ts` | GPU Desktop Workbench shell (`desktop-ui`), QuickPick, Explorer, Notifications | `oxide-workbench::{layout,quick_open,explorer,notifications,ui}` | Phase 0–2 | **Implemented (Phase 2)** |
 | `src/vs/workbench/contrib/search/` | Native Ripgrep global search & Replace All (`grep-searcher` + `ignore`) | `oxide-workbench::contrib::search` | Phase 2 | **Implemented (Phase 2)** |
 | `src/vs/workbench/contrib/terminal/` + `ptyHost` | Isolated ConPTY/POSIX `PtyHostService` + `vt100` emulator | `oxide-workbench::contrib::terminal` | Phase 2 | **Implemented (Phase 2)** |
