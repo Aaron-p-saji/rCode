@@ -7,6 +7,7 @@ pub mod cursor;
 pub mod decorations;
 pub mod diff;
 pub mod folding;
+pub mod highlight;
 pub mod lang_config;
 pub mod model;
 pub mod piece_tree;
@@ -20,6 +21,11 @@ pub use decorations::{
 };
 pub use diff::{compute_inline_char_diff, compute_line_diff, DiffOp, LineDiffHunk};
 pub use folding::{compute_folding_ranges, FoldingModel, FoldingRange, FoldingRangeKind};
+pub use highlight::{
+    treesitter_capture_to_tm_scope, FontStyle, HighlighterRegistry, LineTokens, RuleStack,
+    TextMateGrammar, TextMateRule, TextMateTokenizer, ThemeScopeMatcher, ThemeTokenRule,
+    TokenSpan, TokenStyle, DEFAULT_LINE_TOKENIZE_BUDGET,
+};
 pub use lang_config::{
     strip_jsonc, AutoClosingPair, CommentRule, IndentationRule, LanguageConfiguration,
     USUAL_WORD_SEPARATORS,
