@@ -14,11 +14,12 @@
 //! - ZERO missing Unicode tofu boxes (`□`): 100% crisp vector `egui::Painter` icons.
 
 use crate::ui::extensions_view::ExtensionsMarketplaceState;
+use crate::ui::find_widget::FindReplaceWidget;
 use crate::ui::icons::{
     activity_bar_icon_button, file_type_badge, icon_button, inline_icon, paint_code_minimap,
     paint_codicon, window_control_button, Codicon,
 };
-use crate::ui::theme_bridge::{build_highlighted_layout_job, ResolvedUiPalette};
+use crate::ui::theme_bridge::{build_highlighted_layout_job_with_find, ResolvedUiPalette};
 use crate::{
     audit_workbench_accessibility, ActivityView, ChatTurnRecord, DebugSessionStatus, GitRepoStatus,
     LaunchConfiguration, NotificationSeverity, OxideWorkbench, PanelTab, QuickPickCategory,
@@ -61,6 +62,10 @@ pub struct OxideDesktopApp {
     word_wrap: bool,
     editor_font_size: f32,
     tab_size: u8,
+    find_widget: FindReplaceWidget,
+    pending_scroll_line: Option<u32>,
+    active_cursor_line: u32,
+    active_cursor_col: u32,
 
     // Explorer state
     creating_new_file: bool,
@@ -131,6 +136,10 @@ impl OxideDesktopApp {
             word_wrap: false,
             editor_font_size: 14.0,
             tab_size: 4,
+            find_widget: FindReplaceWidget::default(),
+            pending_scroll_line: None,
+            active_cursor_line: 1,
+            active_cursor_col: 1,
             creating_new_file: false,
             creating_new_folder: false,
             new_entry_name: String::new(),
@@ -688,6 +697,11 @@ impl OxideDesktopApp {
             cmd_s,
             cmd_shift_p,
             cmd_p,
+            cmd_f,
+            cmd_h,
+            f3_next,
+            f3_prev,
+            esc_pressed,
             cmd_b,
             cmd_alt_b,
             cmd_j,
@@ -710,6 +724,11 @@ impl OxideDesktopApp {
                 cmd && !shift && i.key_pressed(Key::S),
                 cmd && shift && i.key_pressed(Key::P),
                 cmd && !shift && i.key_pressed(Key::P),
+                cmd && !shift && !alt && i.key_pressed(Key::F),
+                cmd && !shift && !alt && i.key_pressed(Key::H),
+                !shift && i.key_pressed(Key::F3),
+                shift && i.key_pressed(Key::F3),
+                i.key_pressed(Key::Escape),
                 cmd && !shift && !alt && i.key_pressed(Key::B),
                 cmd && alt && i.key_pressed(Key::B),
                 cmd && !shift && i.key_pressed(Key::J),
@@ -726,6 +745,26 @@ impl OxideDesktopApp {
                 cmd && shift && i.key_pressed(Key::X),
             )
         });
+
+        if cmd_f && self.center_mode == ActiveCenterTab::File && self.active_editor_uri.is_some() {
+            self.find_widget.open_find();
+        }
+        if cmd_h && self.center_mode == ActiveCenterTab::File && self.active_editor_uri.is_some() {
+            self.find_widget.open_replace();
+        }
+        if self.find_widget.visible {
+            if f3_next {
+                if let Some(line) = self.find_widget.next_match() {
+                    self.pending_scroll_line = Some(line);
+                }
+            } else if f3_prev {
+                if let Some(line) = self.find_widget.prev_match() {
+                    self.pending_scroll_line = Some(line);
+                }
+            } else if esc_pressed {
+                self.find_widget.close();
+            }
+        }
 
         if cmd_s {
             if let Some(uri) = self.active_editor_uri.clone() {
@@ -978,6 +1017,20 @@ impl OxideDesktopApp {
                                     ui.close_menu();
                                 }
                                 ui.separator();
+                                if ui.button("Find   Ctrl+F").clicked() {
+                                    if self.active_editor_uri.is_some() {
+                                        self.center_mode = ActiveCenterTab::File;
+                                        self.find_widget.open_find();
+                                    }
+                                    ui.close_menu();
+                                }
+                                if ui.button("Replace   Ctrl+H").clicked() {
+                                    if self.active_editor_uri.is_some() {
+                                        self.center_mode = ActiveCenterTab::File;
+                                        self.find_widget.open_replace();
+                                    }
+                                    ui.close_menu();
+                                }
                                 if ui.button("Find in Files   Ctrl+Shift+F").clicked() {
                                     self.switch_activity(ActivityView::Search);
                                     ui.close_menu();
@@ -3783,6 +3836,26 @@ impl OxideDesktopApp {
                     .map(|bp| bp.line)
                     .collect();
 
+                let editor_top_right = pos2(ui.max_rect().max.x, ui.cursor().min.y);
+                let find_outcome = self.find_widget.render_overlay(
+                    ctx,
+                    editor_top_right,
+                    palette,
+                    &mut self.editor_buffer,
+                );
+                if find_outcome.text_modified {
+                    self.workbench
+                        .replace_document_text(&active_uri, &self.editor_buffer);
+                }
+                if let Some(line) = find_outcome.jump_to_line {
+                    self.pending_scroll_line = Some(line);
+                    self.active_cursor_line = line;
+                }
+
+                let (find_matches_slice, active_find_idx) =
+                    self.find_widget.active_highlight_ranges();
+                let find_matches_owned = find_matches_slice.to_vec();
+
                 let line_count = self.editor_buffer.lines().count().max(1);
                 let palette_copy = *palette;
                 let matcher_ref = matcher;
@@ -3790,6 +3863,7 @@ impl OxideDesktopApp {
                 let font_size = self.editor_font_size;
                 let show_minimap = self.show_minimap;
                 let word_wrap = self.word_wrap;
+                let scroll_target_line = self.pending_scroll_line.take();
                 let mut toggle_bp_line: Option<u32> = None;
 
                 ui.horizontal_top(|ui| {
@@ -3803,84 +3877,108 @@ impl OxideDesktopApp {
                         vec2(editor_area_w, ui.available_height()),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            ScrollArea::both()
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.horizontal_top(|ui| {
-                                        egui::Frame::new()
-                                            .fill(palette.gutter_bg)
-                                            .inner_margin(Margin::symmetric(6, 2))
-                                            .show(ui, |ui| {
-                                                ui.vertical(|ui| {
-                                                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                                                    for n in 1..=(line_count as u32) {
-                                                        let has_bp = active_bp_lines.contains(&n);
-                                                        let (gr, gresp) = ui.allocate_exact_size(
-                                                            vec2(46.0, font_size + 2.5),
-                                                            Sense::click(),
+                            let mut scroll = ScrollArea::both().auto_shrink([false, false]);
+                            if let Some(target_line) = scroll_target_line {
+                                let row_h = font_size + 2.5;
+                                let offset_y =
+                                    ((target_line.saturating_sub(4)) as f32 * row_h).max(0.0);
+                                scroll = scroll.vertical_scroll_offset(offset_y);
+                            }
+                            scroll.show(ui, |ui| {
+                                ui.horizontal_top(|ui| {
+                                    egui::Frame::new()
+                                        .fill(palette.gutter_bg)
+                                        .inner_margin(Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                                for n in 1..=(line_count as u32) {
+                                                    let has_bp = active_bp_lines.contains(&n);
+                                                    let is_cur = n == self.active_cursor_line;
+                                                    let (gr, gresp) = ui.allocate_exact_size(
+                                                        vec2(46.0, font_size + 2.5),
+                                                        Sense::click(),
+                                                    );
+                                                    if has_bp {
+                                                        ui.painter().circle_filled(
+                                                            pos2(gr.min.x + 6.0, gr.center().y),
+                                                            4.0,
+                                                            Color32::from_rgb(0xE5, 0x14, 0x00),
                                                         );
-                                                        if has_bp {
-                                                            ui.painter().circle_filled(
-                                                                pos2(gr.min.x + 6.0, gr.center().y),
-                                                                4.0,
-                                                                Color32::from_rgb(0xE5, 0x14, 0x00),
-                                                            );
-                                                        }
-                                                        ui.painter().text(
-                                                            pos2(gr.max.x - 4.0, gr.center().y),
-                                                            egui::Align2::RIGHT_CENTER,
-                                                            n.to_string(),
-                                                            FontId::monospace(font_size - 1.0),
-                                                            palette.muted_fg,
-                                                        );
-                                                        if gresp
-                                                            .on_hover_text(
-                                                                "Click to toggle Breakpoint",
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            toggle_bp_line = Some(n);
-                                                        }
                                                     }
-                                                });
+                                                    ui.painter().text(
+                                                        pos2(gr.max.x - 4.0, gr.center().y),
+                                                        egui::Align2::RIGHT_CENTER,
+                                                        n.to_string(),
+                                                        FontId::monospace(font_size - 1.0),
+                                                        if is_cur {
+                                                            palette.line_number_active_fg
+                                                        } else {
+                                                            palette.line_number_fg
+                                                        },
+                                                    );
+                                                    if gresp
+                                                        .on_hover_text("Click to toggle Breakpoint")
+                                                        .clicked()
+                                                    {
+                                                        toggle_bp_line = Some(n);
+                                                    }
+                                                }
                                             });
-                                        ui.add_space(6.0);
+                                        });
+                                    ui.add_space(6.0);
 
-                                        let mut layouter =
-                                            |ui: &egui::Ui, text: &str, wrap_width: f32| {
-                                                let w = if word_wrap {
-                                                    wrap_width
-                                                } else {
-                                                    f32::INFINITY
-                                                };
-                                                let job = build_highlighted_layout_job(
-                                                    text,
-                                                    w,
-                                                    font_size,
-                                                    &palette_copy,
-                                                    tok_ref,
-                                                    matcher_ref,
-                                                );
-                                                ui.fonts(|f| f.layout_job(job))
-                                            };
-
-                                        let resp = ui.add_sized(
-                                            ui.available_size(),
-                                            egui::TextEdit::multiline(&mut self.editor_buffer)
-                                                .frame(false)
-                                                .font(egui::TextStyle::Monospace)
-                                                .code_editor()
-                                                .lock_focus(true)
-                                                .layouter(&mut layouter),
-                                        );
-                                        if resp.changed() {
-                                            self.workbench.replace_document_text(
-                                                &active_uri,
-                                                &self.editor_buffer,
+                                    let mut layouter =
+                                        |ui: &egui::Ui, text: &str, wrap_width: f32| {
+                                            let w =
+                                                if word_wrap { wrap_width } else { f32::INFINITY };
+                                            let job = build_highlighted_layout_job_with_find(
+                                                text,
+                                                w,
+                                                font_size,
+                                                &palette_copy,
+                                                tok_ref,
+                                                matcher_ref,
+                                                &find_matches_owned,
+                                                active_find_idx,
                                             );
+                                            ui.fonts(|f| f.layout_job(job))
+                                        };
+
+                                    let output = egui::TextEdit::multiline(&mut self.editor_buffer)
+                                        .frame(false)
+                                        .font(egui::TextStyle::Monospace)
+                                        .code_editor()
+                                        .lock_focus(true)
+                                        .layouter(&mut layouter)
+                                        .desired_width(f32::INFINITY)
+                                        .show(ui);
+                                    if let Some(crange) = output.cursor_range {
+                                        let char_idx = crange.primary.ccursor.index;
+                                        let mut line = 1u32;
+                                        let mut col = 1u32;
+                                        for (i, ch) in self.editor_buffer.chars().enumerate() {
+                                            if i >= char_idx {
+                                                break;
+                                            }
+                                            if ch == '\n' {
+                                                line += 1;
+                                                col = 1;
+                                            } else {
+                                                col += 1;
+                                            }
                                         }
-                                    });
+                                        self.active_cursor_line = line;
+                                        self.active_cursor_col = col;
+                                    }
+                                    if output.response.changed() {
+                                        self.workbench.replace_document_text(
+                                            &active_uri,
+                                            &self.editor_buffer,
+                                        );
+                                    }
                                 });
+                            });
                         },
                     );
 

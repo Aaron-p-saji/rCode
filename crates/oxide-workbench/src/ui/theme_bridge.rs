@@ -344,14 +344,87 @@ pub fn build_highlighted_layout_job(
     tokenizer: Option<&TextMateTokenizer>,
     matcher: &ThemeScopeMatcher,
 ) -> LayoutJob {
+    build_highlighted_layout_job_with_find(
+        text,
+        wrap_width,
+        font_size,
+        palette,
+        tokenizer,
+        matcher,
+        &[],
+        None,
+    )
+}
+
+/// Builds a syntax-highlighted [`LayoutJob`] that also overlays VS Code `editor.findMatchBackground`
+/// highlights onto every active Find & Replace match span.
+#[allow(clippy::too_many_arguments)]
+pub fn build_highlighted_layout_job_with_find(
+    text: &str,
+    wrap_width: f32,
+    font_size: f32,
+    palette: &ResolvedUiPalette,
+    tokenizer: Option<&TextMateTokenizer>,
+    matcher: &ThemeScopeMatcher,
+    find_matches: &[crate::ui::find_widget::FindMatch],
+    active_find_index: Option<usize>,
+) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap_width;
     let font_id = FontId::monospace(font_size);
 
+    let append_with_find =
+        |job: &mut LayoutJob, slice: &str, slice_doc_start: usize, base_fmt: TextFormat| {
+            if find_matches.is_empty() || slice.is_empty() {
+                job.append(slice, 0.0, base_fmt);
+                return;
+            }
+            let slice_doc_end = slice_doc_start + slice.len();
+            let mut cursor = slice_doc_start;
+            let start_idx = find_matches.partition_point(|m| m.end <= slice_doc_start);
+            for (offset, m) in find_matches[start_idx..].iter().enumerate() {
+                if m.start >= slice_doc_end {
+                    break;
+                }
+                let match_idx = start_idx + offset;
+                let ov_start = m.start.max(cursor);
+                let ov_end = m.end.min(slice_doc_end);
+                if ov_start > cursor {
+                    let rel_s = cursor - slice_doc_start;
+                    let rel_e = ov_start - slice_doc_start;
+                    if slice.is_char_boundary(rel_s) && slice.is_char_boundary(rel_e) {
+                        job.append(&slice[rel_s..rel_e], 0.0, base_fmt.clone());
+                    }
+                }
+                if ov_end > ov_start {
+                    let rel_s = ov_start - slice_doc_start;
+                    let rel_e = ov_end - slice_doc_start;
+                    if slice.is_char_boundary(rel_s) && slice.is_char_boundary(rel_e) {
+                        let mut hi_fmt = base_fmt.clone();
+                        let is_current = active_find_index == Some(match_idx);
+                        hi_fmt.background = if is_current {
+                            palette.find_match_bg
+                        } else {
+                            palette.find_match_bg.gamma_multiply(0.55)
+                        };
+                        job.append(&slice[rel_s..rel_e], 0.0, hi_fmt);
+                    }
+                }
+                cursor = ov_end;
+            }
+            if cursor < slice_doc_end {
+                let rel_s = cursor - slice_doc_start;
+                if slice.is_char_boundary(rel_s) {
+                    job.append(&slice[rel_s..], 0.0, base_fmt);
+                }
+            }
+        };
+
     let Some(tok) = tokenizer else {
-        job.append(
+        append_with_find(
+            &mut job,
             text,
-            0.0,
+            0,
             TextFormat {
                 font_id,
                 color: palette.editor_fg,
@@ -363,15 +436,17 @@ pub fn build_highlighted_layout_job(
 
     let mut state = RuleStack::default();
     let lines: Vec<&str> = text.split('\n').collect();
+    let mut doc_offset = 0usize;
     for (idx, raw_line) in lines.iter().enumerate() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let (tokens, next_state) = tok.tokenize_line(idx as u32, line, &state);
         state = next_state;
 
         if tokens.spans.is_empty() {
-            job.append(
+            append_with_find(
+                &mut job,
                 line,
-                0.0,
+                doc_offset,
                 TextFormat {
                     font_id: font_id.clone(),
                     color: palette.editor_fg,
@@ -385,9 +460,10 @@ pub fn build_highlighted_layout_job(
                 let end_b = utf16_col_to_byte(line, span.end_col_utf16);
                 if span.start_col_utf16 > cursor_u16 {
                     let gap_s = utf16_col_to_byte(line, cursor_u16);
-                    job.append(
+                    append_with_find(
+                        &mut job,
                         &line[gap_s..start_b],
-                        0.0,
+                        doc_offset + gap_s,
                         TextFormat {
                             font_id: font_id.clone(),
                             color: palette.editor_fg,
@@ -402,9 +478,10 @@ pub fn build_highlighted_layout_job(
                     .and_then(parse_hex_color)
                     .unwrap_or_else(|| default_scope_color(&span.scopes, palette));
 
-                job.append(
+                append_with_find(
+                    &mut job,
                     &line[start_b..end_b],
-                    0.0,
+                    doc_offset + start_b,
                     TextFormat {
                         font_id: font_id.clone(),
                         color,
@@ -421,9 +498,10 @@ pub fn build_highlighted_layout_job(
             }
             let tail_b = utf16_col_to_byte(line, cursor_u16);
             if tail_b < line.len() {
-                job.append(
+                append_with_find(
+                    &mut job,
                     &line[tail_b..],
-                    0.0,
+                    doc_offset + tail_b,
                     TextFormat {
                         font_id: font_id.clone(),
                         color: palette.editor_fg,
@@ -433,6 +511,7 @@ pub fn build_highlighted_layout_job(
             }
         }
 
+        doc_offset += raw_line.len();
         if idx + 1 < lines.len() {
             job.append(
                 "\n",
@@ -443,6 +522,7 @@ pub fn build_highlighted_layout_job(
                     ..Default::default()
                 },
             );
+            doc_offset += 1;
         }
     }
 
