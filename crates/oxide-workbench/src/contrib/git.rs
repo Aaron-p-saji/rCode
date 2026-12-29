@@ -167,7 +167,10 @@ impl GitScmService {
     }
 
     pub fn unstage_file(&self, rel_path: &str) -> Result<(), GitError> {
-        if self.run_git(&["restore", "--staged", "--", rel_path]).is_err() {
+        if self
+            .run_git(&["restore", "--staged", "--", rel_path])
+            .is_err()
+        {
             // Fallback for unborn HEAD repositories.
             self.run_git(&["rm", "--cached", "--", rel_path])?;
         }

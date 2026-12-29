@@ -68,10 +68,7 @@ impl OxideWorkbench {
         Self::with_storage(initial_trust, Arc::new(StorageService::in_memory()))
     }
 
-    pub fn with_storage(
-        initial_trust: WorkspaceTrustState,
-        storage: Arc<StorageService>,
-    ) -> Self {
+    pub fn with_storage(initial_trust: WorkspaceTrustState, storage: Arc<StorageService>) -> Self {
         let services = Arc::new(ServiceRegistry::new());
         let commands = Arc::new(CommandRegistry::new());
         let config = Arc::new(ConfigurationService::new());
@@ -133,9 +130,9 @@ impl OxideWorkbench {
         if let Ok(mut git) = self.git.write() {
             *git = GitScmService::discover(&canonical);
         }
-        if let Ok(Some(saved_theme)) =
-            self.storage
-                .get(StorageScope::Global, ACTIVE_THEME_STORAGE_KEY)
+        if let Ok(Some(saved_theme)) = self
+            .storage
+            .get(StorageScope::Global, ACTIVE_THEME_STORAGE_KEY)
         {
             if let Ok(mut themes) = self.themes.write() {
                 themes.set_active(&saved_theme);

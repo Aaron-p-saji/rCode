@@ -116,7 +116,12 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
             }
             if ci > 0 {
                 let prev = c_orig[ci - 1];
-                if prev == '/' || prev == '\\' || prev == '_' || prev == '-' || prev == ' ' || prev == '.'
+                if prev == '/'
+                    || prev == '\\'
+                    || prev == '_'
+                    || prev == '-'
+                    || prev == ' '
+                    || prev == '.'
                     || (prev.is_ascii_lowercase() && c_orig[ci].is_ascii_uppercase())
                 {
                     score += 14;

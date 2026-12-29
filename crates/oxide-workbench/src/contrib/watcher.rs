@@ -216,9 +216,6 @@ mod tests {
             Path::new("/repo/target/debug/oxide.exe"),
             &excludes
         ));
-        assert!(!is_excluded_path(
-            Path::new("/repo/src/main.rs"),
-            &excludes
-        ));
+        assert!(!is_excluded_path(Path::new("/repo/src/main.rs"), &excludes));
     }
 }
