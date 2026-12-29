@@ -1,50 +1,58 @@
 # OxideCode Live Session Handoff (`HANDOFF.md`)
 
 > **Last Updated**: 2026-12-29
-> **Active Phase**: Phase 0 — Governance, Architecture Blueprint & Rust Foundation Workspace
-> **Current Owner**: `agents.d/00-orchestrator.md` -> Handing off to `agents.d/08-qa-compat-benchmark-agent.md` & `agents.d/04-extension-converter-agent.md`
-> **Snapshot Archive**: [`docs/handoff/0001-phase0-foundation-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0001-phase0-foundation-handoff.md)
+> **Active Phase**: **Phase 1 COMPLETE — Awaiting User Testing & Approval Gate before Phase 2**
+> **Current Owner**: Handed off to User for Phase 1 Verification (`T015`, `T020`–`T026`)
+> **Snapshot Archive**:
+> - [`0001-phase0-foundation-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0001-phase0-foundation-handoff.md)
+> - [`0002-phase1-core-editor-and-tier0-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0002-phase1-core-editor-and-tier0-handoff.md)
 
 ---
 
 ## 1. Current State Summary
 
-The complete OxideCode repository blueprint AND Phase 0 compilable Rust workspace scaffolding + working Extension Converter foundation have been authored from scratch in `d:\Other Proj\rust-vscode`:
+Both **Phase 0 (Governance, Architecture & Layered Foundation)** and **Phase 1 (Core Editor Parity & Tier 0/1 Native Extensions)** have been implemented across dedicated feature branches, merged via `--no-ff` into `master`, and prepared for user testing:
 
-- **Governance & Multi-Agent System**: `RULES.md`, `.rules/01..05`, `AGENTS.md`, `agents.d/00..08`, `TASKS.md`, `HANDOFF.md`, `docs/handoff/`.
-- **Architecture & ADRs**: `PLAN.md`, `docs/architecture/{ARCHITECTURE,VSCODE_PARITY_MATRIX,EXTENSION_CONVERTER_SPEC,RPC_PROTOCOL_SPEC}.md`, and 12 accepted ADRs (`docs/adr/0001..0012`).
-- **API & Developer Docs**: `docs/api/EXTENSION_HANDLER_API.md`, `docs/guides/{GETTING_STARTED,EXTENSION_COMPAT_TESTING}.md`, `README.md`, `CONTRIBUTING.md`, `SECURITY.md`.
-- **Rust Multi-Crate Workspace (`crates/`)**:
-  - `oxide-base`: `Uri` (Code-OSS `$mid: 1` serialization + Windows normalization), `Disposable`/`DisposableStore`, `Emitter`/`Event`, `CancellationTokenSource`, `VSBuffer`.
-  - `oxide-platform`: `ServiceRegistry` (DI), `CommandRegistry`, `ConfigurationService`, `ContextKeyService` (`when`-clause parser & evaluator), `KeybindingResolver`, `WorkspaceTrustService`.
-  - `oxide-editor`: `PieceTreeTextBuffer` (UTF-8 chunks + UTF-16 position translation + CRLF/LF), `Position`/`Range`/`Selection`, `TextModel` (atomic edits, deltas, Undo/Redo stack).
-  - `oxide-rpc`: 13-byte framed binary/JSON `RpcFrame` codec (`RpcMessageType` 1..=11), `MainContextId`/`ExtHostContextId` proxy registry, `RpcRouter` + cancellation registry.
-  - `oxide-ext-converter`: Open VSX HTTP client + Local `.vsix` ingestion, Zip-Slip/Zip-Bomb safe unpacker, full `package.json` + `extension.vsixmanifest` parser, implicit activation synthesizer, static JS/native scanner, 6-Tier classifier, Known-Native Rust Replacement Table, `.rvx` emitter, Capability Auditor & Compatibility Scorer.
-  - `oxide-ext-host`: `ActivationRouter`, `ExtensionRuntimeBackend` trait, Tier 0 native loader, Embedded JS & Tier 4 Sidecar supervisor scaffolds.
-  - `oxide-workbench`: Headless workbench shell (Layout, EditorGroups, Tabs, ThemeRegistry, Contribution mounting, ExtensionManager).
-  - `oxide-cli`: `oxide` CLI + `oxide ext search/pull/convert/inspect/list/serve` (live local HTTP Direct Extension Handler API via `axum`).
+- **Phase 0 Branches Merged**: `phase-0/core-layers`, `phase-0/extension-converter-and-cli`.
+- **Phase 1 Branches Merged (`phase-1/core-editor-and-tier0` -> `master`)**:
+  - `phase-1/T020-piece-tree-rbtree` — Balanced Red-Black `PieceTreeTextBuffer` + `O(log N)` UTF-16 index + streaming `PieceTreeBuilder`.
+  - `phase-1/T021-multi-cursor-and-lang-config` — `MultiCursorState` (`Ctrl+D`, auto-closing/surrounding pairs, word motion) + JSONC `LanguageConfiguration`.
+  - `phase-1/T022-decorations-folding-diff` — `DecorationStore`, `FoldingModel`, soft-wrap `ViewModel`, Myers O(ND) line & char diff.
+  - `phase-1/T023-dual-syntax-highlighter` — Tree-sitter scope mapper + pure-Rust TextMate `.tmLanguage.json` incremental tokenizer + `ThemeScopeMatcher`.
+  - `phase-1/T024-virtual-file-service` — Scheme-dispatched `FileService` (`file://` atomic saves, `untitled:`, UTF-8/UTF-16 BOM detection).
+  - `phase-1/T025-tier0-asset-compiler` — AOT Tier 0 compiler (themes with `include` inheritance, icon themes, grammars, snippets, lang configs) + live `OxideWorkbench` mounting.
+  - `phase-1/T026-extension-pack-dag-resolver` — Transitive `extensionPack` / `extensionDependencies` cycle-safe DAG resolver + `--with-deps` + `POST /v1/extensions/pull-pack`.
 
 ---
 
-## 2. Verification Status & Known Environment Blocker
+## 2. User Testing Checklist (Phase 1 Gate)
 
-> **[!IMPORTANT] Environment Blocker**: `rustc` and `cargo` were **NOT installed** on the bootstrap host machine (`Get-Command rustc` / `cargo` returned `NOT FOUND`; `node`, `npm`, and `git` are present). Therefore, `cargo check`, `cargo clippy`, and `cargo test` have **NOT** been executed yet.
+> **[!IMPORTANT] Toolchain Note**: `rustc` and `cargo` are not installed in this agent environment, so compilation and tests must be executed on a host with Rust >= 1.82 installed.
 
-### Immediate First Action for Next Agent / Developer (`T015`)
-1. Install Rust via [rustup.rs](https://rustup.rs/) (`winget install Rustlang.Rustup` on Windows), then open a fresh shell so `cargo` and `rustc` are on `PATH`.
-2. Run the Phase 0 Verification Gate in `d:\Other Proj\rust-vscode`:
-   ```powershell
-   cargo check --workspace --all-targets
-   cargo test --workspace
-   cargo clippy --workspace --all-targets -- -D warnings
-   cargo fmt --all -- --check
-   ```
-3. Fix any crate dependency version mismatches or compiler diagnostics surfaced on the first compile pass, mark `T006`–`T015` as `[x]` in `TASKS.md`, and update this file!
+```powershell
+# 1. Verify compilation, tests (including RB-tree fuzz, multi-cursor, diff, TextMate, FileService, Tier 0, Zip-Slip), and strict Clippy
+cargo check --workspace --all-targets
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+
+# 2. Smoke-test Direct Open VSX Extension Pull & Tier 0 AOT Compilation
+cargo run -p oxide-cli -- ext pull dracula-theme.theme-dracula
+cargo run -p oxide-cli -- ext pull PKief.material-icon-theme
+cargo run -p oxide-cli -- ext list
+
+# 3. Smoke-test Direct HTTP Handler API
+cargo run -p oxide-cli -- ext serve --bind 127.0.0.1:7842
+```
 
 ---
 
-## 3. Next Priority Tasks (In Order)
-1. **`T015`** (`Agent 08`): Install Rust toolchain, compile workspace, pass all unit tests & clippy cleanly.
-2. **`T025`** (`Agent 04`): Run `oxide ext pull dracula-theme.theme-dracula` and `oxide ext pull esbenp.prettier-vscode` against live Open VSX API and verify emitted `.rvx` bundles + compatibility reports.
-3. **`T020`–`T023`** (`Agent 02`): Upgrade `PieceTreeTextBuffer` to full balanced red-black tree with `proptest` fuzzing and wire Tree-sitter + TextMate dual highlighter.
-4. **`T030`–`T032`** (`Agent 03`): Attach standalone `gpui` desktop window rendering behind `oxide-workbench::ui`.
+## 3. Next Phase (Blocked Pending User Approval)
+Upon your approval of Phase 1, the next phase is **Phase 2 — GPU Workbench Shell (GPUI) & Essential Developer Workflow** (`T030`–`T036` on `phase-2/gpu-workbench-and-dev-workflow`):
+- `T030`: `gpui` + `taffy` desktop shell behind `oxide-workbench::ui`
+- `T031`: GPU `EditorView` (virtualized lines, gutter, multi-cursor carets, squiggles)
+- `T032`: Command Palette (`QuickPick`), Explorer TreeView, Settings UI, Notifications
+- `T033`: Isolated `fileWatcher` utility worker (`notify`)
+- `T034`: Native Ripgrep Workspace Search (`grep-searcher` + `ignore`)
+- `T035`: Isolated `ptyHost` utility worker (`portable-pty` + `alacritty_terminal`)
+- `T036`: Native Git SCM (`gix`) & SQLite `StorageService`

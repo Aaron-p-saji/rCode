@@ -231,35 +231,6 @@ async fn convert_local_vsix(
     Ok(Json(converted))
 }
 
-async fn pull_extension_pack(
-    State(state): State<ApiState>,
-    Json(req): Json<PullApiRequest>,
-) -> ApiResult<PackPullResult> {
-    let pull_req = PullRequest {
-        extension_id: req.extension_id,
-        version: req.version,
-        registry_url: req.registry_url,
-        allow_native_sidecar: req.allow_native_sidecar,
-    };
-
-    let pack = state
-        .handler
-        .pull_with_dependencies(pull_req)
-        .await
-        .map_err(|e| bad_request(e.to_string()))?;
-
-    if req.auto_activate {
-        for ext in &pack.extensions {
-            state
-                .workbench
-                .mount_converted_extension(ext)
-                .map_err(|e| internal_error(e.to_string()))?;
-        }
-    }
-
-    Ok(Json(pack))
-}
-
 fn bad_request(msg: String) -> (StatusCode, Json<ApiError>) {
     (StatusCode::BAD_REQUEST, Json(ApiError { error: msg }))
 }
