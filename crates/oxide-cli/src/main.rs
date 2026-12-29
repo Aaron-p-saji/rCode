@@ -5,10 +5,10 @@ mod server;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use oxide_base::Uri;
+use oxide_base::{CancellationToken, Uri};
 use oxide_ext_converter::{ConverterConfig, ExtensionHandler, PullRequest, DEFAULT_OPEN_VSX_URL};
 use oxide_platform::{StorageService, WorkspaceTrustState};
-use oxide_workbench::{FileWatcherService, OxideWorkbench, WatcherConfig};
+use oxide_workbench::{bind_main_thread_rpc, FileWatcherService, OxideWorkbench, WatcherConfig};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -89,6 +89,14 @@ enum ExtCommands {
     },
     /// Show detailed compatibility & capability audit report for an installed extension
     Inspect { extension_id: String },
+    /// Activate an installed .rvx extension inside the isolated Extension Host and inspect live Workbench RPC effects
+    Activate {
+        /// Canonical VS Code extension ID (e.g. usernamehw.errorlens)
+        extension_id: String,
+        /// Optional extension command ID to invoke immediately after activation
+        #[arg(long)]
+        command: Option<String>,
+    },
     /// Start the local Direct HTTP Extension Handler API server (127.0.0.1:7842)
     Serve {
         #[arg(long, default_value = "127.0.0.1:7842")]
@@ -121,6 +129,7 @@ async fn main() -> Result<()> {
         WorkspaceTrustState::Trusted,
         storage,
     ));
+    bind_main_thread_rpc(&workbench);
 
     // Auto-mount any previously converted .rvx extensions at startup.
     for ext in handler.list_installed()? {
@@ -237,6 +246,70 @@ async fn main() -> Result<()> {
                 Some(ext) => println!("{}", serde_json::to_string_pretty(&ext)?),
                 None => anyhow::bail!("Extension '{extension_id}' is not installed"),
             },
+            ExtCommands::Activate {
+                extension_id,
+                command,
+            } => {
+                workbench
+                    .ext_host
+                    .activate_extension(&extension_id, "*")
+                    .await?;
+                let command_result = if let Some(cmd_id) = command.as_deref() {
+                    Some(
+                        workbench
+                            .ext_host
+                            .execute_extension_command(cmd_id, vec![], CancellationToken::none())
+                            .await?,
+                    )
+                } else {
+                    None
+                };
+                // Give fire-and-forget MainThread RPC notifications a short window to settle.
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+                let registered_commands: Vec<String> = workbench
+                    .ext_commands
+                    .read()
+                    .map(|c| {
+                        let mut v: Vec<String> = c.iter().cloned().collect();
+                        v.sort();
+                        v
+                    })
+                    .unwrap_or_default();
+                let status_bar_items = workbench
+                    .status_bar
+                    .read()
+                    .map(|s| s.list())
+                    .unwrap_or_default();
+                let output_channels = workbench
+                    .output_channels
+                    .read()
+                    .map(|o| o.channel_names())
+                    .unwrap_or_default();
+                let (errors, warnings) = workbench
+                    .diagnostics
+                    .read()
+                    .map(|d| d.counts())
+                    .unwrap_or((0, 0));
+                let notifications: Vec<String> = workbench
+                    .notifications
+                    .read()
+                    .map(|n| n.active().iter().map(|i| i.message.clone()).collect())
+                    .unwrap_or_default();
+
+                let summary = serde_json::json!({
+                    "extensionId": extension_id,
+                    "state": "Active",
+                    "commandResult": command_result,
+                    "registeredCommands": registered_commands,
+                    "statusBarItems": status_bar_items,
+                    "outputChannels": output_channels,
+                    "diagnostics": { "errors": errors, "warnings": warnings },
+                    "notifications": notifications,
+                });
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+                workbench.ext_host.js_host().shutdown().await;
+            }
             ExtCommands::Serve { bind } => {
                 server::serve_handler_api(bind, handler, workbench).await?;
             }
