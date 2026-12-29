@@ -1,9 +1,10 @@
 //! Top-level [`OxideWorkbench`] coordinator wiring Platform, Editor, RPC, Converter, and Host.
 
 use crate::{
-    ColorTheme, DiagnosticStore, ExplorerTreeModel, GitScmService, LanguageFeatureRegistry,
-    LspManager, NotificationCenter, OutputChannelStore, PtyHostService, QuickPickModel,
-    StatusBarStore, ThemeRegistry, WorkbenchLayout,
+    ColorTheme, CommentThreadStore, DebugManager, DiagnosticStore, ExplorerTreeModel,
+    GitScmService, LanguageFeatureRegistry, LspManager, NotificationCenter, OutputChannelStore,
+    PtyHostService, QuickPickModel, ScmProviderStore, StatusBarStore, TaskService,
+    TestControllerStore, ThemeRegistry, WorkbenchLayout,
 };
 use oxide_base::Uri;
 use oxide_editor::{
@@ -15,9 +16,9 @@ use oxide_ext_converter::{
 };
 use oxide_ext_host::{ExtensionHostError, ExtensionHostSupervisor};
 use oxide_platform::{
-    CommandRegistry, ConfigScope, ConfigurationService, ContextKeyService, FileService,
-    KeybindingEntry, KeybindingResolver, ServiceRegistry, StorageScope, StorageService,
-    WorkspaceTrustService, WorkspaceTrustState,
+    AuthenticationService, CommandRegistry, ConfigScope, ConfigurationService, ContextKeyService,
+    FileService, KeybindingEntry, KeybindingResolver, SecretStorageService, ServiceRegistry,
+    StorageScope, StorageService, WorkspaceTrustService, WorkspaceTrustState,
 };
 use oxide_rpc::RpcRouter;
 use std::collections::{HashMap, HashSet};
@@ -46,6 +47,8 @@ pub struct OxideWorkbench {
     pub keybindings: Arc<KeybindingResolver>,
     pub files: Arc<FileService>,
     pub storage: Arc<StorageService>,
+    pub secrets: Arc<SecretStorageService>,
+    pub auth: Arc<AuthenticationService>,
     pub pty: Arc<PtyHostService>,
     pub trust: Arc<WorkspaceTrustService>,
     pub rpc_router: Arc<RpcRouter>,
@@ -67,6 +70,11 @@ pub struct OxideWorkbench {
     pub language_features: RwLock<LanguageFeatureRegistry>,
     pub ext_commands: RwLock<HashSet<String>>,
     pub lsp: Arc<LspManager>,
+    pub debug: Arc<DebugManager>,
+    pub tasks: Arc<TaskService>,
+    pub scm_providers: RwLock<ScmProviderStore>,
+    pub testing: RwLock<TestControllerStore>,
+    pub comments: RwLock<CommentThreadStore>,
     models: RwLock<HashMap<Uri, TextModel>>,
 }
 
@@ -76,12 +84,30 @@ impl OxideWorkbench {
     }
 
     pub fn with_storage(initial_trust: WorkspaceTrustState, storage: Arc<StorageService>) -> Self {
+        let secrets = SecretStorageService::in_memory()
+            .map(Arc::new)
+            .unwrap_or_else(|_| {
+                let tmp = std::env::temp_dir().join("oxide-fallback-secrets");
+                Arc::new(
+                    SecretStorageService::open(&tmp.join("s.redb"), &tmp.join("s.key"))
+                        .unwrap_or_else(|_| unreachable!("in_memory secret store cannot fail")),
+                )
+            });
+        Self::with_storage_and_secrets(initial_trust, storage, secrets)
+    }
+
+    pub fn with_storage_and_secrets(
+        initial_trust: WorkspaceTrustState,
+        storage: Arc<StorageService>,
+        secrets: Arc<SecretStorageService>,
+    ) -> Self {
         let services = Arc::new(ServiceRegistry::new());
         let commands = Arc::new(CommandRegistry::new());
         let config = Arc::new(ConfigurationService::new());
         let context_keys = Arc::new(ContextKeyService::new());
         let keybindings = Arc::new(KeybindingResolver::new());
         let files = Arc::new(FileService::new());
+        let auth = Arc::new(AuthenticationService::new(Some(Arc::clone(&secrets))));
         let pty = Arc::new(PtyHostService::new());
         let trust = Arc::new(WorkspaceTrustService::new(initial_trust));
         let rpc_router = Arc::new(RpcRouter::new());
@@ -96,6 +122,8 @@ impl OxideWorkbench {
         services.register(Arc::clone(&keybindings));
         services.register(Arc::clone(&files));
         services.register(Arc::clone(&storage));
+        services.register(Arc::clone(&secrets));
+        services.register(Arc::clone(&auth));
         services.register(Arc::clone(&trust));
 
         Self {
@@ -106,6 +134,8 @@ impl OxideWorkbench {
             keybindings,
             files,
             storage,
+            secrets,
+            auth,
             pty,
             trust,
             rpc_router,
@@ -127,6 +157,11 @@ impl OxideWorkbench {
             language_features: RwLock::new(LanguageFeatureRegistry::default()),
             ext_commands: RwLock::new(HashSet::new()),
             lsp: Arc::new(LspManager::with_builtin_presets()),
+            debug: Arc::new(DebugManager::with_builtin_adapters()),
+            tasks: Arc::new(TaskService::new()),
+            scm_providers: RwLock::new(ScmProviderStore::default()),
+            testing: RwLock::new(TestControllerStore::default()),
+            comments: RwLock::new(CommentThreadStore::default()),
             models: RwLock::new(HashMap::new()),
         }
     }
@@ -143,6 +178,7 @@ impl OxideWorkbench {
         if let Ok(mut git) = self.git.write() {
             *git = GitScmService::discover(&canonical);
         }
+        self.tasks.detect_workspace_tasks(&canonical);
         if let Ok(Some(saved_theme)) = self
             .storage
             .get(StorageScope::Global, ACTIVE_THEME_STORAGE_KEY)

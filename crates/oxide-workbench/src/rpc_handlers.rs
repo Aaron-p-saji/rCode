@@ -4,11 +4,13 @@
 //! directly into live [`OxideWorkbench`] state using `Weak<OxideWorkbench>` (zero Arc cycles).
 
 use crate::{
-    LanguageFeatureKind, NotificationSeverity, OxideWorkbench, StatusBarEntry, WorkspaceDiagnostic,
+    CommentThreadRecord, LanguageFeatureKind, LaunchConfiguration, NotificationSeverity,
+    OxideWorkbench, ReviewComment, SearchQuery, StatusBarEntry, TestRunState, WorkspaceDiagnostic,
+    WorkspaceSearchService,
 };
 use oxide_base::Uri;
 use oxide_editor::{DiagnosticSeverity, Position, Range, TextEdit};
-use oxide_platform::ConfigScope;
+use oxide_platform::{AuthenticationProviderInfo, ConfigScope};
 use oxide_rpc::{MainContextId, RpcErrorBody};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -369,6 +371,593 @@ pub fn bind_main_thread_rpc(workbench: &Arc<OxideWorkbench>) {
         MainContextId::MainThreadTreeViews as u16,
         Arc::new(|_m, _a, _t| Box::pin(async { Ok(Value::Null) })),
     );
+
+    // 10. MainThreadSecretState -> SecretStorageService (T050 keytar + T052 context.secrets)
+    {
+        let wb = Weak::clone(&weak);
+        router.register_proxy(
+            MainContextId::MainThreadSecretState as u16,
+            Arc::new(move |method, args, _tok| {
+                let wb = Weak::clone(&wb);
+                Box::pin(async move {
+                    let Some(wb) = wb.upgrade() else {
+                        return Ok(Value::Null);
+                    };
+                    let ns = args.first().and_then(Value::as_str).unwrap_or("default");
+                    let key = args.get(1).and_then(Value::as_str).unwrap_or("");
+                    match method.as_str() {
+                        "$getPassword" => {
+                            let val = wb.secrets.get(ns, key).map_err(secret_rpc_err)?;
+                            Ok(val.map(Value::String).unwrap_or(Value::Null))
+                        }
+                        "$setPassword" => {
+                            let secret = args.get(2).and_then(Value::as_str).unwrap_or("");
+                            wb.secrets.store(ns, key, secret).map_err(secret_rpc_err)?;
+                            Ok(Value::Null)
+                        }
+                        "$deletePassword" => {
+                            let removed = wb.secrets.delete(ns, key).map_err(secret_rpc_err)?;
+                            Ok(json!(removed))
+                        }
+                        "$findCredentials" => {
+                            let creds = wb.secrets.list_namespace(ns).map_err(secret_rpc_err)?;
+                            let out: Vec<Value> = creds
+                                .into_iter()
+                                .map(|(account, password)| json!({ "account": account, "password": password }))
+                                .collect();
+                            Ok(Value::Array(out))
+                        }
+                        _ => Ok(Value::Null),
+                    }
+                })
+            }),
+        );
+    }
+
+    // 11. MainThreadAuthentication -> AuthenticationService (T052)
+    {
+        let wb = Weak::clone(&weak);
+        router.register_proxy(
+            MainContextId::MainThreadAuthentication as u16,
+            Arc::new(move |method, args, _tok| {
+                let wb = Weak::clone(&wb);
+                Box::pin(async move {
+                    let Some(wb) = wb.upgrade() else {
+                        return Ok(Value::Null);
+                    };
+                    match method.as_str() {
+                        "$registerAuthenticationProvider" => {
+                            let id = args
+                                .first()
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let label = args
+                                .get(1)
+                                .and_then(Value::as_str)
+                                .unwrap_or(&id)
+                                .to_string();
+                            let multi = args.get(2).and_then(Value::as_bool).unwrap_or(false);
+                            wb.auth.register_provider(AuthenticationProviderInfo {
+                                id,
+                                label,
+                                supports_multiple_accounts: multi,
+                            });
+                            Ok(Value::Null)
+                        }
+                        "$unregisterAuthenticationProvider" => {
+                            if let Some(id) = args.first().and_then(Value::as_str) {
+                                wb.auth.unregister_provider(id);
+                            }
+                            Ok(Value::Null)
+                        }
+                        "$getSession" => {
+                            let provider = args.first().and_then(Value::as_str).unwrap_or("");
+                            let scopes: Vec<String> = args
+                                .get(1)
+                                .and_then(Value::as_array)
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(str::to_string)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            match wb.auth.get_session(provider, &scopes) {
+                                Some(sess) => Ok(serde_json::to_value(sess).unwrap_or(Value::Null)),
+                                None => Ok(Value::Null),
+                            }
+                        }
+                        _ => Ok(Value::Null),
+                    }
+                })
+            }),
+        );
+    }
+
+    // 12. MainThreadDebugService -> DebugManager (T053)
+    {
+        let wb = Weak::clone(&weak);
+        router.register_proxy(
+            MainContextId::MainThreadDebugService as u16,
+            Arc::new(move |method, args, _tok| {
+                let wb = Weak::clone(&wb);
+                Box::pin(async move {
+                    let Some(wb) = wb.upgrade() else {
+                        return Ok(Value::Null);
+                    };
+                    match method.as_str() {
+                        "$addBreakpoints" => {
+                            if let Some(list) = args.first().and_then(Value::as_array) {
+                                for bp in list {
+                                    let Some(uri_str) = bp.get("uri").and_then(Value::as_str)
+                                    else {
+                                        continue;
+                                    };
+                                    let Ok(uri) = Uri::parse(uri_str) else {
+                                        continue;
+                                    };
+                                    let line = bp.get("line").and_then(Value::as_u64).unwrap_or(0)
+                                        as u32
+                                        + 1;
+                                    let cond = bp
+                                        .get("condition")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string);
+                                    wb.debug.add_breakpoint(uri, line, cond);
+                                }
+                            }
+                            Ok(Value::Null)
+                        }
+                        "$removeBreakpoints" => {
+                            if let Some(ids) = args.first().and_then(Value::as_array) {
+                                for id in ids.iter().filter_map(Value::as_str) {
+                                    wb.debug.remove_breakpoint(id);
+                                }
+                            }
+                            Ok(Value::Null)
+                        }
+                        "$startDebugging" => {
+                            if let Some(cfg_val) = args.get(1) {
+                                let cfg = LaunchConfiguration {
+                                    name: cfg_val
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("Debug")
+                                        .to_string(),
+                                    debug_type: cfg_val
+                                        .get("type")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("lldb")
+                                        .to_string(),
+                                    request: cfg_val
+                                        .get("request")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("launch")
+                                        .to_string(),
+                                    program: cfg_val
+                                        .get("program")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    args: vec![],
+                                    cwd: None,
+                                };
+                                let root = wb
+                                    .workspace_root
+                                    .read()
+                                    .ok()
+                                    .and_then(|g| g.clone())
+                                    .unwrap_or_else(|| PathBuf::from("."));
+                                let ok = wb.debug.start_session(&root, &cfg).await.is_ok();
+                                return Ok(json!(ok));
+                            }
+                            Ok(json!(false))
+                        }
+                        "$stopDebugging" => {
+                            wb.debug.stop_active_session().await;
+                            Ok(Value::Null)
+                        }
+                        _ => Ok(Value::Null),
+                    }
+                })
+            }),
+        );
+    }
+
+    // 13. MainThreadTask -> TaskService (T054)
+    {
+        let wb = Weak::clone(&weak);
+        router.register_proxy(
+            MainContextId::MainThreadTask as u16,
+            Arc::new(move |method, args, _tok| {
+                let wb = Weak::clone(&wb);
+                Box::pin(async move {
+                    let Some(wb) = wb.upgrade() else {
+                        return Ok(Value::Null);
+                    };
+                    match method.as_str() {
+                        "$registerTaskProvider" => {
+                            let h = args.first().and_then(Value::as_u64).unwrap_or(0) as u32;
+                            let t = args.get(1).and_then(Value::as_str).unwrap_or("shell");
+                            wb.tasks.register_provider(h, t);
+                            Ok(Value::Null)
+                        }
+                        "$unregisterTaskProvider" => {
+                            let h = args.first().and_then(Value::as_u64).unwrap_or(0) as u32;
+                            wb.tasks.unregister_provider(h);
+                            Ok(Value::Null)
+                        }
+                        "$executeTask" => {
+                            let spec = args.first().cloned().unwrap_or(Value::Null);
+                            let name = spec
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Extension Task")
+                                .to_string();
+                            let cmd = spec
+                                .get("command")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let cwd = wb.workspace_root.read().ok().and_then(|g| g.clone());
+                            let exec_id = wb.tasks.execute_shell_task(
+                                name,
+                                cmd,
+                                cwd,
+                                Arc::clone(&wb.output_channels),
+                            );
+                            Ok(json!(exec_id))
+                        }
+                        "$fetchTasks" => {
+                            Ok(serde_json::to_value(wb.tasks.list_tasks()).unwrap_or(json!([])))
+                        }
+                        _ => Ok(Value::Null),
+                    }
+                })
+            }),
+        );
+    }
+
+    // 14. MainThreadScm -> ScmProviderStore (T054)
+    {
+        let wb = Weak::clone(&weak);
+        router.register_proxy(
+            MainContextId::MainThreadScm as u16,
+            Arc::new(move |method, args, _tok| {
+                let wb = Weak::clone(&wb);
+                Box::pin(async move {
+                    let Some(wb) = wb.upgrade() else {
+                        return Ok(Value::Null);
+                    };
+                    if let Ok(mut scm) = wb.scm_providers.write() {
+                        match method.as_str() {
+                            "$registerSourceControl" => {
+                                let id = args
+                                    .first()
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let label = args
+                                    .get(1)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(&id)
+                                    .to_string();
+                                let root = args.get(2).and_then(Value::as_str).map(str::to_string);
+                                scm.register_provider(id, label, root);
+                            }
+                            "$unregisterSourceControl" => {
+                                if let Some(id) = args.first().and_then(Value::as_str) {
+                                    scm.unregister_provider(id);
+                                }
+                            }
+                            "$registerResourceGroup" => {
+                                let pid = args.first().and_then(Value::as_str).unwrap_or("");
+                                let gid = args
+                                    .get(1)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let lbl = args
+                                    .get(2)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(&gid)
+                                    .to_string();
+                                scm.register_group(pid, gid, lbl);
+                            }
+                            "$updateResourceStates" => {
+                                let pid = args.first().and_then(Value::as_str).unwrap_or("");
+                                let gid = args.get(1).and_then(Value::as_str).unwrap_or("");
+                                let uris: Vec<String> = args
+                                    .get(2)
+                                    .and_then(Value::as_array)
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|v| v.get("uri").and_then(Value::as_str))
+                                            .map(str::to_string)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                scm.update_group_states(pid, gid, uris);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(Value::Null)
+                })
+            }),
+        );
+    }
+
+    // 15. MainThreadTesting -> TestControllerStore (T054)
+    {
+        let wb = Weak::clone(&weak);
+        router.register_proxy(
+            MainContextId::MainThreadTesting as u16,
+            Arc::new(move |method, args, _tok| {
+                let wb = Weak::clone(&wb);
+                Box::pin(async move {
+                    let Some(wb) = wb.upgrade() else {
+                        return Ok(Value::Null);
+                    };
+                    if let Ok(mut testing) = wb.testing.write() {
+                        match method.as_str() {
+                            "$registerTestController" => {
+                                let id = args
+                                    .first()
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let label = args
+                                    .get(1)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(&id)
+                                    .to_string();
+                                testing.register_controller(id, label);
+                            }
+                            "$unregisterTestController" => {
+                                if let Some(id) = args.first().and_then(Value::as_str) {
+                                    testing.unregister_controller(id);
+                                }
+                            }
+                            "$syncTestItems" => {
+                                let cid = args.first().and_then(Value::as_str).unwrap_or("");
+                                let items: Vec<(String, String, Option<String>)> = args
+                                    .get(1)
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|v| {
+                                                let id = v.get("id")?.as_str()?.to_string();
+                                                let lbl = v.get("label")?.as_str()?.to_string();
+                                                let uri = v
+                                                    .get("uri")
+                                                    .and_then(Value::as_str)
+                                                    .map(str::to_string);
+                                                Some((id, lbl, uri))
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                testing.sync_items(cid, items);
+                            }
+                            "$reportTestState" => {
+                                let cid = args.first().and_then(Value::as_str).unwrap_or("");
+                                let iid = args.get(1).and_then(Value::as_str).unwrap_or("");
+                                let state =
+                                    match args.get(2).and_then(Value::as_str).unwrap_or("idle") {
+                                        "running" => TestRunState::Running,
+                                        "passed" => TestRunState::Passed,
+                                        "failed" => TestRunState::Failed(
+                                            args.get(3)
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("failed")
+                                                .to_string(),
+                                        ),
+                                        "skipped" => TestRunState::Skipped,
+                                        _ => TestRunState::Idle,
+                                    };
+                                testing.report_state(cid, iid, state);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(Value::Null)
+                })
+            }),
+        );
+    }
+
+    // 16. MainThreadComments -> CommentThreadStore (T054)
+    {
+        let wb = Weak::clone(&weak);
+        router.register_proxy(
+            MainContextId::MainThreadComments as u16,
+            Arc::new(move |method, args, _tok| {
+                let wb = Weak::clone(&wb);
+                Box::pin(async move {
+                    let Some(wb) = wb.upgrade() else {
+                        return Ok(Value::Null);
+                    };
+                    if let Ok(mut comments) = wb.comments.write() {
+                        match method.as_str() {
+                            "$registerCommentController" => {
+                                let id = args
+                                    .first()
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let label = args
+                                    .get(1)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(&id)
+                                    .to_string();
+                                comments.register_controller(id, label);
+                            }
+                            "$createCommentThread" => {
+                                let controller_id = args
+                                    .first()
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let thread_id = args
+                                    .get(1)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let uri = args
+                                    .get(2)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let line = args.get(3).and_then(Value::as_u64).unwrap_or(0) as u32;
+                                let list: Vec<ReviewComment> = args
+                                    .get(4)
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .map(|c| ReviewComment {
+                                                author: c
+                                                    .get("author")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("Extension")
+                                                    .to_string(),
+                                                body: c
+                                                    .get("body")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("")
+                                                    .to_string(),
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                comments.create_thread(CommentThreadRecord {
+                                    controller_id,
+                                    thread_id,
+                                    uri,
+                                    line,
+                                    comments: list,
+                                });
+                            }
+                            "$disposeCommentThread" => {
+                                if let Some(tid) = args.first().and_then(Value::as_str) {
+                                    comments.dispose_thread(tid);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(Value::Null)
+                })
+            }),
+        );
+    }
+
+    // 17. MainThreadNativeOps -> Pure-Rust Ripgrep, PtyHost, and Watcher replacements (T050)
+    {
+        let wb = Weak::clone(&weak);
+        router.register_proxy(
+            MainContextId::MainThreadNativeOps as u16,
+            Arc::new(move |method, args, _tok| {
+                let wb = Weak::clone(&wb);
+                Box::pin(async move {
+                    let Some(wb) = wb.upgrade() else {
+                        return Ok(Value::Null);
+                    };
+                    match method.as_str() {
+                        "$ripgrepSearch" => {
+                            let root = args
+                                .first()
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(PathBuf::from)
+                                .or_else(|| wb.workspace_root.read().ok().and_then(|g| g.clone()))
+                                .unwrap_or_else(|| PathBuf::from("."));
+                            let pattern = args.get(1).and_then(Value::as_str).unwrap_or("");
+                            let opts = args.get(2).cloned().unwrap_or(Value::Null);
+                            let mut q = SearchQuery::literal(pattern.to_string());
+                            q.case_sensitive = opts
+                                .get("caseSensitive")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            q.use_regex = opts
+                                .get("useRegex")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let res = WorkspaceSearchService::search(&root, &q).map_err(|e| {
+                                RpcErrorBody {
+                                    name: "RipgrepError".into(),
+                                    message: e.to_string(),
+                                    code: None,
+                                }
+                            })?;
+                            Ok(serde_json::to_value(res.matches).unwrap_or(json!([])))
+                        }
+                        "$ptySpawn" => {
+                            let shell = args
+                                .first()
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty());
+                            let opts = args.get(2).cloned().unwrap_or(Value::Null);
+                            let cols =
+                                opts.get("cols").and_then(Value::as_u64).unwrap_or(80) as u16;
+                            let rows =
+                                opts.get("rows").and_then(Value::as_u64).unwrap_or(24) as u16;
+                            let cwd = opts
+                                .get("cwd")
+                                .and_then(Value::as_str)
+                                .map(PathBuf::from)
+                                .or_else(|| wb.workspace_root.read().ok().and_then(|g| g.clone()))
+                                .unwrap_or_else(|| PathBuf::from("."));
+                            let id = wb
+                                .pty
+                                .spawn_terminal("ext-pty", shell, &cwd, rows, cols)
+                                .map_err(|e| RpcErrorBody {
+                                    name: "PtyError".into(),
+                                    message: e.to_string(),
+                                    code: None,
+                                })?;
+                            Ok(json!(id))
+                        }
+                        "$ptyWrite" => {
+                            let id = args.first().and_then(Value::as_u64).unwrap_or(0);
+                            let data = args.get(1).and_then(Value::as_str).unwrap_or("");
+                            let _ = wb.pty.write_input(id, data.as_bytes());
+                            Ok(Value::Null)
+                        }
+                        "$ptyResize" => {
+                            let id = args.first().and_then(Value::as_u64).unwrap_or(0);
+                            let rows = args.get(1).and_then(Value::as_u64).unwrap_or(24) as u16;
+                            let cols = args.get(2).and_then(Value::as_u64).unwrap_or(80) as u16;
+                            let _ = wb.pty.resize(id, rows, cols);
+                            Ok(Value::Null)
+                        }
+                        "$ptyKill" => {
+                            let id = args.first().and_then(Value::as_u64).unwrap_or(0);
+                            let _ = wb.pty.close_terminal(id);
+                            Ok(Value::Null)
+                        }
+                        "$ptySnapshot" => {
+                            let id = args.first().and_then(Value::as_u64).unwrap_or(0);
+                            let snap = wb.pty.snapshot(id).ok();
+                            Ok(serde_json::to_value(snap).unwrap_or(Value::Null))
+                        }
+                        "$watcherSubscribe" => Ok(json!(1)),
+                        "$watcherUnsubscribe" => Ok(Value::Null),
+                        _ => Ok(Value::Null),
+                    }
+                })
+            }),
+        );
+    }
+}
+
+fn secret_rpc_err(err: oxide_platform::SecretError) -> RpcErrorBody {
+    RpcErrorBody {
+        name: "SecretStorageError".into(),
+        message: err.to_string(),
+        code: None,
+    }
 }
 
 fn extract_selector(val: Option<&Value>) -> String {
@@ -596,6 +1185,146 @@ mod tests {
             sb.len(),
             out
         );
+        wb.ext_host.js_host().shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn phase4_p1_apis_and_native_ops_drive_live_workbench_e2e() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ws_dir = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws_dir).expect("mkdir ws");
+        std::fs::write(ws_dir.join("hello.rs"), "pub fn oxide_needle() {}\n").expect("write ws");
+
+        let handler = ExtensionHandler::new(ConverterConfig {
+            store_dir: tmp.path().join("store"),
+            ..ConverterConfig::default()
+        })
+        .expect("handler");
+
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("extension/package.json", opts).expect("pkg");
+            zip.write_all(
+                br#"{
+                "name": "p4-suite",
+                "publisher": "qa",
+                "version": "1.0.0",
+                "main": "./extension.js",
+                "contributes": {
+                    "commands": [{ "command": "qa.runPhase4", "title": "QA: Phase 4" }]
+                }
+            }"#,
+            )
+            .expect("write pkg");
+            zip.start_file("extension/extension.js", opts).expect("js");
+            zip.write_all(
+                br##"
+                const vscode = require('vscode');
+                const keytar = require('keytar');
+                const rg = require('@vscode/ripgrep');
+                exports.activate = (ctx) => {
+                    ctx.subscriptions.push(
+                        vscode.commands.registerCommand('qa.runPhase4', async (wsRoot) => {
+                            await ctx.secrets.store('apiKey', 'aead-secret-42');
+                            const gotSecret = await ctx.secrets.get('apiKey');
+                            await keytar.setPassword('git-cred', 'bot', 'ghp_999');
+                            const creds = await keytar.findCredentials('git-cred');
+                            const hits = await rg.search(wsRoot, 'oxide_needle', {});
+
+                            const bp = new vscode.SourceBreakpoint(
+                                new vscode.Location(vscode.Uri.file(wsRoot + '/hello.rs'), new vscode.Position(0, 0))
+                            );
+                            vscode.debug.addBreakpoints([bp]);
+
+                            const sc = vscode.scm.createSourceControl('gitlens-mock', 'GitLens Mock');
+                            const grp = sc.createResourceGroup('changes', 'Changes');
+                            grp.resourceStates = [{ resourceUri: vscode.Uri.file(wsRoot + '/hello.rs') }];
+
+                            const tc = vscode.tests.createTestController('rust-tests', 'Rust Tests');
+                            const item = tc.createTestItem('t1', 'test_alpha', vscode.Uri.file(wsRoot + '/hello.rs'));
+                            tc.items.add(item);
+                            const run = tc.createTestRun({ name: 'CI' });
+                            run.passed(item);
+
+                            const cc = vscode.comments.createCommentController('pr-review', 'PR Review');
+                            cc.createCommentThread(
+                                vscode.Uri.file(wsRoot + '/hello.rs'),
+                                new vscode.Range(0, 0, 0, 10),
+                                [{ author: { name: 'Reviewer' }, body: 'Looks clean!' }]
+                            );
+
+                            await vscode.tasks.executeTask(
+                                new vscode.Task(
+                                    { type: 'shell' },
+                                    vscode.TaskScope.Workspace,
+                                    'P4 Echo',
+                                    'qa',
+                                    new vscode.ShellExecution('echo p4-rpc-task')
+                                )
+                            );
+                            return { gotSecret, credsCount: creds.length, hitsCount: hits.length };
+                        })
+                    );
+                };
+                "##,
+            )
+            .expect("write js");
+            zip.finish().expect("finish");
+        }
+
+        let converted = handler
+            .convert_vsix_bytes(&cursor.into_inner(), true)
+            .expect("convert");
+        let wb = Arc::new(OxideWorkbench::new(WorkspaceTrustState::Trusted));
+        wb.open_workspace_folder(&ws_dir);
+        bind_main_thread_rpc(&wb);
+        wb.mount_converted_extension(&converted).expect("mount");
+
+        let res = wb
+            .ext_host
+            .execute_extension_command(
+                "qa.runPhase4",
+                vec![json!(ws_dir.display().to_string())],
+                CancellationToken::none(),
+            )
+            .await
+            .expect("exec p4");
+
+        assert_eq!(res["gotSecret"], "aead-secret-42");
+        assert_eq!(res["credsCount"], 1);
+        assert_eq!(res["hitsCount"], 1);
+
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        assert_eq!(
+            wb.secrets
+                .get("qa.p4-suite", "apiKey")
+                .expect("secret")
+                .as_deref(),
+            Some("aead-secret-42")
+        );
+        assert_eq!(wb.debug.list_breakpoints().len(), 1);
+        assert_eq!(
+            wb.scm_providers.read().expect("scm").list_providers().len(),
+            1
+        );
+        assert_eq!(wb.testing.read().expect("tests").summary(), (1, 1, 0, 0));
+        assert_eq!(
+            wb.comments.read().expect("comments").list_threads().len(),
+            1
+        );
+        assert!(!wb.tasks.list_runs().is_empty());
+
         wb.ext_host.js_host().shutdown().await;
     }
 }

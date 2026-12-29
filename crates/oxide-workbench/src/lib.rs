@@ -15,6 +15,11 @@ pub mod themes;
 pub mod ui;
 pub mod workbench;
 
+pub use contrib::dap::{
+    read_dap_message, write_dap_message, DapClient, DapError, DebugAdapterSpec, DebugManager,
+    DebugSessionSnapshot, DebugSessionStatus, DebugThread, DebugVariable, LaunchConfiguration,
+    SourceBreakpoint, StackFrame,
+};
 pub use contrib::git::{GitChangeEntry, GitError, GitFileStatus, GitRepoStatus, GitScmService};
 pub use contrib::lsp::{
     read_lsp_message, write_lsp_message, LspClient, LspCompletionItem, LspError, LspHover,
@@ -23,8 +28,13 @@ pub use contrib::lsp::{
 pub use contrib::search::{
     ReplaceSummary, SearchError, SearchMatch, SearchQuery, SearchResponse, WorkspaceSearchService,
 };
+pub use contrib::tasks::{TaskDefinition, TaskExecutionStatus, TaskRunRecord, TaskService};
 pub use contrib::terminal::{
     default_shell_program, PtyHostService, TerminalError, TerminalScreenBuffer, TerminalSnapshot,
+};
+pub use contrib::testing::{
+    CommentThreadRecord, CommentThreadStore, ReviewComment, ScmProviderRecord, ScmProviderStore,
+    ScmResourceGroup, TestControllerRecord, TestControllerStore, TestItemRecord, TestRunState,
 };
 pub use contrib::watcher::{
     FileWatcherService, WatchEvent, WatchEventKind, WatcherConfig, WatcherError,

@@ -7,8 +7,9 @@
 
 use crate::ui::theme_bridge::{build_highlighted_layout_job, ResolvedUiPalette};
 use crate::{
-    ActivityView, GitRepoStatus, NotificationSeverity, OxideWorkbench, PanelTab, QuickPickCategory,
-    QuickPickItem, SearchQuery, SearchResponse, WorkspaceSearchService,
+    ActivityView, DebugSessionStatus, GitRepoStatus, LaunchConfiguration, NotificationSeverity,
+    OxideWorkbench, PanelTab, QuickPickCategory, QuickPickItem, SearchQuery, SearchResponse,
+    WorkspaceSearchService,
 };
 use egui::{Align, Color32, Key, Layout, RichText, ScrollArea, SidePanel, TopBottomPanel, Vec2};
 use oxide_base::{CancellationToken, Uri};
@@ -53,6 +54,12 @@ pub struct OxideDesktopApp {
     // Integrated Terminal (`ptyHost`) panel state
     active_terminal_id: Option<u64>,
     terminal_input: String,
+
+    // Run & Debug (DAP 1.65) sidebar & console state
+    debug_adapter_type: String,
+    debug_program_input: String,
+    debug_bp_line_input: String,
+    debug_eval_input: String,
 }
 
 impl OxideDesktopApp {
@@ -79,6 +86,10 @@ impl OxideDesktopApp {
             ext_pull_rx: None,
             active_terminal_id: None,
             terminal_input: String::new(),
+            debug_adapter_type: "lldb".to_string(),
+            debug_program_input: String::new(),
+            debug_bp_line_input: "1".to_string(),
+            debug_eval_input: String::new(),
         };
         app.refresh_git_status();
         app.sync_active_editor_from_model();
@@ -363,6 +374,16 @@ impl OxideDesktopApp {
             }
         }
 
+        // Include auto-detected & extension-registered Workspace Tasks (`TaskService`).
+        for task in self.workbench.tasks.list_tasks() {
+            items.push(QuickPickItem {
+                id: format!("task:{}", task.id),
+                label: format!("Tasks: Run {}", task.name),
+                description: Some(task.command),
+                category: QuickPickCategory::Command,
+            });
+        }
+
         if let Ok(themes) = self.workbench.themes.read() {
             for t in themes.list() {
                 items.push(QuickPickItem {
@@ -429,6 +450,29 @@ impl OxideDesktopApp {
             self.sync_active_editor_from_model();
         } else if let Some(cmd_id) = item.id.strip_prefix("extcmd:") {
             self.execute_extension_command_async(cmd_id.to_string());
+        } else if let Some(task_id) = item.id.strip_prefix("task:") {
+            if let Some(def) = self
+                .workbench
+                .tasks
+                .list_tasks()
+                .into_iter()
+                .find(|t| t.id == task_id)
+            {
+                let channel = format!("Task: {}", def.name);
+                let _exec_id = self.workbench.tasks.execute_shell_task(
+                    def.name,
+                    def.command,
+                    def.cwd,
+                    Arc::clone(&self.workbench.output_channels),
+                );
+                if let Ok(mut out) = self.workbench.output_channels.write() {
+                    out.reveal(&channel);
+                }
+                if let Ok(mut l) = self.workbench.layout.write() {
+                    l.panel_visible = true;
+                    l.active_panel = PanelTab::Output;
+                }
+            }
         } else {
             match item.id.as_str() {
                 "view.toggleSidebar" => {
@@ -554,6 +598,7 @@ impl OxideDesktopApp {
                         ("EXP", "Explorer", ActivityView::Explorer),
                         ("SRC", "Search (Ripgrep)", ActivityView::Search),
                         ("GIT", "Source Control", ActivityView::SourceControl),
+                        ("DBG", "Run & Debug (DAP 1.65)", ActivityView::RunAndDebug),
                         ("EXT", "Extensions (.rvx)", ActivityView::Extensions),
                     ];
                     let current = self
@@ -640,9 +685,10 @@ impl OxideDesktopApp {
                 ActivityView::Explorer => self.render_explorer_panel(ui, palette),
                 ActivityView::Search => self.render_search_panel(ui, palette),
                 ActivityView::SourceControl => self.render_git_panel(ui, palette),
+                ActivityView::RunAndDebug => self.render_debug_panel(ui, palette),
                 ActivityView::Extensions => self.render_extensions_panel(ui, palette),
                 _ => {
-                    ui.label("Run & Debug activates in Phase 4 (DAP).");
+                    ui.label("Additional extension views load dynamically.");
                 }
             });
     }
@@ -945,6 +991,162 @@ impl OxideDesktopApp {
         }
     }
 
+    fn render_debug_panel(&mut self, ui: &mut egui::Ui, palette: &ResolvedUiPalette) {
+        ui.heading("RUN & DEBUG (DAP 1.65)");
+        ui.separator();
+
+        let adapters = self.workbench.debug.list_adapter_types();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Adapter:").small());
+            egui::ComboBox::from_id_salt("oxide_dap_adapter_combo")
+                .selected_text(&self.debug_adapter_type)
+                .show_ui(ui, |ui| {
+                    for a in &adapters {
+                        ui.selectable_value(&mut self.debug_adapter_type, a.clone(), a);
+                    }
+                });
+        });
+
+        ui.add(
+            egui::TextEdit::singleline(&mut self.debug_program_input)
+                .hint_text("Program binary or script path...")
+                .desired_width(f32::INFINITY),
+        );
+
+        let snap = self.workbench.debug.snapshot();
+        ui.horizontal(|ui| {
+            if ui.button("Start").clicked() && !self.debug_program_input.trim().is_empty() {
+                let wb = Arc::clone(&self.workbench);
+                let root = self.workspace_root();
+                let cfg = LaunchConfiguration {
+                    name: format!("Debug {}", self.debug_adapter_type),
+                    debug_type: self.debug_adapter_type.clone(),
+                    request: "launch".into(),
+                    program: self.debug_program_input.trim().to_string(),
+                    args: vec![],
+                    cwd: Some(root.display().to_string()),
+                };
+                self.rt_handle.spawn(async move {
+                    if let Err(err) = wb.debug.start_session(&root, &cfg).await {
+                        if let Ok(mut n) = wb.notifications.write() {
+                            n.error(format!("DAP start failed: {err}"));
+                        }
+                    }
+                });
+            }
+            if ui.button("Stop").clicked() {
+                let wb = Arc::clone(&self.workbench);
+                self.rt_handle.spawn(async move {
+                    wb.debug.stop_active_session().await;
+                });
+            }
+            if let DebugSessionStatus::Stopped { thread_id, .. } = snap.status {
+                if ui.small_button("Cont").clicked() {
+                    let wb = Arc::clone(&self.workbench);
+                    self.rt_handle.spawn(async move {
+                        if let Some(c) = wb.debug.active_client().await {
+                            let _ = c.continue_execution(thread_id).await;
+                        }
+                    });
+                }
+                if ui.small_button("Over").clicked() {
+                    let wb = Arc::clone(&self.workbench);
+                    self.rt_handle.spawn(async move {
+                        if let Some(c) = wb.debug.active_client().await {
+                            let _ = c.next_step(thread_id).await;
+                        }
+                    });
+                }
+                if ui.small_button("In").clicked() {
+                    let wb = Arc::clone(&self.workbench);
+                    self.rt_handle.spawn(async move {
+                        if let Some(c) = wb.debug.active_client().await {
+                            let _ = c.step_in(thread_id).await;
+                        }
+                    });
+                }
+            }
+        });
+
+        ui.label(
+            RichText::new(format!("Status: {:?}", snap.status))
+                .small()
+                .color(palette.accent),
+        );
+        ui.separator();
+
+        // Breakpoints CRUD for active file
+        ui.label(RichText::new("BREAKPOINTS").strong().small());
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.debug_bp_line_input)
+                    .desired_width(48.0)
+                    .hint_text("Line"),
+            );
+            if ui.small_button("+ Add on Active File").clicked() {
+                if let (Some(uri), Ok(line)) = (
+                    self.active_editor_uri.clone(),
+                    self.debug_bp_line_input.trim().parse::<u32>(),
+                ) {
+                    if line > 0 {
+                        self.workbench.debug.add_breakpoint(uri, line, None);
+                    }
+                }
+            }
+        });
+
+        let bps = self.workbench.debug.list_breakpoints();
+        let mut toggle_bp: Option<String> = None;
+        let mut remove_bp: Option<String> = None;
+        for bp in bps {
+            ui.horizontal(|ui| {
+                let mut en = bp.enabled;
+                if ui.checkbox(&mut en, "").changed() {
+                    toggle_bp = Some(bp.id.clone());
+                }
+                let fname = bp.uri.path().rsplit('/').next().unwrap_or("file");
+                ui.label(RichText::new(format!("{fname}:{}", bp.line)).small());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("x").clicked() {
+                        remove_bp = Some(bp.id.clone());
+                    }
+                });
+            });
+        }
+        if let Some(id) = toggle_bp {
+            self.workbench.debug.toggle_breakpoint(&id);
+        }
+        if let Some(id) = remove_bp {
+            self.workbench.debug.remove_breakpoint(&id);
+        }
+
+        ui.separator();
+        ui.label(RichText::new("CALL STACK").strong().small());
+        if snap.stack_frames.is_empty() {
+            ui.label(RichText::new("Not paused.").small().color(palette.muted_fg));
+        } else {
+            for f in &snap.stack_frames {
+                ui.label(RichText::new(format!("{} (line {})", f.name, f.line)).small());
+            }
+        }
+
+        ui.separator();
+        ui.label(RichText::new("VARIABLES").strong().small());
+        if snap.variables.is_empty() {
+            ui.label(RichText::new("No locals.").small().color(palette.muted_fg));
+        } else {
+            ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                for v in &snap.variables {
+                    ui.label(
+                        RichText::new(format!("{} = {}", v.name, v.value))
+                            .monospace()
+                            .small(),
+                    );
+                }
+            });
+        }
+    }
+
     fn render_extensions_panel(&mut self, ui: &mut egui::Ui, palette: &ResolvedUiPalette) {
         ui.heading("EXTENSIONS (OPEN VSX)");
         ui.separator();
@@ -1057,6 +1259,7 @@ impl OxideDesktopApp {
                         (PanelTab::Terminal, "TERMINAL"),
                         (PanelTab::Output, "OUTPUT"),
                         (PanelTab::Problems, "PROBLEMS"),
+                        (PanelTab::DebugConsole, "DEBUG CONSOLE"),
                     ] {
                         let sel = active_panel == tab;
                         if ui.selectable_label(sel, label).clicked() {
@@ -1229,7 +1432,55 @@ impl OxideDesktopApp {
                             }
                         }
                     }
-                    _ => {}
+                    PanelTab::DebugConsole => {
+                        let snap = self.workbench.debug.snapshot();
+                        ScrollArea::vertical()
+                            .max_height(130.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                if snap.console_lines.is_empty() {
+                                    ui.label(
+                                        RichText::new("Debug Console ready (start a DAP session from DBG sidebar).")
+                                            .small()
+                                            .color(palette.muted_fg),
+                                    );
+                                } else {
+                                    for line in &snap.console_lines {
+                                        ui.label(
+                                            RichText::new(line)
+                                                .monospace()
+                                                .small()
+                                                .color(palette.editor_fg),
+                                        );
+                                    }
+                                }
+                            });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("eval>").monospace().color(palette.accent));
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.debug_eval_input)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("Evaluate expression in active DAP frame..."),
+                            );
+                            if resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(Key::Enter))
+                                && !self.debug_eval_input.trim().is_empty()
+                            {
+                                let expr = self.debug_eval_input.trim().to_string();
+                                let frame_id = snap.stack_frames.first().map(|f| f.id);
+                                let wb = Arc::clone(&self.workbench);
+                                self.rt_handle.spawn(async move {
+                                    if let Some(c) = wb.debug.active_client().await {
+                                        let _ = c.evaluate(&expr, frame_id).await;
+                                    }
+                                });
+                                self.debug_eval_input.clear();
+                                resp.request_focus();
+                            }
+                        });
+                    }
+                    PanelTab::Custom(_) => {}
                 }
             });
     }
@@ -1281,6 +1532,23 @@ impl OxideDesktopApp {
                             l.panel_visible = true;
                             l.active_panel = PanelTab::Problems;
                         }
+                    }
+
+                    let (test_total, test_passed, test_failed, _) = self
+                        .workbench
+                        .testing
+                        .read()
+                        .map(|t| t.summary())
+                        .unwrap_or((0, 0, 0, 0));
+                    if test_total > 0 {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!(
+                                "Tests: {test_passed}/{test_total} (fail:{test_failed})"
+                            ))
+                            .small()
+                            .color(palette.status_bar_fg),
+                        );
                     }
 
                     // Render live extension status bar items (`MainThreadStatusBar`).
