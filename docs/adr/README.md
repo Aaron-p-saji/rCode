@@ -19,3 +19,4 @@ This directory captures every significant architectural decision in **OxideCode*
 | [0010](file:///d:/Other%20Proj/rust-vscode/docs/adr/0010-webview-and-custom-editor-isolation-via-wry.md) | Tier 5 WebView, Custom Editor & Notebook Isolation via `wry` | Accepted | WebView / Notebooks |
 | [0011](file:///d:/Other%20Proj/rust-vscode/docs/adr/0011-terminal-pty-and-file-watcher-utility-services.md) | Isolated `ptyHost`, `fileWatcher`, and Native Ripgrep Utility Services | Accepted | Developer Workflow |
 | [0012](file:///d:/Other%20Proj/rust-vscode/docs/adr/0012-security-sandboxing-capability-audit-and-supply-chain.md) | Security Sandboxing, Capability Auditing & Supply-Chain Hardening | Accepted | Security |
+| [0013](file:///d:/Other%20Proj/rust-vscode/docs/adr/0013-phase2-desktop-ui-eframe-and-pure-rust-dev-services.md) | Phase 2 Desktop GPU UI (`eframe`/`egui`) & Pure-Rust Developer Services | Accepted | UI / Dev Workflow |
