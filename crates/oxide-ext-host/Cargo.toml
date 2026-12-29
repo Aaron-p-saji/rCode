@@ -1,0 +1,21 @@
+[package]
+name = "oxide-ext-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Isolated Extension Host runtime supervisor and activation router for OxideCode"
+
+[dependencies]
+async-trait.workspace = true
+oxide-base.workspace = true
+oxide-ext-converter.workspace = true
+oxide-platform.workspace = true
+oxide-rpc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

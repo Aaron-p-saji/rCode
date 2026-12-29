@@ -1,0 +1,27 @@
+[package]
+name = "oxide-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OxideCode CLI and Direct HTTP VS Code Extension Handler & Converter API server"
+
+[[bin]]
+name = "oxide"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+oxide-base.workspace = true
+oxide-ext-converter.workspace = true
+oxide-platform.workspace = true
+oxide-workbench.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
