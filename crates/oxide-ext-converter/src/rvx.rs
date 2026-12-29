@@ -6,6 +6,7 @@ use crate::manifest::{
     ContributedLanguage, ContributedSnippet, ContributedTheme, VsCodePackageJson,
     VsixManifestMetadata,
 };
+use crate::tier0_compiler::compile_tier0_assets;
 use crate::ConverterError;
 use chrono::{DateTime, Utc};
 use oxide_platform::UntrustedWorkspaceSupport;
@@ -97,10 +98,11 @@ pub struct ConversionReport {
     pub warnings: Vec<String>,
 }
 
-/// Compiles and writes `.rvx` metadata, pre-indexed contributions, shims, and audit report.
+/// Compiles and writes `.rvx` metadata, pre-indexed contributions, AOT Tier 0 assets, shims, and audit report.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_rvx_bundle(
     rvx_dir: &Path,
+    ext_root: &Path,
     pkg: &VsCodePackageJson,
     vsix_meta: Option<&VsixManifestMetadata>,
     scan: &StaticScanResult,
@@ -109,6 +111,14 @@ pub fn emit_rvx_bundle(
     duration_ms: u64,
 ) -> Result<(RvxManifest, ConversionReport), ConverterError> {
     fs::create_dir_all(rvx_dir)?;
+
+    let tier0_assets = compile_tier0_assets(ext_root, pkg)?;
+    let assets_dir = rvx_dir.join("assets");
+    fs::create_dir_all(&assets_dir)?;
+    fs::write(
+        assets_dir.join("tier0.compiled.json"),
+        serde_json::to_vec_pretty(&tier0_assets)?,
+    )?;
 
     let activation_events = pkg.synthesize_activation_events();
     let shim_wrapper = if scan.execution_tier != ExecutionTier::Tier0Declarative {
@@ -185,6 +195,9 @@ pub fn emit_rvx_bundle(
         capabilities: scan.capabilities.clone(),
     };
 
+    let mut warnings = scan.warnings.clone();
+    warnings.extend(tier0_assets.warnings);
+
     let report = ConversionReport {
         extension_id,
         version: pkg.version.clone(),
@@ -196,7 +209,7 @@ pub fn emit_rvx_bundle(
         vsix_sha256: vsix_sha256.to_string(),
         capabilities: scan.capabilities.clone(),
         activation_events,
-        warnings: scan.warnings.clone(),
+        warnings,
     };
 
     fs::write(

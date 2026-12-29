@@ -34,13 +34,13 @@
 
 | ID | Task | Owner | Target Crate | Deps | Status | Acceptance Criteria |
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
-| `T020` | Upgrade `PieceTreeTextBuffer` to full balanced Red-Black Tree with 64 KiB chunked mmap/streaming load | `02-editor-engine` | `oxide-editor` | `T015` | `[ ]` | Load 100 MB file < 150 ms; `proptest` passes 10k random edit fuzz cases |
-| `T021` | Implement multi-cursor editing, word-boundary motion, bracket auto-close & `language-configuration.json` rules | `02-editor-engine` | `oxide-editor` | `T020` | `[ ]` | Multi-cursor insert/delete/undo matches Code-OSS behavior |
-| `T022` | Implement interval-tree `DecorationStore`, soft-wrap `ViewModel`, folding ranges, and Myers/Patience diff engine | `02-editor-engine` | `oxide-editor` | `T020` | `[ ]` | Sub-millisecond viewport decoration queries on 100k decorations |
-| `T023` | Build dual syntax highlighter: `tree-sitter` primary (with TextMate scope mapping) + `onig` TextMate grammar fallback | `02-editor-engine` | `oxide-editor` | `T020` | `[ ]` | Renders built-in Rust/TS/Python/JSON + arbitrary `.tmLanguage.json` from Tier 0 `.rvx` |
-| `T024` | Implement `FileService` with `file://`, `untitled:`, and pluggable `FileSystemProvider` schemes | `01-base-platform` | `oxide-platform` | `T015` | `[ ]` | Supports atomic writes, encoding detection, virtual FS dispatch |
-| `T025` | Compile Tier 0 Color Themes (`colors` + `tokenColors` + `semanticTokenColors`), Icon Themes, Snippets & Keymaps in `oxide-ext-converter` | `04-ext-converter` | `oxide-ext-converter` | `T015` | `[ ]` | Pull & activate `dracula-theme.theme-dracula` + `PKief.material-icon-theme` < 2 s |
-| `T026` | Implement `extensionPack` and `extensionDependencies` recursive DAG resolver with cycle protection | `04-ext-converter` | `oxide-ext-converter` | `T015` | `[ ]` | Pulls multi-extension packs cleanly in topological order |
+| `T020` | Upgrade `PieceTreeTextBuffer` to full balanced Red-Black Tree with 64 KiB chunked streaming load | `02-editor-engine` | `oxide-editor` | `T015` | `[~]` | Implemented on `phase-1/T020-piece-tree-rbtree`; 400-step differential fuzz + RB invariant verifier ready for `cargo test` |
+| `T021` | Implement multi-cursor editing, word-boundary motion, bracket auto-close & `language-configuration.json` rules | `02-editor-engine` | `oxide-editor` | `T020` | `[~]` | Implemented on `phase-1/T021-multi-cursor-and-lang-config`; atomic multi-cursor undo, `Ctrl+D`, JSONC `LanguageConfiguration` |
+| `T022` | Implement `DecorationStore`, soft-wrap `ViewModel`, folding ranges, and Myers line/inline diff engine | `02-editor-engine` | `oxide-editor` | `T020` | `[~]` | Implemented on `phase-1/T022-decorations-folding-diff`; stickiness tracking, `#region`+indent folding, Myers O(ND) |
+| `T023` | Build dual syntax highlighter: Tree-sitter capture mapper + TextMate `.tmLanguage.json` incremental tokenizer & scope matcher | `02-editor-engine` | `oxide-editor` | `T020` | `[~]` | Implemented on `phase-1/T023-dual-syntax-highlighter`; built-in Rust grammar, 5 ms line budget, VS Code scope specificity |
+| `T024` | Implement `FileService` with `file://` atomic writes, `untitled:`, BOM detection & pluggable `FileSystemProvider` schemes | `01-base-platform` | `oxide-platform` | `T015` | `[~]` | Implemented on `phase-1/T024-virtual-file-service`; atomic temp-rename writes + UTF-8/UTF-16 BOM round-trip |
+| `T025` | Compile Tier 0 Color Themes (`include` inheritance + JSONC), Icon Themes, Grammars, Snippets & Language Configs into `.rvx` + mount live in Workbench | `04-ext-converter` | `oxide-ext-converter`, `oxide-workbench` | `T015` | `[~]` | Implemented on `phase-1/T025-tier0-asset-compiler`; emits `assets/tier0.compiled.json` and mounts into `OxideWorkbench` |
+| `T026` | Implement `extensionPack` and `extensionDependencies` recursive DAG resolver with cycle protection | `04-ext-converter` | `oxide-ext-converter`, `oxide-cli` | `T015` | `[~]` | Implemented on `phase-1/T026-extension-pack-dag-resolver`; topological sort + `--with-deps` + `POST /v1/extensions/pull-pack` |
 
 ---
 

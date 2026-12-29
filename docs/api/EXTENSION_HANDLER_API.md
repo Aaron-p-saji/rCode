@@ -14,6 +14,9 @@ oxide ext pull dracula-theme.theme-dracula
 oxide ext pull esbenp.prettier-vscode
 oxide ext pull rust-lang.rust-analyzer --version 0.3.2200
 
+# Recursively resolve and convert transitive extensionDependencies & extensionPack graphs:
+oxide ext pull rust-lang.rust-analyzer --with-deps
+
 # Use a custom/enterprise Open VSX compatible registry:
 oxide ext pull myorg.internal-tool --registry https://extensions.internal.corp/api
 

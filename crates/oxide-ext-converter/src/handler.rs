@@ -1,6 +1,7 @@
 //! High-level Direct API Extension Handler orchestrating Pull -> Verify -> Convert -> Store.
 
 use crate::analyzer::{analyze_unpacked_extension, ExecutionTier};
+use crate::deps::{resolve_dependency_order, DependencyGraphPlan};
 use crate::manifest::{VsCodePackageJson, VsixManifestMetadata};
 use crate::registry::{
     detect_target_platform, ExtensionRegistry, OpenVsxRegistry, RegistrySearchItem,
@@ -10,6 +11,7 @@ use crate::rvx::{emit_rvx_bundle, ConversionReport, RvxManifest};
 use crate::unpack::{sha256_hex, unpack_vsix_safely, ArchiveLimits};
 use crate::ConverterError;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -72,6 +74,14 @@ pub struct ConvertedExtension {
     pub report: ConversionReport,
 }
 
+/// Result of pulling an extension together with its transitive `extensionDependencies` & `extensionPack`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackPullResult {
+    pub plan: DependencyGraphPlan,
+    pub extensions: Vec<ConvertedExtension>,
+}
+
 /// Unified Direct-API Extension Handler & Converter facade.
 pub struct ExtensionHandler {
     config: ConverterConfig,
@@ -111,6 +121,75 @@ impl ExtensionHandler {
             .unwrap_or(&self.config.registry_url);
         let reg = OpenVsxRegistry::new(registry_url)?;
         self.pull_with_registry(&reg, &request).await
+    }
+
+    /// Pulls an extension AND recursively resolves all transitive `extensionDependencies` and
+    /// `extensionPack` members in cycle-safe topological order (T026).
+    pub async fn pull_with_dependencies(
+        &self,
+        request: PullRequest,
+    ) -> Result<PackPullResult, ConverterError> {
+        let registry_url = request
+            .registry_url
+            .as_deref()
+            .unwrap_or(&self.config.registry_url);
+        let reg = OpenVsxRegistry::new(registry_url)?;
+        self.pull_with_dependencies_using(&reg, &request).await
+    }
+
+    /// Transitive pack/dependency pull using any custom [`ExtensionRegistry`].
+    pub async fn pull_with_dependencies_using(
+        &self,
+        registry: &dyn ExtensionRegistry,
+        request: &PullRequest,
+    ) -> Result<PackPullResult, ConverterError> {
+        let root_id = request.extension_id.to_ascii_lowercase();
+        let mut queue: VecDeque<(String, Option<String>)> = VecDeque::new();
+        queue.push_back((root_id.clone(), request.version.clone()));
+
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut converted_map: HashMap<String, ConvertedExtension> = HashMap::new();
+        let mut edges: HashMap<String, Vec<String>> = HashMap::new();
+
+        while let Some((ext_id, ver)) = queue.pop_front() {
+            if !seen.insert(ext_id.clone()) {
+                continue;
+            }
+            let sub_req = PullRequest {
+                extension_id: ext_id.clone(),
+                version: ver,
+                registry_url: request.registry_url.clone(),
+                allow_native_sidecar: request.allow_native_sidecar,
+            };
+            let converted = self.pull_with_registry(registry, &sub_req).await?;
+
+            let mut deps = Vec::new();
+            for dep in converted
+                .manifest
+                .extension_dependencies
+                .iter()
+                .chain(converted.manifest.extension_pack.iter())
+            {
+                let dep_key = dep.to_ascii_lowercase();
+                if !deps.contains(&dep_key) {
+                    deps.push(dep_key.clone());
+                }
+                if !seen.contains(&dep_key) {
+                    queue.push_back((dep_key, None));
+                }
+            }
+            edges.insert(ext_id.clone(), deps);
+            converted_map.insert(ext_id, converted);
+        }
+
+        let plan = resolve_dependency_order(&[root_id], &edges);
+        let extensions = plan
+            .install_order
+            .iter()
+            .filter_map(|id| converted_map.get(id).cloned())
+            .collect();
+
+        Ok(PackPullResult { plan, extensions })
     }
 
     /// Pulls and converts using any custom [`ExtensionRegistry`] implementation.
@@ -217,6 +296,7 @@ impl ExtensionHandler {
         let duration_ms = started.elapsed().as_millis() as u64;
         let (manifest, report) = emit_rvx_bundle(
             &staging_dir,
+            &unpack.extension_root,
             &pkg,
             vsix_meta.as_ref(),
             &scan,
