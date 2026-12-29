@@ -2,15 +2,17 @@
 
 use crate::{ColorTheme, ThemeRegistry, WorkbenchLayout};
 use oxide_base::Uri;
-use oxide_editor::TextModel;
-use oxide_ext_converter::ConvertedExtension;
+use oxide_editor::{HighlighterRegistry, LanguageConfiguration, TextMateGrammar, TextModel};
+use oxide_ext_converter::{
+    CompiledIconTheme, CompiledSnippetEntry, CompiledTier0Assets, ConvertedExtension,
+};
 use oxide_ext_host::{ExtensionHostError, ExtensionHostSupervisor};
 use oxide_platform::{
-    CommandRegistry, ConfigScope, ConfigurationService, ContextKeyService, KeybindingEntry,
-    KeybindingResolver, ServiceRegistry, WorkspaceTrustService, WorkspaceTrustState,
+    CommandRegistry, ConfigScope, ConfigurationService, ContextKeyService, FileService,
+    KeybindingEntry, KeybindingResolver, ServiceRegistry, WorkspaceTrustService,
+    WorkspaceTrustState,
 };
 use oxide_rpc::RpcRouter;
-use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::sync::{Arc, RwLock};
@@ -32,11 +34,16 @@ pub struct OxideWorkbench {
     pub config: Arc<ConfigurationService>,
     pub context_keys: Arc<ContextKeyService>,
     pub keybindings: Arc<KeybindingResolver>,
+    pub files: Arc<FileService>,
     pub trust: Arc<WorkspaceTrustService>,
     pub rpc_router: Arc<RpcRouter>,
     pub ext_host: Arc<ExtensionHostSupervisor>,
     pub layout: RwLock<WorkbenchLayout>,
     pub themes: RwLock<ThemeRegistry>,
+    pub icon_themes: RwLock<HashMap<String, CompiledIconTheme>>,
+    pub highlighters: RwLock<HighlighterRegistry>,
+    pub snippets: RwLock<HashMap<String, Vec<CompiledSnippetEntry>>>,
+    pub language_configs: RwLock<HashMap<String, LanguageConfiguration>>,
     models: RwLock<HashMap<Uri, TextModel>>,
 }
 
@@ -47,6 +54,7 @@ impl OxideWorkbench {
         let config = Arc::new(ConfigurationService::new());
         let context_keys = Arc::new(ContextKeyService::new());
         let keybindings = Arc::new(KeybindingResolver::new());
+        let files = Arc::new(FileService::new());
         let trust = Arc::new(WorkspaceTrustService::new(initial_trust));
         let rpc_router = Arc::new(RpcRouter::new());
         let ext_host = Arc::new(ExtensionHostSupervisor::new(
@@ -58,6 +66,7 @@ impl OxideWorkbench {
         services.register(Arc::clone(&config));
         services.register(Arc::clone(&context_keys));
         services.register(Arc::clone(&keybindings));
+        services.register(Arc::clone(&files));
         services.register(Arc::clone(&trust));
 
         Self {
@@ -66,11 +75,16 @@ impl OxideWorkbench {
             config,
             context_keys,
             keybindings,
+            files,
             trust,
             rpc_router,
             ext_host,
             layout: RwLock::new(WorkbenchLayout::default()),
             themes: RwLock::new(ThemeRegistry::default()),
+            icon_themes: RwLock::new(HashMap::new()),
+            highlighters: RwLock::new(HighlighterRegistry::with_builtins()),
+            snippets: RwLock::new(HashMap::new()),
+            language_configs: RwLock::new(HashMap::new()),
             models: RwLock::new(HashMap::new()),
         }
     }
@@ -94,7 +108,8 @@ impl OxideWorkbench {
     }
 
     /// Mounts a converted `.rvx` VS Code extension directly into the live Workbench:
-    /// registers keybindings, configuration defaults, Tier 0 themes, and activation triggers!
+    /// registers keybindings, configuration defaults, AOT Tier 0 themes, icon themes,
+    /// TextMate grammars, snippets, language configurations, and activation triggers!
     pub fn mount_converted_extension(
         &self,
         converted: &ConvertedExtension,
@@ -116,43 +131,47 @@ impl OxideWorkbench {
             });
         }
 
-        // 3. Load Tier 0 Color Themes natively with zero JS.
-        if let Ok(mut themes) = self.themes.write() {
-            for theme_decl in &loaded.contributes.themes {
-                let rel = theme_decl.path.trim_start_matches("./");
-                let theme_file = loaded.rvx_dir.join("payload").join("extension").join(rel);
-                if let Ok(bytes) = fs::read(&theme_file) {
-                    if let Ok(raw) = serde_json::from_slice::<Value>(&bytes) {
-                        let colors = raw
-                            .get("colors")
-                            .and_then(Value::as_object)
-                            .map(|obj| {
-                                obj.iter()
-                                    .filter_map(|(k, v)| {
-                                        v.as_str().map(|s| (k.clone(), s.to_string()))
-                                    })
-                                    .collect::<HashMap<_, _>>()
-                            })
-                            .unwrap_or_default();
-
-                        let token_colors = raw
-                            .get("tokenColors")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-
-                        let theme_id = theme_decl
-                            .id
-                            .clone()
-                            .unwrap_or_else(|| format!("{}:{}", loaded.manifest.extension_id, theme_decl.label));
-
+        // 3. Load AOT-compiled Tier 0 assets (`assets/tier0.compiled.json`) natively with zero JS.
+        let tier0_path = loaded.rvx_dir.join("assets").join("tier0.compiled.json");
+        if let Ok(bytes) = fs::read(&tier0_path) {
+            if let Ok(assets) = serde_json::from_slice::<CompiledTier0Assets>(&bytes) {
+                if let Ok(mut themes) = self.themes.write() {
+                    for compiled in assets.color_themes {
                         themes.register(ColorTheme {
-                            id: theme_id,
-                            label: theme_decl.label.clone(),
-                            ui_theme: theme_decl.ui_theme.clone(),
-                            colors,
-                            token_colors,
+                            id: compiled.id,
+                            label: compiled.label,
+                            ui_theme: compiled.ui_theme,
+                            colors: compiled.colors,
+                            token_colors: compiled.token_colors,
                         });
+                    }
+                }
+                if let Ok(mut icons) = self.icon_themes.write() {
+                    for icon_theme in assets.icon_themes {
+                        icons.insert(icon_theme.id.clone(), icon_theme);
+                    }
+                }
+                if let Ok(mut hl) = self.highlighters.write() {
+                    for gram in assets.grammars {
+                        if let Some(json_val) = gram.grammar_json {
+                            if let Ok(tm) = serde_json::from_value::<TextMateGrammar>(json_val) {
+                                hl.register_textmate(gram.language.as_deref(), &tm);
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut snips) = self.snippets.write() {
+                    for entry in assets.snippets {
+                        snips.entry(entry.language.clone()).or_default().push(entry);
+                    }
+                }
+                if let Ok(mut lcfgs) = self.language_configs.write() {
+                    for lcfg in assets.language_configs {
+                        if let Ok(raw) = serde_json::to_string(&lcfg.config_json) {
+                            if let Ok(parsed) = LanguageConfiguration::from_jsonc(&raw) {
+                                lcfgs.insert(lcfg.language_id, parsed);
+                            }
+                        }
                     }
                 }
             }

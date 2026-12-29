@@ -11,6 +11,7 @@ pub mod handler;
 pub mod manifest;
 pub mod registry;
 pub mod rvx;
+pub mod tier0_compiler;
 pub mod unpack;
 
 pub use analyzer::{
@@ -26,5 +27,9 @@ pub use registry::{
 };
 pub use rvx::{
     CompatibilityVerdict, CompiledContributes, ConversionReport, RvxManifest, RVX_SCHEMA_VERSION,
+};
+pub use tier0_compiler::{
+    compile_tier0_assets, CompiledColorTheme, CompiledGrammarAsset, CompiledIconTheme,
+    CompiledLanguageConfigAsset, CompiledSnippetEntry, CompiledTier0Assets,
 };
 pub use unpack::{sha256_hex, unpack_vsix_safely, ArchiveLimits, UnpackSummary};
