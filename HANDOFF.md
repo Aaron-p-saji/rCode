@@ -1,62 +1,62 @@
 # OxideCode Live Session Handoff (`HANDOFF.md`)
 
 > **Last Updated**: 2026-12-29
-> **Active Phase**: **Phase 2 COMPLETE — Awaiting User Interactive Desktop Testing & Approval Gate before Phase 3**
-> **Current Owner**: Handed off to User for Phase 2 Verification (`T030`–`T036`)
+> **Active Phase**: **Phase 3 COMPLETE — Awaiting User Verification & Approval Gate before Phase 4**
+> **Current Owner**: Handed off to User for Phase 3 Testing (`T040`–`T044`)
 > **Snapshot Archive**:
 > - [`0001-phase0-foundation-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0001-phase0-foundation-handoff.md)
 > - [`0002-phase1-core-editor-and-tier0-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0002-phase1-core-editor-and-tier0-handoff.md)
 > - [`0003-phase2-workbench-and-dev-workflow-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0003-phase2-workbench-and-dev-workflow-handoff.md)
+> - [`0004-phase3-extension-host-and-lsp-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0004-phase3-extension-host-and-lsp-handoff.md)
 
 ---
 
 ## 1. Current State Summary
 
-**Phase 0**, **Phase 1**, and **Phase 2 (GPU Desktop Workbench Shell & Essential Developer Workflow)** are implemented, verified (`44/44` unit tests + strict Clippy `--all-features` + headless `--no-default-features` + `rustfmt`), merged into `master` via multi-branch `--no-ff` merges, and pushed to `origin`:
+**Phase 0**, **Phase 1**, **Phase 2**, and **Phase 3 (Isolated Extension Host, P0 `vscode.*` APIs & Native LSP 3.17 Client)** are implemented, verified (`49/49` unit & live integration tests + strict Clippy `--all-features` + headless `--no-default-features` + `rustfmt`), merged into `master` via multi-branch `--no-ff` merges, and pushed to `origin`:
 
-- **Phase 2 Branches Merged (`phase-2/gpu-workbench-and-dev-workflow` -> `master`)**:
-  - `phase-2/bootstrap-deps-and-adr0013` — ADR-0013 + Phase 0/1 completion markers + Phase 2 deps.
-  - `phase-2/T036-storage-and-git-scm` — `redb` ACID `StorageService` + `GitScmService` with Myers diff hunks.
-  - `phase-2/T033-file-watcher-service` — Debounced `notify` `FileWatcherService`.
-  - `phase-2/T034-ripgrep-workspace-search` — Native Ripgrep `WorkspaceSearchService` & `replace_all`.
-  - `phase-2/T035-pty-terminal-host` — Isolated ConPTY/POSIX `PtyHostService` + `vt100` emulator.
-  - `phase-2/T032-quickpick-explorer-notifications` — Fuzzy `QuickPickModel`, `ExplorerTreeModel`, `NotificationCenter`, and full `OxideWorkbench` integration.
-  - `phase-2/T030-T031-desktop-gpu-workbench-ui` — Hardware-accelerated Desktop IDE Window (`eframe`/`egui` behind `desktop-ui`), syntax-highlighted `EditorView`, live Open VSX pull panel, integrated terminal panel, and `oxide open .` launcher.
+- **Phase 3 Branches Merged (`phase-3/extension-host-and-lsp` -> `master`)**:
+  - `phase-3/bootstrap-phase2-done-and-adr0014` — ADR-0014 + Phase 2 completion markers.
+  - `phase-3/T040-ipc-transport-and-rpc-peer` — Bidirectional 13-byte binary `RpcPeer` + Windows Named Pipes + Unix Domain Sockets + cancellation propagation.
+  - `phase-3/T041-T042-js-ext-host-and-vscode-shim` — Supervised isolated JS Extension Host (`ProcessJsHostBackend` + watchdog) & embedded `require('vscode')` P0 API shim.
+  - `phase-3/T043-mainthread-rpc-handlers` — `DiagnosticStore`, `OutputChannelStore`, `StatusBarStore`, `LanguageFeatureRegistry`, live `bind_main_thread_rpc`, `oxide ext activate`, and `POST /v1/extensions/:id/activate`.
+  - `phase-3/T044-native-lsp-317-client` — Pure-Rust `Content-Length` JSON-RPC 2.0 `LspClient` + Tier 1 `LspManager` presets + live Desktop Problems/Output/StatusBar/Extension Activation UI hooks.
+  - `phase-3/docs-and-handoff` — Parity Matrix, `TASKS.md`, `HANDOFF.md`, and `0004-phase3-extension-host-and-lsp-handoff.md`.
 
 ---
 
-## 2. Verification Status & User Interactive Testing Checklist (Phase 2 Gate)
+## 2. Verification Status & User Interactive Testing Checklist (Phase 3 Gate)
 
-- **Verified Automatically on Rust `1.101.0`**:
+- **Verified Automatically on Rust `1.101.0` + Node.js**:
   - `cargo fmt --all -- --check` — **PASS**
   - `cargo clippy --workspace --all-targets --all-features --offline -- -D warnings` — **PASS (0 warnings)**
   - `cargo check --workspace --no-default-features --offline` — **PASS**
-  - `cargo test --workspace --all-features --offline` — **PASS (`44 passed, 0 failed`)**
+  - `cargo test --workspace --all-features --offline` — **PASS (`49 passed, 0 failed`)**
 
-### Interactive Desktop Smoke Test (Run on Your Machine)
+### Interactive Smoke Tests (Run on Your Machine)
 ```powershell
-# 1. Launch the live OxideCode GPU Desktop IDE on this repository!
+# 1. Run all 49 unit + live binary-RPC JS Extension Host + LSP 3.17 tests:
+cargo test --workspace --all-features
+
+# 2. Pull a REAL JavaScript VS Code extension directly from Open VSX and activate it in OxideCode's isolated JS host!
+cargo run -p oxide-cli -- ext pull usernamehw.errorlens
+cargo run -p oxide-cli -- ext activate usernamehw.errorlens
+
+# 3. Launch the GPU Desktop IDE and verify Phase 3 live panels:
 cargo run -p oxide-cli -- open .
-
-# Inside the OxideCode window, try:
-# - Explorer sidebar: click `crates` -> `oxide-editor` -> `src` -> `piece_tree.rs` (syntax highlighted!)
-# - Status Bar (bottom-right theme dropdown) or Ctrl+Shift+P: switch to Dracula Theme (loaded live from your .rvx!)
-# - Extensions sidebar (EXT): pull `Catppuccin.catppuccin-vsc` live from Open VSX inside the GUI!
-# - Search sidebar (SRC): run a native Ripgrep search for `PieceTreeTextBuffer`
-# - Source Control sidebar (GIT): view live branch & working tree status
-# - Ctrl+` (or TRM button): run `git status` or `dir` inside the live ConPTY PowerShell terminal!
-# - Ctrl+P: fuzzy Quick Open any workspace file; Ctrl+S to save; Ctrl+Z / Ctrl+Y undo/redo!
-
-# 2. Verify headless CI mode still works without launching a window:
-cargo run -p oxide-cli -- open . --headless
+# Inside the window:
+# - Extensions (EXT) sidebar: click "Activate" on an installed extension -> badge switches to ACTIVE
+# - Command Palette (Ctrl+Shift+P): run extension commands (`Ext: ...`) or `LSP: Start Language Server for Active File`
+# - Status Bar: click `E:0 W:0` to open the live Problems panel, and view live Extension Status Bar items
+# - Output panel: pick an Extension or LSP output channel from the dropdown
 ```
 
 ---
 
 ## 3. Next Phase (Blocked Pending User Approval)
-Upon your approval of Phase 2, **Phase 3 — Isolated Extension Host (`deno_core`/V8) & P0 `vscode.*` APIs** (`T040`–`T044` on `phase-3/extension-host-and-lsp`) will implement:
-- `T040`: OS IPC transport (Windows Named Pipes / Unix Domain Sockets) + Extension Host process watchdog
-- `T041`: Embedded JS/TS Extension Host runtime executing real CommonJS/ESM VS Code extensions
-- `T042`: JS `vscode` API shim (`commands`, `window`, `workspace`, `languages`, `env`, `extensions`, `l10n`) wired over `oxide-rpc`
-- `T043`: Workbench `MainThread*` P0 RPC handlers
-- `T044`: Native LSP 3.17 client & `vscode-languageclient` integration (`rust-analyzer`, `prettier`, `eslint`)
+Upon your approval of Phase 3, **Phase 4 — Tier 4 Native Addons, DAP Debugging, SecretStorage, SCM & Tasks** (`T050`–`T054` on `phase-4/tier4-dap-secrets-and-tasks`) will implement:
+- `T050`: Native Rust ops for Known-Native Replacement Table (`@vscode/ripgrep`, `node-pty`, `vscode-oniguruma`, `keytar`, `@parcel/watcher`)
+- `T051`: Tier 4 Isolated N-API Sidecar Extension Host speaking identical `oxide-rpc`
+- `T052`: OS Keychain/DPAPI `SecretStorageService` + `MainThreadAuthentication` / `MainThreadSecretState`
+- `T053`: Native DAP Debug Engine (`oxide-dap`), Breakpoints, Call Stack, Variables UI & `vscode.debug` RPC
+- `T054`: `vscode.tasks`, `vscode.scm`, `vscode.tests`, and `vscode.comments` RPC proxies & UI panels
