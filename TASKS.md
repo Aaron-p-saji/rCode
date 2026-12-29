@@ -48,13 +48,13 @@
 
 | ID | Task | Owner | Target Crate | Deps | Status | Acceptance Criteria |
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
-| `T030` | Integrate feature-gated GPU Desktop Workbench shell (`desktop-ui` via `eframe`/`egui` per ADR-0013) behind `oxide-workbench::ui` | `03-workbench-ui` | `oxide-workbench`, `oxide-cli` | `T023` | `[~]` | Implemented on `phase-2/T030-T031-desktop-gpu-workbench-ui`; Activity Bar, Sidebars, Tabs, Bottom Panel, Status Bar + `--headless` mode |
-| `T031` | Build GPU `EditorView` (line gutter, TextMate + `ThemeScopeMatcher` syntax highlighting, live `.rvx` theme styling, undo/redo/save) | `03-workbench-ui` | `oxide-workbench` | `T030` | `[~]` | Implemented on `phase-2/T030-T031-desktop-gpu-workbench-ui`; passes Clippy `--all-features` & headless checks |
-| `T032` | Build Command Palette (`QuickPickModel`), File Explorer (`ExplorerTreeModel`), `NotificationCenter`, and full Workbench wiring | `03-workbench-ui` | `oxide-workbench` | `T030` | `[~]` | Implemented on `phase-2/T032-quickpick-explorer-notifications`; fuzzy scoring & tree tests passing |
-| `T033` | Implement isolated debounced `FileWatcherService` (`notify` + storm exclusion) | `06-lsp-dap-term` | `oxide-workbench` | `T024` | `[~]` | Implemented on `phase-2/T033-file-watcher-service`; coalescing & exclusion tests passing |
-| `T034` | Implement native Ripgrep Workspace Search & Replace (`grep-searcher` + `grep-regex` + `ignore`) | `06-lsp-dap-term` | `oxide-workbench` | `T032` | `[~]` | Implemented on `phase-2/T034-ripgrep-workspace-search`; `.gitignore` search & Replace All tests passing |
-| `T035` | Implement isolated `PtyHostService` (`portable-pty` ConPTY/POSIX + `vt100` emulator) + Terminal Panel | `06-lsp-dap-term` | `oxide-workbench` | `T030` | `[~]` | Implemented on `phase-2/T035-pty-terminal-host`; VT100 ANSI snapshot & multi-session tests passing |
-| `T036` | Implement `GitScmService` (status, stage/unstage, commit, Myers diff hunks) & persistent `redb` `StorageService` | `06-lsp-dap-term` | `oxide-platform`, `oxide-workbench` | `T032` | `[~]` | Implemented on `phase-2/T036-storage-and-git-scm`; temp Git repo & `redb` reopen ACID tests passing |
+| `T030` | Integrate feature-gated GPU Desktop Workbench shell (`desktop-ui` via `eframe`/`egui` per ADR-0013) behind `oxide-workbench::ui` | `03-workbench-ui` | `oxide-workbench`, `oxide-cli` | `T023` | `[x]` | Verified & approved on `master`: Activity Bar, Sidebars, Tabs, Bottom Panel, Status Bar + `--headless` mode |
+| `T031` | Build GPU `EditorView` (line gutter, TextMate + `ThemeScopeMatcher` syntax highlighting, live `.rvx` theme styling, undo/redo/save) | `03-workbench-ui` | `oxide-workbench` | `T030` | `[x]` | Verified & approved on `master`: Clippy `--all-features` & headless checks green |
+| `T032` | Build Command Palette (`QuickPickModel`), File Explorer (`ExplorerTreeModel`), `NotificationCenter`, and full Workbench wiring | `03-workbench-ui` | `oxide-workbench` | `T030` | `[x]` | Verified & approved on `master`: fuzzy scoring & tree tests passing |
+| `T033` | Implement isolated debounced `FileWatcherService` (`notify` + storm exclusion) | `06-lsp-dap-term` | `oxide-workbench` | `T024` | `[x]` | Verified & approved on `master`: coalescing & exclusion tests passing |
+| `T034` | Implement native Ripgrep Workspace Search & Replace (`grep-searcher` + `grep-regex` + `ignore`) | `06-lsp-dap-term` | `oxide-workbench` | `T032` | `[x]` | Verified & approved on `master`: `.gitignore` search & Replace All tests passing |
+| `T035` | Implement isolated `PtyHostService` (`portable-pty` ConPTY/POSIX + `vt100` emulator) + Terminal Panel | `06-lsp-dap-term` | `oxide-workbench` | `T030` | `[x]` | Verified & approved on `master`: VT100 ANSI snapshot & multi-session tests passing |
+| `T036` | Implement `GitScmService` (status, stage/unstage, commit, Myers diff hunks) & persistent `redb` `StorageService` | `06-lsp-dap-term` | `oxide-platform`, `oxide-workbench` | `T032` | `[x]` | Verified & approved on `master`: temp Git repo & `redb` reopen ACID tests passing |
 
 ---
 

@@ -20,3 +20,4 @@ This directory captures every significant architectural decision in **OxideCode*
 | [0011](file:///d:/Other%20Proj/rust-vscode/docs/adr/0011-terminal-pty-and-file-watcher-utility-services.md) | Isolated `ptyHost`, `fileWatcher`, and Native Ripgrep Utility Services | Accepted | Developer Workflow |
 | [0012](file:///d:/Other%20Proj/rust-vscode/docs/adr/0012-security-sandboxing-capability-audit-and-supply-chain.md) | Security Sandboxing, Capability Auditing & Supply-Chain Hardening | Accepted | Security |
 | [0013](file:///d:/Other%20Proj/rust-vscode/docs/adr/0013-phase2-desktop-ui-eframe-and-pure-rust-dev-services.md) | Phase 2 Desktop GPU UI (`eframe`/`egui`) & Pure-Rust Developer Services | Accepted | UI / Dev Workflow |
+| [0014](file:///d:/Other%20Proj/rust-vscode/docs/adr/0014-phase3-ipc-ext-host-js-bridge-and-lsp-client.md) | Phase 3 Binary IPC `RpcPeer`, Isolated JS ExtHost Bridge & Native LSP 3.17 | Accepted | ExtHost / RPC / LSP |
