@@ -7,7 +7,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use oxide_base::{CancellationToken, Uri};
 use oxide_ext_converter::{ConverterConfig, ExtensionHandler, PullRequest, DEFAULT_OPEN_VSX_URL};
-use oxide_platform::{StorageService, WorkspaceTrustState};
+use oxide_platform::{SecretStorageService, StorageService, WorkspaceTrustState};
 use oxide_workbench::{bind_main_thread_rpc, FileWatcherService, OxideWorkbench, WatcherConfig};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -117,17 +117,24 @@ async fn main() -> Result<()> {
         ..ConverterConfig::default()
     };
     let handler = Arc::new(ExtensionHandler::new(config)?);
-    let storage_path = cli
+    let store_root = cli
         .store
         .parent()
-        .unwrap_or_else(|| std::path::Path::new(".oxide-store"))
-        .join("state.redb");
+        .unwrap_or_else(|| std::path::Path::new(".oxide-store"));
+    let storage_path = store_root.join("state.redb");
     let storage = StorageService::open(&storage_path)
         .map(Arc::new)
         .unwrap_or_else(|_| Arc::new(StorageService::in_memory()));
-    let workbench = Arc::new(OxideWorkbench::with_storage(
+    let secrets = SecretStorageService::open(
+        &store_root.join("secrets.redb"),
+        &store_root.join("secret.key"),
+    )
+    .or_else(|_| SecretStorageService::in_memory())
+    .map(Arc::new)?;
+    let workbench = Arc::new(OxideWorkbench::with_storage_and_secrets(
         WorkspaceTrustState::Trusted,
         storage,
+        secrets,
     ));
     bind_main_thread_rpc(&workbench);
 
