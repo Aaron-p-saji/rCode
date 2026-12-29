@@ -279,8 +279,9 @@ impl ExtensionRuntimeBackend for ProcessJsHostBackend {
                 reason: "extension has no main/browser entrypoint".into(),
             })?;
 
-        let ext_dir = ext.rvx_dir.join("payload").join("extension");
-        let entry_path = resolve_js_entrypoint(&ext_dir, entry_rel);
+        let raw_ext_dir = ext.rvx_dir.join("payload").join("extension");
+        let ext_dir = absolutize_for_node(&raw_ext_dir);
+        let entry_path = absolutize_for_node(&resolve_js_entrypoint(&ext_dir, entry_rel));
         let peer = self.ensure_peer().await?;
 
         peer.call(
@@ -324,6 +325,26 @@ fn resolve_js_entrypoint(ext_dir: &std::path::Path, entry_rel: &str) -> PathBuf 
         return with_js;
     }
     direct
+}
+
+/// Converts a potentially relative path into a clean OS absolute path without Windows `\\?\` prefix
+/// so Node.js `require(entryPath)` resolves the exact module regardless of bootstrapper temp dir.
+fn absolutize_for_node(path: &std::path::Path) -> PathBuf {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    let s = abs.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        abs
+    }
 }
 
 #[cfg(test)]
@@ -512,5 +533,13 @@ mod tests {
         assert_eq!(hover["contents"][0], "**OxideHover** at line 4");
 
         host.shutdown().await;
+    }
+
+    #[test]
+    fn absolutize_for_node_converts_relative_paths_and_strips_verbatim_prefix() {
+        let rel = PathBuf::from("Cargo.toml");
+        let abs = absolutize_for_node(&rel);
+        assert!(abs.is_absolute());
+        assert!(!abs.to_string_lossy().starts_with(r"\\?\"));
     }
 }
