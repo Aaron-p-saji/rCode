@@ -13,6 +13,7 @@
 //!   Welcome Start/Recent/Walkthroughs cards, Breakpoint Gutter, Code Minimap & 22px Status Bar
 //! - ZERO missing Unicode tofu boxes (`□`): 100% crisp vector `egui::Painter` icons.
 
+use crate::ui::explorer_view::ExplorerViewState;
 use crate::ui::extensions_view::ExtensionsMarketplaceState;
 use crate::ui::find_widget::FindReplaceWidget;
 use crate::ui::icons::{
@@ -76,12 +77,8 @@ pub struct OxideDesktopApp {
     quick_access_selected: usize,
     quick_access_focus: bool,
 
-    // Explorer state
-    creating_new_file: bool,
-    creating_new_folder: bool,
-    new_entry_name: String,
-    outline_expanded: bool,
-    timeline_expanded: bool,
+    // Explorer state (delegated to `ui/explorer_view.rs`)
+    explorer_view: ExplorerViewState,
 
     // Ripgrep Search sidebar state
     search_pattern: String,
@@ -154,11 +151,7 @@ impl OxideDesktopApp {
             quick_access_query: String::new(),
             quick_access_selected: 0,
             quick_access_focus: false,
-            creating_new_file: false,
-            creating_new_folder: false,
-            new_entry_name: String::new(),
-            outline_expanded: false,
-            timeline_expanded: false,
+            explorer_view: ExplorerViewState::default(),
             search_pattern: String::new(),
             replace_pattern: String::new(),
             search_case_sensitive: false,
@@ -1581,7 +1574,7 @@ impl OxideDesktopApp {
                 );
 
                 match active_view {
-                    ActivityView::Explorer => self.render_explorer_panel(ui, palette),
+                    ActivityView::Explorer => self.render_explorer_panel(ctx, ui, palette),
                     ActivityView::Search => {
                         egui::Frame::new()
                             .inner_margin(Margin::symmetric(10, 8))
@@ -1620,279 +1613,33 @@ impl OxideDesktopApp {
             });
     }
 
-    /// Explorer View matching Img 2: Header + Workspace Toolbar + Crisp Vector Tree + Bottom Outline & Timeline.
-    fn render_explorer_panel(&mut self, ui: &mut egui::Ui, palette: &ResolvedUiPalette) {
-        // 1. Top "Explorer" Title Row (35px)
-        egui::Frame::new()
-            .inner_margin(Margin::symmetric(14, 9))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Explorer")
-                            .size(11.5)
-                            .color(palette.editor_fg),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let _ = icon_button(
-                            ui,
-                            Codicon::MoreDots,
-                            20.0,
-                            13.0,
-                            "Views and More Actions",
-                            palette.muted_fg,
-                            palette.hover_bg,
-                        );
-                    });
-                });
-            });
-
-        // 2. Workspace Section Header (`v rust-vscode` + 4 crisp vector actions)
-        egui::Frame::new()
-            .inner_margin(Margin::symmetric(6, 3))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
-                    inline_icon(ui, Codicon::ChevronDown, 12.0, palette.editor_fg);
-                    ui.label(
-                        RichText::new(self.workspace_name())
-                            .size(11.5)
-                            .strong()
-                            .color(palette.editor_fg),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
-                        if icon_button(
-                            ui,
-                            Codicon::CollapseAll,
-                            20.0,
-                            13.0,
-                            "Collapse Folders in Explorer",
-                            palette.muted_fg,
-                            palette.hover_bg,
-                        )
-                        .clicked()
-                        {
-                            let root = self.workspace_root();
-                            if let Ok(mut exp) = self.workbench.explorer.write() {
-                                *exp = Some(crate::ExplorerTreeModel::open(root));
-                            }
-                        }
-                        if icon_button(
-                            ui,
-                            Codicon::Refresh,
-                            20.0,
-                            13.0,
-                            "Refresh Explorer",
-                            palette.muted_fg,
-                            palette.hover_bg,
-                        )
-                        .clicked()
-                        {
-                            if let Ok(mut exp) = self.workbench.explorer.write() {
-                                if let Some(tree) = exp.as_mut() {
-                                    tree.refresh();
-                                }
-                            }
-                        }
-                        if icon_button(
-                            ui,
-                            Codicon::NewFolder,
-                            20.0,
-                            13.0,
-                            "New Folder...",
-                            palette.muted_fg,
-                            palette.hover_bg,
-                        )
-                        .clicked()
-                        {
-                            self.creating_new_folder = !self.creating_new_folder;
-                            self.creating_new_file = false;
-                            self.new_entry_name.clear();
-                        }
-                        if icon_button(
-                            ui,
-                            Codicon::NewFile,
-                            20.0,
-                            13.0,
-                            "New File...",
-                            palette.muted_fg,
-                            palette.hover_bg,
-                        )
-                        .clicked()
-                        {
-                            self.creating_new_file = !self.creating_new_file;
-                            self.creating_new_folder = false;
-                            self.new_entry_name.clear();
-                        }
-                    });
-                });
-            });
-
-        // Inline New File / New Folder input
-        if self.creating_new_file || self.creating_new_folder {
-            egui::Frame::new()
-                .inner_margin(Margin::symmetric(10, 4))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let hint = if self.creating_new_folder {
-                            "folder-name"
-                        } else {
-                            "filename.rs"
-                        };
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.new_entry_name)
-                                .hint_text(hint)
-                                .desired_width(ui.available_width() - 36.0),
-                        );
-                        resp.request_focus();
-                        if ui.input(|i| i.key_pressed(Key::Escape)) {
-                            self.creating_new_file = false;
-                            self.creating_new_folder = false;
-                        }
-                        let submit = ui.small_button("OK").clicked()
-                            || (ui.input(|i| i.key_pressed(Key::Enter))
-                                && !self.new_entry_name.trim().is_empty());
-                        if submit && !self.new_entry_name.trim().is_empty() {
-                            let target = self.workspace_root().join(self.new_entry_name.trim());
-                            if self.creating_new_folder {
-                                let _ = std::fs::create_dir_all(&target);
-                            } else {
-                                if let Some(parent) = target.parent() {
-                                    let _ = std::fs::create_dir_all(parent);
-                                }
-                                if std::fs::write(&target, "").is_ok() {
-                                    let _ = self.workbench.open_file_from_disk(&target);
-                                    self.center_mode = ActiveCenterTab::File;
-                                    self.sync_active_editor_from_model();
-                                }
-                            }
-                            if let Ok(mut exp) = self.workbench.explorer.write() {
-                                if let Some(tree) = exp.as_mut() {
-                                    tree.refresh();
-                                }
-                            }
-                            self.creating_new_file = false;
-                            self.creating_new_folder = false;
-                            self.new_entry_name.clear();
-                        }
-                    });
-                });
-        }
-
-        // Reserve bottom space for pinned `Outline` & `Timeline` accordions (just like Img 2!)
-        let bottom_reserve = if self.outline_expanded || self.timeline_expanded {
-            160.0
-        } else {
-            54.0
-        };
-        let tree_height = (ui.available_height() - bottom_reserve).max(120.0);
-
-        let rows = self
-            .workbench
-            .explorer
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().map(|t| t.rows().to_vec()))
-            .unwrap_or_default();
+    /// Explorer View delegating to `ui/explorer_view.rs` (filter, right-click menu, F2 rename, Git badges, Outline).
+    fn render_explorer_panel(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        palette: &ResolvedUiPalette,
+    ) {
+        let root = self.workspace_root();
+        let ws_name = self.workspace_name();
         let active_path = self
             .active_editor_uri
             .as_ref()
             .map(|u| PathBuf::from(u.fs_path()));
 
-        let mut dir_to_toggle: Option<PathBuf> = None;
-        let mut file_to_open: Option<PathBuf> = None;
+        let outcome = self.explorer_view.render(
+            ui,
+            ctx,
+            palette,
+            &self.workbench,
+            &root,
+            &ws_name,
+            active_path.as_deref(),
+            &self.editor_buffer,
+            self.git_status_cache.as_ref(),
+        );
 
-        ScrollArea::vertical()
-            .id_salt("oxide_explorer_tree")
-            .max_height(tree_height)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = vec2(4.0, 1.0);
-                for node in rows {
-                    let is_selected = active_path.as_ref() == Some(&node.path);
-                    let row_w = ui.available_width();
-                    let (row_rect, row_resp) =
-                        ui.allocate_exact_size(vec2(row_w, 22.0), Sense::click());
-
-                    if is_selected {
-                        ui.painter()
-                            .rect_filled(row_rect, 0.0, palette.selection_bg);
-                    } else if row_resp.hovered() {
-                        ui.painter().rect_filled(row_rect, 0.0, palette.hover_bg);
-                    }
-
-                    let mut x = row_rect.min.x + 8.0 + (node.depth as f32) * 12.0;
-                    let cy = row_rect.center().y;
-                    let painter = ui.painter();
-
-                    if node.is_dir {
-                        let chev = if node.expanded {
-                            Codicon::ChevronDown
-                        } else {
-                            Codicon::ChevronRight
-                        };
-                        paint_codicon(
-                            painter,
-                            Rect::from_center_size(pos2(x + 5.0, cy), vec2(10.0, 10.0)),
-                            chev,
-                            palette.muted_fg,
-                        );
-                        x += 14.0;
-                        let folder = if node.expanded {
-                            Codicon::FolderOpen
-                        } else {
-                            Codicon::FolderClosed
-                        };
-                        paint_codicon(
-                            painter,
-                            Rect::from_center_size(pos2(x + 7.0, cy), vec2(14.0, 13.0)),
-                            folder,
-                            palette.muted_fg,
-                        );
-                        x += 18.0;
-                    } else {
-                        x += 10.0;
-                        let (badge, bcol) = file_type_badge(&node.name);
-                        painter.text(
-                            pos2(x + 8.0, cy),
-                            egui::Align2::CENTER_CENTER,
-                            badge,
-                            FontId::monospace(9.5),
-                            bcol,
-                        );
-                        x += 20.0;
-                    }
-
-                    painter.text(
-                        pos2(x, cy),
-                        egui::Align2::LEFT_CENTER,
-                        &node.name,
-                        FontId::proportional(12.5),
-                        if is_selected {
-                            Color32::WHITE
-                        } else {
-                            palette.editor_fg
-                        },
-                    );
-
-                    if row_resp.clicked() {
-                        if node.is_dir {
-                            dir_to_toggle = Some(node.path.clone());
-                        } else {
-                            file_to_open = Some(node.path.clone());
-                        }
-                    }
-                }
-            });
-
-        if let Some(dir) = dir_to_toggle {
-            if let Ok(mut exp) = self.workbench.explorer.write() {
-                if let Some(tree) = exp.as_mut() {
-                    tree.toggle_dir(&dir);
-                }
-            }
-        }
-        if let Some(file) = file_to_open {
+        if let Some(file) = outcome.open_file {
             if let Err(err) = self.workbench.open_file_from_disk(&file) {
                 if let Ok(mut n) = self.workbench.notifications.write() {
                     n.error(format!("Open failed: {err}"));
@@ -1901,68 +1648,36 @@ impl OxideDesktopApp {
             self.center_mode = ActiveCenterTab::File;
             self.sync_active_editor_from_model();
         }
-
-        // 3. Pinned Bottom Accordions: `Outline` & `Timeline` (matching Img 2!)
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-
-            // Timeline section
-            if self.timeline_expanded {
-                egui::Frame::new()
-                    .inner_margin(Margin::symmetric(14, 4))
-                    .show(ui, |ui| {
-                        let branch = self
-                            .git_status_cache
-                            .as_ref()
-                            .map(|g| format!("Branch: {} ({} changes)", g.branch, g.changes.len()))
-                            .unwrap_or_else(|| "No Git history in folder.".into());
-                        ui.label(RichText::new(branch).size(11.0).color(palette.muted_fg));
-                    });
+        if let Some(side_file) = outcome.open_to_side {
+            if let Err(err) = self.workbench.open_file_from_disk(&side_file) {
+                if let Ok(mut n) = self.workbench.notifications.write() {
+                    n.error(format!("Open failed: {err}"));
+                }
             }
-            if accordion_bar(ui, "Timeline", self.timeline_expanded, palette).clicked() {
-                self.timeline_expanded = !self.timeline_expanded;
+            self.center_mode = ActiveCenterTab::File;
+            self.sync_active_editor_from_model();
+        }
+        if let Some(line) = outcome.jump_to_line {
+            if let Some(uri) = self.active_editor_uri.clone() {
+                self.navigate_to_location(uri, line, true);
             }
-
-            // Outline section
-            if self.outline_expanded {
-                egui::Frame::new()
-                    .inner_margin(Margin::symmetric(14, 4))
-                    .show(ui, |ui| {
-                        let symbols: Vec<&str> = self
-                            .editor_buffer
-                            .lines()
-                            .filter(|l| {
-                                let t = l.trim();
-                                t.starts_with("pub fn ")
-                                    || t.starts_with("fn ")
-                                    || t.starts_with("pub struct ")
-                                    || t.starts_with("struct ")
-                                    || t.starts_with("# ")
-                            })
-                            .take(6)
-                            .collect();
-                        if symbols.is_empty() {
-                            ui.label(
-                                RichText::new("No symbols found in active editor.")
-                                    .size(11.0)
-                                    .color(palette.muted_fg),
-                            );
-                        } else {
-                            for s in symbols {
-                                ui.label(
-                                    RichText::new(s.trim())
-                                        .monospace()
-                                        .size(10.5)
-                                        .color(palette.muted_fg),
-                                );
-                            }
-                        }
-                    });
+        }
+        if let Some(text) = outcome.copy_text {
+            ctx.copy_text(text);
+        }
+        if outcome.refresh_git {
+            self.refresh_git_status();
+        }
+        if let Some(msg) = outcome.notify_info {
+            if let Ok(mut n) = self.workbench.notifications.write() {
+                n.info(msg);
             }
-            if accordion_bar(ui, "Outline", self.outline_expanded, palette).clicked() {
-                self.outline_expanded = !self.outline_expanded;
+        }
+        if let Some(err) = outcome.notify_error {
+            if let Ok(mut n) = self.workbench.notifications.write() {
+                n.error(err);
             }
-        });
+        }
     }
 
     /// 340px Right Secondary Side Bar (`AuxiliaryBarPart` — matching Img 2's right assistant pane!).
@@ -4498,42 +4213,6 @@ impl OxideDesktopApp {
             }
         }
     }
-}
-
-fn accordion_bar(
-    ui: &mut egui::Ui,
-    title: &str,
-    expanded: bool,
-    palette: &ResolvedUiPalette,
-) -> egui::Response {
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, 0.0, palette.hover_bg);
-    }
-    ui.painter().line_segment(
-        [rect.left_top(), rect.right_top()],
-        Stroke::new(1.0_f32, palette.border),
-    );
-    let chev = if expanded {
-        Codicon::ChevronDown
-    } else {
-        Codicon::ChevronRight
-    };
-    paint_codicon(
-        ui.painter(),
-        Rect::from_center_size(pos2(rect.min.x + 12.0, rect.center().y), vec2(10.0, 10.0)),
-        chev,
-        palette.muted_fg,
-    );
-    ui.painter().text(
-        pos2(rect.min.x + 22.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        title,
-        FontId::proportional(11.5),
-        palette.editor_fg,
-    );
-    resp
 }
 
 fn handle_frameless_window_resize(ctx: &egui::Context, is_maximized: bool) {
