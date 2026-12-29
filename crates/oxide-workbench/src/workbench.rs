@@ -1,23 +1,32 @@
 //! Top-level [`OxideWorkbench`] coordinator wiring Platform, Editor, RPC, Converter, and Host.
 
-use crate::{ColorTheme, ThemeRegistry, WorkbenchLayout};
+use crate::{
+    ColorTheme, ExplorerTreeModel, GitScmService, NotificationCenter, PtyHostService,
+    QuickPickModel, ThemeRegistry, WorkbenchLayout,
+};
 use oxide_base::Uri;
-use oxide_editor::{HighlighterRegistry, LanguageConfiguration, TextMateGrammar, TextModel};
+use oxide_editor::{
+    HighlighterRegistry, LanguageConfiguration, Position, Range, TextEdit, TextMateGrammar,
+    TextModel,
+};
 use oxide_ext_converter::{
     CompiledIconTheme, CompiledSnippetEntry, CompiledTier0Assets, ConvertedExtension,
 };
 use oxide_ext_host::{ExtensionHostError, ExtensionHostSupervisor};
 use oxide_platform::{
     CommandRegistry, ConfigScope, ConfigurationService, ContextKeyService, FileService,
-    KeybindingEntry, KeybindingResolver, ServiceRegistry, WorkspaceTrustService,
-    WorkspaceTrustState,
+    KeybindingEntry, KeybindingResolver, ServiceRegistry, StorageScope, StorageService,
+    WorkspaceTrustService, WorkspaceTrustState,
 };
 use oxide_rpc::RpcRouter;
 use std::collections::HashMap;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
 use tracing::info;
+
+const ACTIVE_THEME_STORAGE_KEY: &str = "workbench.colorTheme";
 
 #[derive(Debug, Error)]
 pub enum WorkbenchError {
@@ -27,7 +36,7 @@ pub enum WorkbenchError {
     Io(#[from] std::io::Error),
 }
 
-/// Core Workbench instance powering both headless tests and the GPUI desktop window.
+/// Core Workbench instance powering headless tests, CLI, and the desktop GPU window.
 pub struct OxideWorkbench {
     pub services: Arc<ServiceRegistry>,
     pub commands: Arc<CommandRegistry>,
@@ -35,6 +44,8 @@ pub struct OxideWorkbench {
     pub context_keys: Arc<ContextKeyService>,
     pub keybindings: Arc<KeybindingResolver>,
     pub files: Arc<FileService>,
+    pub storage: Arc<StorageService>,
+    pub pty: Arc<PtyHostService>,
     pub trust: Arc<WorkspaceTrustService>,
     pub rpc_router: Arc<RpcRouter>,
     pub ext_host: Arc<ExtensionHostSupervisor>,
@@ -44,17 +55,27 @@ pub struct OxideWorkbench {
     pub highlighters: RwLock<HighlighterRegistry>,
     pub snippets: RwLock<HashMap<String, Vec<CompiledSnippetEntry>>>,
     pub language_configs: RwLock<HashMap<String, LanguageConfiguration>>,
+    pub notifications: RwLock<NotificationCenter>,
+    pub quick_pick: RwLock<QuickPickModel>,
+    pub explorer: RwLock<Option<ExplorerTreeModel>>,
+    pub git: RwLock<Option<GitScmService>>,
+    pub workspace_root: RwLock<Option<PathBuf>>,
     models: RwLock<HashMap<Uri, TextModel>>,
 }
 
 impl OxideWorkbench {
     pub fn new(initial_trust: WorkspaceTrustState) -> Self {
+        Self::with_storage(initial_trust, Arc::new(StorageService::in_memory()))
+    }
+
+    pub fn with_storage(initial_trust: WorkspaceTrustState, storage: Arc<StorageService>) -> Self {
         let services = Arc::new(ServiceRegistry::new());
         let commands = Arc::new(CommandRegistry::new());
         let config = Arc::new(ConfigurationService::new());
         let context_keys = Arc::new(ContextKeyService::new());
         let keybindings = Arc::new(KeybindingResolver::new());
         let files = Arc::new(FileService::new());
+        let pty = Arc::new(PtyHostService::new());
         let trust = Arc::new(WorkspaceTrustService::new(initial_trust));
         let rpc_router = Arc::new(RpcRouter::new());
         let ext_host = Arc::new(ExtensionHostSupervisor::new(
@@ -67,6 +88,7 @@ impl OxideWorkbench {
         services.register(Arc::clone(&context_keys));
         services.register(Arc::clone(&keybindings));
         services.register(Arc::clone(&files));
+        services.register(Arc::clone(&storage));
         services.register(Arc::clone(&trust));
 
         Self {
@@ -76,6 +98,8 @@ impl OxideWorkbench {
             context_keys,
             keybindings,
             files,
+            storage,
+            pty,
             trust,
             rpc_router,
             ext_host,
@@ -85,20 +109,62 @@ impl OxideWorkbench {
             highlighters: RwLock::new(HighlighterRegistry::with_builtins()),
             snippets: RwLock::new(HashMap::new()),
             language_configs: RwLock::new(HashMap::new()),
+            notifications: RwLock::new(NotificationCenter::default()),
+            quick_pick: RwLock::new(QuickPickModel::default()),
+            explorer: RwLock::new(None),
+            git: RwLock::new(None),
+            workspace_root: RwLock::new(None),
             models: RwLock::new(HashMap::new()),
         }
     }
 
+    /// Opens a workspace folder, initializing Explorer tree, Git SCM discovery, and saved theme.
+    pub fn open_workspace_folder(&self, root: &Path) {
+        let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if let Ok(mut ws) = self.workspace_root.write() {
+            *ws = Some(canonical.clone());
+        }
+        if let Ok(mut exp) = self.explorer.write() {
+            *exp = Some(ExplorerTreeModel::open(canonical.clone()));
+        }
+        if let Ok(mut git) = self.git.write() {
+            *git = GitScmService::discover(&canonical);
+        }
+        if let Ok(Some(saved_theme)) = self
+            .storage
+            .get(StorageScope::Global, ACTIVE_THEME_STORAGE_KEY)
+        {
+            if let Ok(mut themes) = self.themes.write() {
+                themes.set_active(&saved_theme);
+            }
+        }
+    }
+
+    /// Opens a file on disk into an editor tab with automatic language detection.
+    pub fn open_file_from_disk(&self, path: &Path) -> Result<Uri, WorkbenchError> {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let uri = Uri::file(&canonical);
+        let already_open = self
+            .models
+            .read()
+            .map(|m| m.contains_key(&uri))
+            .unwrap_or(false);
+        if already_open {
+            if let Ok(mut layout) = self.layout.write() {
+                let label = file_label(&uri);
+                layout.open_tab(uri.clone(), label);
+            }
+            return Ok(uri);
+        }
+        let content = fs::read_to_string(&canonical)?;
+        let lang = detect_language_id(&canonical);
+        self.open_text_document(uri.clone(), lang, &content);
+        Ok(uri)
+    }
+
     /// Opens a text document in the Workbench, creating its [`TextModel`] and editor tab.
     pub fn open_text_document(&self, uri: Uri, language_id: &str, content: &str) {
-        let label = uri
-            .path()
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Untitled")
-            .to_string();
-
+        let label = file_label(&uri);
         if let Ok(mut models) = self.models.write() {
             models.insert(
                 uri.clone(),
@@ -108,6 +174,110 @@ impl OxideWorkbench {
         if let Ok(mut layout) = self.layout.write() {
             layout.open_tab(uri, label);
         }
+    }
+
+    /// Returns `(text, language_id, is_dirty, version_id)` for an open document.
+    pub fn document_snapshot(&self, uri: &Uri) -> Option<(String, String, bool, u64)> {
+        let models = self.models.read().ok()?;
+        let model = models.get(uri)?;
+        Some((
+            model.text(),
+            model.language_id().to_string(),
+            model.is_dirty(),
+            model.version_id(),
+        ))
+    }
+
+    /// Replaces the document text through [`TextModel::apply_edits`] preserving Undo/Redo history.
+    pub fn replace_document_text(&self, uri: &Uri, new_text: &str) {
+        let mut changed = false;
+        if let Ok(mut models) = self.models.write() {
+            if let Some(model) = models.get_mut(uri) {
+                if model.text() != new_text {
+                    let end = model.position_at_end();
+                    model.apply_edits(vec![TextEdit {
+                        range: Range::new(Position::new(0, 0), end),
+                        text: new_text.to_string(),
+                    }]);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            if let Ok(mut layout) = self.layout.write() {
+                layout.set_tab_dirty(uri, true);
+            }
+        }
+    }
+
+    pub fn undo_document(&self, uri: &Uri) -> bool {
+        if let Ok(mut models) = self.models.write() {
+            if let Some(model) = models.get_mut(uri) {
+                return model.undo().is_some();
+            }
+        }
+        false
+    }
+
+    pub fn redo_document(&self, uri: &Uri) -> bool {
+        if let Ok(mut models) = self.models.write() {
+            if let Some(model) = models.get_mut(uri) {
+                return model.redo().is_some();
+            }
+        }
+        false
+    }
+
+    /// Saves an open `file://` document to disk and clears its dirty badge.
+    pub fn save_document(&self, uri: &Uri) -> Result<(), WorkbenchError> {
+        let text = self
+            .models
+            .read()
+            .ok()
+            .and_then(|m| m.get(uri).map(TextModel::text));
+        let Some(text) = text else {
+            return Ok(());
+        };
+        if uri.scheme() == "file" {
+            let path = PathBuf::from(uri.fs_path());
+            fs::write(&path, text)?;
+        }
+        if let Ok(mut models) = self.models.write() {
+            if let Some(model) = models.get_mut(uri) {
+                model.mark_saved();
+            }
+        }
+        if let Ok(mut layout) = self.layout.write() {
+            layout.set_tab_dirty(uri, false);
+        }
+        if let Ok(mut notifs) = self.notifications.write() {
+            notifs.info(format!("Saved {}", file_label(uri)));
+        }
+        Ok(())
+    }
+
+    pub fn close_document(&self, uri: &Uri) {
+        if let Ok(mut layout) = self.layout.write() {
+            layout.close_tab(uri);
+        }
+        if let Ok(mut models) = self.models.write() {
+            models.remove(uri);
+        }
+    }
+
+    /// Switches active Color Theme and persists it to [`StorageService`].
+    pub fn set_active_theme(&self, theme_id: &str) -> bool {
+        let ok = self
+            .themes
+            .write()
+            .map(|mut t| t.set_active(theme_id))
+            .unwrap_or(false);
+        if ok {
+            let _ = self
+                .storage
+                .set(StorageScope::Global, ACTIVE_THEME_STORAGE_KEY, theme_id);
+        }
+        ok
     }
 
     /// Mounts a converted `.rvx` VS Code extension directly into the live Workbench:
@@ -139,8 +309,15 @@ impl OxideWorkbench {
         let tier0_path = loaded.rvx_dir.join("assets").join("tier0.compiled.json");
         if let Ok(bytes) = fs::read(&tier0_path) {
             if let Ok(assets) = serde_json::from_slice::<CompiledTier0Assets>(&bytes) {
+                let saved_theme = self
+                    .storage
+                    .get(StorageScope::Global, ACTIVE_THEME_STORAGE_KEY)
+                    .ok()
+                    .flatten();
+
                 if let Ok(mut themes) = self.themes.write() {
                     for compiled in assets.color_themes {
+                        let id = compiled.id.clone();
                         themes.register(ColorTheme {
                             id: compiled.id,
                             label: compiled.label,
@@ -148,6 +325,9 @@ impl OxideWorkbench {
                             colors: compiled.colors,
                             token_colors: compiled.token_colors,
                         });
+                        if saved_theme.as_deref() == Some(id.as_str()) {
+                            themes.set_active(&id);
+                        }
                     }
                 }
                 if let Ok(mut icons) = self.icon_themes.write() {
@@ -188,6 +368,44 @@ impl OxideWorkbench {
         );
         Ok(())
     }
+}
+
+/// Maps common file extensions to canonical VS Code language IDs.
+pub fn detect_language_id(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("rs") => "rust",
+        Some("ts") => "typescript",
+        Some("tsx") => "typescriptreact",
+        Some("js" | "mjs" | "cjs") => "javascript",
+        Some("jsx") => "javascriptreact",
+        Some("json" | "jsonc") => "json",
+        Some("toml") => "toml",
+        Some("md" | "markdown") => "markdown",
+        Some("py") => "python",
+        Some("go") => "go",
+        Some("c" | "h") => "c",
+        Some("cpp" | "cc" | "cxx" | "hpp") => "cpp",
+        Some("html" | "htm") => "html",
+        Some("css") => "css",
+        Some("yaml" | "yml") => "yaml",
+        Some("sh" | "bash") => "shellscript",
+        Some("ps1") => "powershell",
+        _ => "plaintext",
+    }
+}
+
+fn file_label(uri: &Uri) -> String {
+    uri.path()
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Untitled")
+        .to_string()
 }
 
 #[cfg(test)]

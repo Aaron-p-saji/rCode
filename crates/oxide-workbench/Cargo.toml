@@ -8,18 +8,31 @@ repository.workspace = true
 license.workspace = true
 description = "Framework-agnostic Workbench shell state and extension integration mirroring src/vs/workbench"
 
+[features]
+default = []
+desktop-ui = ["dep:eframe", "dep:egui"]
+
 [dependencies]
+eframe = { workspace = true, optional = true }
+egui = { workspace = true, optional = true }
+grep-regex.workspace = true
+grep-searcher.workspace = true
+ignore.workspace = true
+notify.workspace = true
 oxide-base.workspace = true
 oxide-editor.workspace = true
 oxide-ext-converter.workspace = true
 oxide-ext-host.workspace = true
 oxide-platform.workspace = true
 oxide-rpc.workspace = true
+portable-pty.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+vt100.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

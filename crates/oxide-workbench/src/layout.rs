@@ -94,4 +94,39 @@ impl WorkbenchLayout {
             group.active_tab = Some(group.tabs.len() - 1);
         }
     }
+
+    /// Returns the currently focused [`EditorTab`] URI, if any.
+    pub fn active_tab_uri(&self) -> Option<Uri> {
+        let group = self
+            .editor_groups
+            .iter()
+            .find(|g| g.id == self.active_group_id)?;
+        let idx = group.active_tab?;
+        group.tabs.get(idx).map(|t| t.uri.clone())
+    }
+
+    /// Marks the tab matching `uri` as dirty or clean.
+    pub fn set_tab_dirty(&mut self, uri: &Uri, dirty: bool) {
+        for group in &mut self.editor_groups {
+            for tab in &mut group.tabs {
+                if &tab.uri == uri {
+                    tab.is_dirty = dirty;
+                }
+            }
+        }
+    }
+
+    /// Closes the tab matching `uri` and updates `active_tab` cleanly.
+    pub fn close_tab(&mut self, uri: &Uri) {
+        for group in &mut self.editor_groups {
+            if let Some(pos) = group.tabs.iter().position(|t| &t.uri == uri) {
+                group.tabs.remove(pos);
+                group.active_tab = if group.tabs.is_empty() {
+                    None
+                } else {
+                    Some(pos.min(group.tabs.len() - 1))
+                };
+            }
+        }
+    }
 }
