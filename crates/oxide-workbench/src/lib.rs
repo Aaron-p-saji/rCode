@@ -8,6 +8,9 @@ pub mod themes;
 pub mod workbench;
 
 pub use contrib::git::{GitChangeEntry, GitError, GitFileStatus, GitRepoStatus, GitScmService};
+pub use contrib::watcher::{
+    FileWatcherService, WatchEvent, WatchEventKind, WatcherConfig, WatcherError,
+};
 pub use layout::{ActivityView, EditorGroup, EditorTab, PanelTab, WorkbenchLayout};
 pub use themes::{ColorTheme, ThemeRegistry};
 pub use workbench::{OxideWorkbench, WorkbenchError};
