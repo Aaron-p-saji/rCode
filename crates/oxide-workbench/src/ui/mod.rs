@@ -6,6 +6,7 @@ pub mod explorer_view;
 pub mod extensions_view;
 pub mod find_widget;
 pub mod icons;
+pub mod notifications_center;
 pub mod quick_access;
 pub mod theme_bridge;
 
@@ -23,6 +24,9 @@ pub use find_widget::{FindMatch, FindReplaceWidget, FindWidgetOutcome};
 pub use icons::{
     activity_bar_icon_button, file_type_badge, icon_button, inline_icon, paint_code_minimap,
     paint_codicon, window_control_button, Codicon,
+};
+pub use notifications_center::{
+    convert_eol, detect_eol_label, NotificationCenterState, SUPPORTED_LANGUAGE_MODES,
 };
 pub use quick_access::{
     extract_document_symbols, parse_goto_line_query, search_workspace_symbols, GotoLineTarget,

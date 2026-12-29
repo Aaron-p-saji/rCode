@@ -21,6 +21,9 @@ use crate::ui::icons::{
     activity_bar_icon_button, file_type_badge, icon_button, inline_icon, paint_code_minimap,
     paint_codicon, window_control_button, Codicon,
 };
+use crate::ui::notifications_center::{
+    convert_eol, detect_eol_label, NotificationCenterState, SUPPORTED_LANGUAGE_MODES,
+};
 use crate::ui::quick_access::{
     extract_document_symbols, parse_goto_line_query, search_workspace_symbols, NavigationHistory,
     QuickAccessMode,
@@ -28,8 +31,8 @@ use crate::ui::quick_access::{
 use crate::ui::theme_bridge::{build_highlighted_layout_job_with_find, ResolvedUiPalette};
 use crate::{
     audit_workbench_accessibility, ActivityView, ChatTurnRecord, DebugSessionStatus, GitRepoStatus,
-    LaunchConfiguration, NotificationSeverity, OxideWorkbench, PanelTab, QuickPickCategory,
-    QuickPickItem, SearchQuery, SearchResponse, WorkspaceSearchService,
+    LaunchConfiguration, OxideWorkbench, PanelTab, QuickPickCategory, QuickPickItem, SearchQuery,
+    SearchResponse, WorkspaceSearchService,
 };
 use egui::{
     pos2, vec2, Align, Color32, CornerRadius, FontId, Key, Layout, Margin, Rect, RichText,
@@ -83,6 +86,8 @@ pub struct OxideDesktopApp {
     quick_access_query: String,
     quick_access_selected: usize,
     quick_access_focus: bool,
+    notifications_center: NotificationCenterState,
+    language_overrides: std::collections::HashMap<Uri, String>,
 
     // Explorer state (delegated to `ui/explorer_view.rs`)
     explorer_view: ExplorerViewState,
@@ -163,6 +168,8 @@ impl OxideDesktopApp {
             quick_access_query: String::new(),
             quick_access_selected: 0,
             quick_access_focus: false,
+            notifications_center: NotificationCenterState::default(),
+            language_overrides: std::collections::HashMap::new(),
             explorer_view: ExplorerViewState::default(),
             search_pattern: String::new(),
             replace_pattern: String::new(),
@@ -2868,17 +2875,20 @@ impl OxideDesktopApp {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
 
-                    // Remote Indicator Pill (`><` pure vector chevrons)
+                    // Official VS Code Remote Indicator Pill (`statusBarItem.remoteBackground: #0078D4`)
                     let (rem_r, rem_resp) =
-                        ui.allocate_exact_size(vec2(32.0, 22.0), Sense::click());
-                    if rem_resp.hovered() {
-                        ui.painter().rect_filled(rem_r, 0.0, palette.hover_bg);
-                    }
+                        ui.allocate_exact_size(vec2(34.0, 22.0), Sense::click());
+                    let rem_fill = if rem_resp.hovered() {
+                        palette.button_hover_bg
+                    } else {
+                        palette.remote_bg
+                    };
+                    ui.painter().rect_filled(rem_r, 0.0, rem_fill);
                     paint_codicon(
                         ui.painter(),
                         Rect::from_center_size(rem_r.center(), vec2(12.0, 10.0)),
                         Codicon::RemoteArrows,
-                        palette.status_bar_fg,
+                        palette.remote_fg,
                     );
                     if rem_resp
                         .on_hover_text("Open Remote Window (`oxide remote serve`)")
@@ -2980,28 +2990,53 @@ impl OxideDesktopApp {
                         self.execute_extension_command_async(cmd);
                     }
 
-                    // Right-aligned Status Bar info
+                    // Right-aligned Interactive VS Code Status Bar controls
+                    let notif_count = self
+                        .workbench
+                        .notifications
+                        .read()
+                        .map(|n| n.active().len())
+                        .unwrap_or(0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(6.0);
+
+                        // Notifications Bell + live unread count -> toggles Notification Center Drawer
+                        let bell_col = if self.notifications_center.drawer_open || notif_count > 0 {
+                            palette.link_fg
+                        } else {
+                            palette.status_bar_fg
+                        };
+                        if notif_count > 0
+                            && ui
+                                .selectable_label(
+                                    false,
+                                    RichText::new(notif_count.to_string())
+                                        .size(10.5)
+                                        .strong()
+                                        .color(palette.link_fg),
+                                )
+                                .on_hover_text("Toggle Notification Center")
+                                .clicked()
+                        {
+                            self.notifications_center.toggle_drawer();
+                        }
                         if icon_button(
                             ui,
                             Codicon::Bell,
                             20.0,
                             12.0,
-                            "Notifications",
-                            palette.status_bar_fg,
+                            if self.notifications_center.do_not_disturb {
+                                "Notifications (Do Not Disturb On)"
+                            } else {
+                                "Notifications"
+                            },
+                            bell_col,
                             palette.hover_bg,
                         )
                         .clicked()
                         {
-                            self.open_command_palette();
+                            self.notifications_center.toggle_drawer();
                         }
-
-                        ui.label(
-                            RichText::new("OxideCode")
-                                .size(11.5)
-                                .color(palette.status_bar_fg),
-                        );
 
                         // Theme Switcher
                         let (active_id, active_label, all_themes) = self
@@ -3039,18 +3074,100 @@ impl OxideDesktopApp {
                         }
 
                         if self.center_mode == ActiveCenterTab::File {
-                            if let Some(uri) = &self.active_editor_uri {
-                                if let Some((_, lang, _, _)) = self.workbench.document_snapshot(uri)
+                            if let Some(uri) = self.active_editor_uri.clone() {
+                                let default_lang = self
+                                    .workbench
+                                    .document_snapshot(&uri)
+                                    .map(|(_, l, _, _)| l)
+                                    .unwrap_or_else(|| "plaintext".into());
+                                let cur_lang = self
+                                    .language_overrides
+                                    .get(&uri)
+                                    .cloned()
+                                    .unwrap_or(default_lang);
+
+                                // 1. Language Mode Picker
+                                let mut picked_lang = cur_lang.clone();
+                                egui::ComboBox::from_id_salt("oxide_lang_mode_combo")
+                                    .width(72.0)
+                                    .selected_text(
+                                        RichText::new(&cur_lang)
+                                            .size(11.0)
+                                            .color(palette.status_bar_fg),
+                                    )
+                                    .show_ui(ui, |ui| {
+                                        for &lang in SUPPORTED_LANGUAGE_MODES {
+                                            ui.selectable_value(
+                                                &mut picked_lang,
+                                                lang.to_string(),
+                                                lang,
+                                            );
+                                        }
+                                    });
+                                if picked_lang != cur_lang {
+                                    self.language_overrides.insert(uri.clone(), picked_lang);
+                                }
+
+                                // 2. Interactive EOL Converter (`LF` <-> `CRLF`)
+                                let eol_lbl = detect_eol_label(&self.editor_buffer);
+                                if ui
+                                    .selectable_label(
+                                        false,
+                                        RichText::new(eol_lbl)
+                                            .size(11.0)
+                                            .color(palette.status_bar_fg),
+                                    )
+                                    .on_hover_text(
+                                        "Click to switch End of Line Sequence (LF <-> CRLF)",
+                                    )
+                                    .clicked()
                                 {
-                                    let line_total = self.editor_buffer.lines().count().max(1);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Lines: {line_total}   Spaces: {}   UTF-8   LF   {}",
-                                            self.tab_size, lang
-                                        ))
-                                        .size(11.5)
+                                    let to_crlf = eol_lbl == "LF";
+                                    self.editor_buffer = convert_eol(&self.editor_buffer, to_crlf);
+                                    self.workbench
+                                        .replace_document_text(&uri, &self.editor_buffer);
+                                }
+
+                                // 3. Encoding Indicator
+                                ui.label(
+                                    RichText::new("UTF-8")
+                                        .size(11.0)
                                         .color(palette.status_bar_fg),
-                                    );
+                                );
+
+                                // 4. Interactive Indentation Switcher (`Spaces: 2 / 4 / 8`)
+                                if ui
+                                    .selectable_label(
+                                        false,
+                                        RichText::new(format!("Spaces: {}", self.tab_size))
+                                            .size(11.0)
+                                            .color(palette.status_bar_fg),
+                                    )
+                                    .on_hover_text("Click to cycle Indentation Size (2 / 4 / 8)")
+                                    .clicked()
+                                {
+                                    self.tab_size = match self.tab_size {
+                                        2 => 4,
+                                        4 => 8,
+                                        _ => 2,
+                                    };
+                                }
+
+                                // 5. Interactive Live Cursor Position (`Ln X, Col Y` -> opens `:` Go to Line!)
+                                if ui
+                                    .selectable_label(
+                                        false,
+                                        RichText::new(format!(
+                                            "Ln {}, Col {}",
+                                            self.active_cursor_line, self.active_cursor_col
+                                        ))
+                                        .size(11.0)
+                                        .color(palette.status_bar_fg),
+                                    )
+                                    .on_hover_text("Go to Line/Column (Ctrl+G)")
+                                    .clicked()
+                                {
+                                    self.open_quick_access(":");
                                 }
                             }
                         }
@@ -3991,9 +4108,14 @@ impl OxideDesktopApp {
 
                 // 3. Editor Canvas + Breakpoint Gutter + Code Minimap
                 let lang_id = self
-                    .workbench
-                    .document_snapshot(&active_uri)
-                    .map(|(_, l, _, _)| l)
+                    .language_overrides
+                    .get(&active_uri)
+                    .cloned()
+                    .or_else(|| {
+                        self.workbench
+                            .document_snapshot(&active_uri)
+                            .map(|(_, l, _, _)| l)
+                    })
                     .unwrap_or_else(|| "plaintext".into());
                 let tokenizer = self
                     .workbench
@@ -4617,64 +4739,8 @@ impl OxideDesktopApp {
     }
 
     fn render_notifications(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
-        let active = self
-            .workbench
-            .notifications
-            .read()
-            .map(|n| n.active().into_iter().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
-        if active.is_empty() {
-            return;
-        }
-
-        let mut dismiss_id: Option<u64> = None;
-        egui::Area::new(egui::Id::new("oxide_notifications"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-12.0, -30.0))
-            .show(ctx, |ui| {
-                for notif in active.iter().rev().take(4) {
-                    let (icon, color) = match notif.severity {
-                        NotificationSeverity::Info => (Codicon::Check, palette.link_fg),
-                        NotificationSeverity::Warning => (
-                            Codicon::WarningTriangle,
-                            Color32::from_rgb(0xCC, 0xA7, 0x00),
-                        ),
-                        NotificationSeverity::Error => {
-                            (Codicon::ErrorCircle, Color32::from_rgb(0xF1, 0x4C, 0x4C))
-                        }
-                    };
-                    egui::Frame::new()
-                        .fill(palette.sidebar_bg)
-                        .stroke(Stroke::new(1.0_f32, color))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                inline_icon(ui, icon, 13.0, color);
-                                ui.label(RichText::new(&notif.message).size(12.0));
-                                if icon_button(
-                                    ui,
-                                    Codicon::CloseX,
-                                    16.0,
-                                    9.0,
-                                    "Dismiss",
-                                    palette.muted_fg,
-                                    palette.hover_bg,
-                                )
-                                .clicked()
-                                {
-                                    dismiss_id = Some(notif.id);
-                                }
-                            });
-                        });
-                    ui.add_space(4.0);
-                }
-            });
-
-        if let Some(id) = dismiss_id {
-            if let Ok(mut n) = self.workbench.notifications.write() {
-                n.dismiss(id);
-            }
-        }
+        self.notifications_center
+            .render(ctx, &self.workbench, palette);
     }
 }
 
