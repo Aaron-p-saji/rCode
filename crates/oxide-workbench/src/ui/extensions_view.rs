@@ -7,6 +7,7 @@
 //! - Collapsible **INSTALLED** section with Tier badges, **Activate**, **Apply Theme**,
 //!   and a full `.rvx` Capability & Security Audit modal.
 
+use crate::ui::icons::{icon_button, inline_icon, Codicon};
 use crate::ui::theme_bridge::ResolvedUiPalette;
 use crate::OxideWorkbench;
 use egui::{vec2, Align, Color32, CornerRadius, Key, Layout, RichText, ScrollArea, Stroke, Ui};
@@ -191,10 +192,16 @@ impl ExtensionsMarketplaceState {
                     .color(palette.muted_fg),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .small_button("↻")
-                    .on_hover_text("Refresh Marketplace Search")
-                    .clicked()
+                if icon_button(
+                    ui,
+                    Codicon::Refresh,
+                    22.0,
+                    13.0,
+                    "Refresh Marketplace Search",
+                    palette.muted_fg,
+                    palette.hover_bg,
+                )
+                .clicked()
                 {
                     let q = self.search_query.clone();
                     self.trigger_search(q, handler, rt);
@@ -412,7 +419,7 @@ impl ExtensionsMarketplaceState {
                         });
                         ui.label(
                             RichText::new(format!(
-                                "{} · {}",
+                                "{} | {}",
                                 ext_id,
                                 short_tier_label(ext.manifest.execution_tier)
                             ))
@@ -426,16 +433,28 @@ impl ExtensionsMarketplaceState {
                 ui.horizontal(|ui| {
                     match &ext.state {
                         ExtensionState::Active => {
+                            inline_icon(
+                                ui,
+                                Codicon::Check,
+                                12.0,
+                                Color32::from_rgb(0x4E, 0xC9, 0xB0),
+                            );
                             ui.label(
-                                RichText::new("● ACTIVE")
+                                RichText::new("ACTIVE")
                                     .size(10.5)
                                     .strong()
                                     .color(Color32::from_rgb(0x4E, 0xC9, 0xB0)),
                             );
                         }
                         ExtensionState::Failed(msg) => {
+                            inline_icon(
+                                ui,
+                                Codicon::ErrorCircle,
+                                12.0,
+                                Color32::from_rgb(0xF1, 0x4C, 0x4C),
+                            );
                             ui.label(
-                                RichText::new("✕ FAILED")
+                                RichText::new("FAILED")
                                     .size(10.5)
                                     .strong()
                                     .color(Color32::from_rgb(0xF1, 0x4C, 0x4C)),
@@ -592,12 +611,9 @@ fn render_marketplace_card(
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
-                                RichText::new(format!(
-                                    "↓ {}",
-                                    format_downloads(item.download_count)
-                                ))
-                                .size(10.0)
-                                .color(palette.muted_fg),
+                                RichText::new(format_downloads(item.download_count))
+                                    .size(10.0)
+                                    .color(palette.muted_fg),
                             );
                         });
                     });
@@ -606,17 +622,23 @@ fn render_marketplace_card(
                     }
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("{} · v{}", item.namespace, item.version))
+                            RichText::new(format!("{} v{}", item.namespace, item.version))
                                 .size(10.5)
                                 .color(palette.muted_fg),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if already_installed {
                                 ui.label(
-                                    RichText::new("✓ Installed")
+                                    RichText::new("Installed")
                                         .size(10.5)
                                         .strong()
                                         .color(Color32::from_rgb(0x4E, 0xC9, 0xB0)),
+                                );
+                                inline_icon(
+                                    ui,
+                                    Codicon::Check,
+                                    11.0,
+                                    Color32::from_rgb(0x4E, 0xC9, 0xB0),
                                 );
                             } else if installing {
                                 ui.horizontal(|ui| {
