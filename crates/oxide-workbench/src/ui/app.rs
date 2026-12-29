@@ -400,6 +400,21 @@ impl OxideDesktopApp {
             .and_then(|g| g.as_ref().and_then(|scm| scm.status().ok()));
     }
 
+    fn clear_active_terminal(&mut self) {
+        if let Some(id) = self.active_terminal_id {
+            let cmd = if cfg!(windows) { "cls\r\n" } else { "clear\n" };
+            let _ = self.workbench.pty.write_input(id, cmd.as_bytes());
+        }
+    }
+
+    fn kill_active_terminal(&mut self) {
+        if let Some(id) = self.active_terminal_id.take() {
+            let _ = self.workbench.pty.close_terminal(id);
+            self.terminal_ids.retain(|(tid, _)| *tid != id);
+            self.active_terminal_id = self.terminal_ids.last().map(|(tid, _)| *tid);
+        }
+    }
+
     fn spawn_new_terminal(&mut self) {
         let cwd = self.workspace_root();
         let label = if cfg!(windows) {
@@ -1399,15 +1414,74 @@ impl OxideDesktopApp {
                                     self.switch_activity(ActivityView::Search);
                                     ui.close_menu();
                                 }
+                                ui.separator();
+                                if ui.button("Toggle Line Comment   Ctrl+/").clicked() {
+                                    self.trigger_toggle_comment();
+                                    ui.close_menu();
+                                }
+                                if ui.button("Trigger Suggest   Ctrl+Space").clicked() {
+                                    self.trigger_autocomplete();
+                                    ui.close_menu();
+                                }
                             });
                             ui.menu_button(RichText::new("Selection").size(12.5), |ui| {
-                                if ui.button("Select All   Ctrl+A").clicked() {
+                                if ui.button("Copy Line Down   Shift+Alt+Down").clicked() {
+                                    if let Some(uri) = self.active_editor_uri.clone() {
+                                        let (next, ln) = duplicate_line_down(
+                                            &self.editor_buffer,
+                                            self.active_cursor_line,
+                                        );
+                                        self.editor_buffer = next;
+                                        self.active_cursor_line = ln;
+                                        self.apply_editor_buffer_change(&uri);
+                                    }
+                                    ui.close_menu();
+                                }
+                                if ui.button("Move Line Up   Alt+Up").clicked() {
+                                    if let Some(uri) = self.active_editor_uri.clone() {
+                                        let (next, ln) = move_line_up(
+                                            &self.editor_buffer,
+                                            self.active_cursor_line,
+                                        );
+                                        self.editor_buffer = next;
+                                        self.active_cursor_line = ln;
+                                        self.apply_editor_buffer_change(&uri);
+                                    }
+                                    ui.close_menu();
+                                }
+                                if ui.button("Move Line Down   Alt+Down").clicked() {
+                                    if let Some(uri) = self.active_editor_uri.clone() {
+                                        let (next, ln) = move_line_down(
+                                            &self.editor_buffer,
+                                            self.active_cursor_line,
+                                        );
+                                        self.editor_buffer = next;
+                                        self.active_cursor_line = ln;
+                                        self.apply_editor_buffer_change(&uri);
+                                    }
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Delete Line   Ctrl+Shift+K").clicked() {
+                                    if let Some(uri) = self.active_editor_uri.clone() {
+                                        let (next, ln) = delete_line(
+                                            &self.editor_buffer,
+                                            self.active_cursor_line,
+                                        );
+                                        self.editor_buffer = next;
+                                        self.active_cursor_line = ln;
+                                        self.apply_editor_buffer_change(&uri);
+                                    }
                                     ui.close_menu();
                                 }
                             });
                             ui.menu_button(RichText::new("View").size(12.5), |ui| {
                                 if ui.button("Command Palette...   Ctrl+Shift+P").clicked() {
                                     self.open_command_palette();
+                                    ui.close_menu();
+                                }
+                                if ui.button("Split Editor Right   Ctrl+\\").clicked() {
+                                    self.split_active_editor();
                                     ui.close_menu();
                                 }
                                 ui.separator();
@@ -1436,10 +1510,47 @@ impl OxideDesktopApp {
                                     self.prefs.minimap_enabled = !self.prefs.minimap_enabled;
                                     ui.close_menu();
                                 }
+                                if ui.button("Toggle Word Wrap").clicked() {
+                                    self.prefs.word_wrap = !self.prefs.word_wrap;
+                                    ui.close_menu();
+                                }
+                                if ui.button("Toggle Breadcrumbs").clicked() {
+                                    self.prefs.breadcrumbs_enabled =
+                                        !self.prefs.breadcrumbs_enabled;
+                                    ui.close_menu();
+                                }
+                                if ui.button("Toggle Notification Center").clicked() {
+                                    self.notifications_center.toggle_drawer();
+                                    ui.close_menu();
+                                }
                             });
                             ui.menu_button(RichText::new("Go").size(12.5), |ui| {
+                                if ui.button("Back   Alt+Left").clicked() {
+                                    self.navigate_back();
+                                    ui.close_menu();
+                                }
+                                if ui.button("Forward   Alt+Right").clicked() {
+                                    self.navigate_forward();
+                                    ui.close_menu();
+                                }
+                                ui.separator();
                                 if ui.button("Go to File...   Ctrl+P").clicked() {
                                     self.open_file_quick_open();
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .button("Go to Symbol in Editor...   Ctrl+Shift+O")
+                                    .clicked()
+                                {
+                                    self.open_quick_access("@");
+                                    ui.close_menu();
+                                }
+                                if ui.button("Go to Symbol in Workspace...   Ctrl+T").clicked() {
+                                    self.open_quick_access("#");
+                                    ui.close_menu();
+                                }
+                                if ui.button("Go to Line/Column...   Ctrl+G").clicked() {
+                                    self.open_quick_access(":");
                                     ui.close_menu();
                                 }
                             });
@@ -1466,6 +1577,15 @@ impl OxideDesktopApp {
                                     }
                                     ui.close_menu();
                                 }
+                                if ui.button("Clear Active Terminal").clicked() {
+                                    self.clear_active_terminal();
+                                    ui.close_menu();
+                                }
+                                if ui.button("Kill Active Terminal").clicked() {
+                                    self.kill_active_terminal();
+                                    ui.close_menu();
+                                }
+                                ui.separator();
                                 if ui.button("Toggle Terminal   Ctrl+`").clicked() {
                                     self.toggle_terminal_panel();
                                     ui.close_menu();
@@ -2708,8 +2828,22 @@ impl OxideDesktopApp {
                             palette.muted_fg,
                             palette.hover_bg,
                         );
-                        if active_panel == PanelTab::Terminal
-                            && icon_button(
+                        if active_panel == PanelTab::Terminal {
+                            if ui
+                                .small_button("Kill")
+                                .on_hover_text("Kill Active Terminal")
+                                .clicked()
+                            {
+                                self.kill_active_terminal();
+                            }
+                            if ui
+                                .small_button("Clear")
+                                .on_hover_text("Clear Active Terminal")
+                                .clicked()
+                            {
+                                self.clear_active_terminal();
+                            }
+                            if icon_button(
                                 ui,
                                 Codicon::Plus,
                                 20.0,
@@ -2719,8 +2853,9 @@ impl OxideDesktopApp {
                                 palette.hover_bg,
                             )
                             .clicked()
-                        {
-                            self.spawn_new_terminal();
+                            {
+                                self.spawn_new_terminal();
+                            }
                         }
                     });
                 });
@@ -2746,14 +2881,17 @@ impl OxideDesktopApp {
                                                 .max_height((ui.available_height() - 26.0).max(60.0))
                                                 .stick_to_bottom(true)
                                                 .show(ui, |ui| {
+                                                    let tsize = self.prefs.terminal_font_size;
                                                     for line in &snap.lines {
                                                         let trimmed = line.trim_end();
                                                         if !trimmed.is_empty() {
+                                                            let lcol =
+                                                                terminal_line_color(trimmed, palette);
                                                             ui.label(
                                                                 RichText::new(trimmed)
                                                                     .monospace()
-                                                                    .size(12.5)
-                                                                    .color(palette.editor_fg),
+                                                                    .size(tsize)
+                                                                    .color(lcol),
                                                             );
                                                         }
                                                     }
@@ -4280,7 +4418,7 @@ impl OxideDesktopApp {
                     return;
                 };
 
-                // 2. 22px Breadcrumb Bar (toggled by `breadcrumbs.enabled`)
+                // 2. 22px Interactive Breadcrumb Bar (`breadcrumbsControl.ts` — path + live symbol dropdown)
                 if self.prefs.breadcrumbs_enabled {
                     let root = self.workspace_root();
                     let fs_path = PathBuf::from(active_uri.fs_path());
@@ -4290,6 +4428,13 @@ impl OxideDesktopApp {
                         .to_string_lossy()
                         .replace('\\', "/");
                     let crumbs: Vec<&str> = rel_crumb.split('/').filter(|s| !s.is_empty()).collect();
+                    let doc_syms = extract_document_symbols(&self.editor_buffer);
+                    let active_sym = doc_syms
+                        .iter()
+                        .rev()
+                        .find(|s| s.line <= self.active_cursor_line)
+                        .cloned();
+                    let mut crumb_jump_line: Option<u32> = None;
 
                     egui::Frame::new()
                         .fill(palette.editor_bg)
@@ -4297,19 +4442,59 @@ impl OxideDesktopApp {
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(self.workspace_name())
-                                        .size(11.5)
-                                        .color(palette.muted_fg),
-                                );
+                                if ui
+                                    .selectable_label(
+                                        false,
+                                        RichText::new(self.workspace_name())
+                                            .size(11.5)
+                                            .color(palette.muted_fg),
+                                    )
+                                    .on_hover_text("Open File Quick Open (Ctrl+P)")
+                                    .clicked()
+                                {
+                                    self.open_file_quick_open();
+                                }
                                 for seg in &crumbs {
                                     inline_icon(ui, Codicon::ChevronRight, 10.0, palette.muted_fg);
                                     ui.label(
                                         RichText::new(*seg).size(11.5).color(palette.editor_fg),
                                     );
                                 }
+                                if !doc_syms.is_empty() {
+                                    inline_icon(ui, Codicon::ChevronRight, 10.0, palette.muted_fg);
+                                    let sym_lbl = active_sym
+                                        .as_ref()
+                                        .map(|s| format!("[{}] {}", s.kind_tag, s.name))
+                                        .unwrap_or_else(|| "Symbols...".into());
+                                    ui.menu_button(
+                                        RichText::new(sym_lbl).size(11.5).color(palette.link_fg),
+                                        |ui| {
+                                            ScrollArea::vertical().max_height(240.0).show(
+                                                ui,
+                                                |ui| {
+                                                    for sym in &doc_syms {
+                                                        if ui
+                                                            .button(format!(
+                                                                "[{}] {}  (:{})",
+                                                                sym.kind_tag, sym.name, sym.line
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            crumb_jump_line = Some(sym.line);
+                                                            ui.close_menu();
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        },
+                                    );
+                                }
                             });
                         });
+
+                    if let Some(ln) = crumb_jump_line {
+                        self.navigate_to_location(active_uri.clone(), ln, true);
+                    }
                 }
 
                 // 3. Editor Canvas + Breakpoint / Git Diff / Folding / Diagnostic Gutter + Autocomplete + Minimap
@@ -5073,6 +5258,21 @@ impl OxideDesktopApp {
     fn render_notifications(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
         self.notifications_center
             .render(ctx, &self.workbench, palette);
+    }
+}
+
+fn terminal_line_color(line: &str, palette: &ResolvedUiPalette) -> Color32 {
+    let lower = line.to_ascii_lowercase();
+    if line.starts_with("PS ") || line.starts_with("$ ") || line.starts_with("> ") {
+        palette.gutter_added
+    } else if lower.contains("error:") || lower.contains("failed") || lower.contains("panic") {
+        palette.error_fg
+    } else if lower.contains("warning:") || lower.contains("warn") {
+        Color32::from_rgb(0xCC, 0xA7, 0x00)
+    } else if lower.contains("test result: ok") || lower.contains("finished `") {
+        palette.link_fg
+    } else {
+        palette.editor_fg
     }
 }
 
