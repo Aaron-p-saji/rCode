@@ -1,0 +1,104 @@
+# OxideCode Master Task List (`TASKS.md`)
+
+> Canonical Work Breakdown Structure (WBS) tracking every task from **Phase 0 (Foundation & Converter Core)** through **Phase 6 (v1.0 Certification)**.
+>
+> **Status Legend**: `[x]` Done | `[~]` In Progress / Implemented (Pending Toolchain Verification) | `[ ]` Pending | `[!]` Blocked
+>
+> **Agent Ownership**: Maps directly to role definitions in [`agents.d/`](file:///d:/Other%20Proj/rust-vscode/agents.d).
+
+---
+
+## Phase 0 — Governance, Documentation, Layered Workspace & Extension Converter Core
+
+| ID | Task | Owner | Target Crate / Path | Deps | Status | Acceptance Criteria |
+| :--- | :--- | :--- | :--- | :--- | :---: | :--- |
+| `T001` | Author governance rules (`RULES.md` + `.rules/01..05`) | `00-orchestrator` | `RULES.md`, `.rules/` | — | `[x]` | All 5 modular rule files & root invariants present and linked |
+| `T002` | Author multi-agent roster (`AGENTS.md` + `agents.d/00..08`) | `00-orchestrator` | `AGENTS.md`, `agents.d/` | `T001` | `[x]` | Every crate/subsystem has a single owning agent with gates |
+| `T003` | Author Master Plan & Architecture Specs (`PLAN.md`, `ARCHITECTURE.md`, Parity Matrix, Converter Spec, RPC Spec) | `00-orchestrator` | `PLAN.md`, `docs/architecture/` | `T001` | `[x]` | Complete `microsoft/vscode` -> OxideCode mapping + Mermaid diagrams |
+| `T004` | Author Architecture Decision Records (`ADR-0000`..`ADR-0012`) | `00-orchestrator` | `docs/adr/` | `T003` | `[x]` | 12 accepted ADRs + template + index covering all major choices |
+| `T005` | Author Handoff Protocol, Initial Handoff, API Spec, Guides, README, CONTRIBUTING, SECURITY | `00-orchestrator` | `HANDOFF.md`, `docs/`, root docs | `T004` | `[x]` | Complete developer onboarding & direct Handler API documentation |
+| `T006` | Bootstrap Cargo Workspace & `rust-toolchain.toml` enforcing layered DAG | `00-orchestrator` | `Cargo.toml`, `rust-toolchain.toml` | `T004` | `[~]` | Workspace defines 8 crates with strict `Rule 02` DAG |
+| `T007` | Implement `oxide-base` core (`Uri`, `Disposable`, `Emitter`/`Event`, `CancellationToken`, `VSBuffer`) | `01-base-platform` | `crates/oxide-base` | `T006` | `[~]` | Full `$mid: 1` URI parity + unit tests; `#![forbid(unsafe_code)]` |
+| `T008` | Implement `oxide-platform` core (`ServiceRegistry` DI, `CommandRegistry`, `ConfigurationService`, `ContextKeyService` `when`-parser, `KeybindingResolver`, `WorkspaceTrustService`) | `01-base-platform` | `crates/oxide-platform` | `T007` | `[~]` | Cascading config + `when`-clause evaluator + trust gating tests |
+| `T009` | Implement `oxide-editor` core (`PieceTreeTextBuffer`, UTF-8/UTF-16 index, `Position`/`Range`/`Selection`, `TextModel` edits + undo/redo) | `02-editor-engine` | `crates/oxide-editor` | `T008` | `[~]` | Lossless UTF-16 column conversion + CRLF/LF + undo/redo tests |
+| `T010` | Implement `oxide-rpc` core (13-byte binary framing `RpcMessageType`, `MainContextId`/`ExtHostContextId`, request mux + cancellation) | `05-ext-host-rpc` | `crates/oxide-rpc` | `T007` | `[~]` | Binary encode/decode round-trip + proxy routing tests |
+| `T011` | Implement `oxide-ext-converter` core (Open VSX + Local VSIX registry pull, Zip-Slip/Bomb safe unpacker, full `package.json` + `.vsixmanifest` parser, implicit activation synthesizer, static JS/native scanner, 6-Tier classifier, Known-Native Replacement Table, `.rvx` emitter, Capability Auditor & Compatibility Scorer) | `04-ext-converter` | `crates/oxide-ext-converter` | `T008` | `[~]` | End-to-end `.vsix` -> `.rvx` conversion across Tiers 0–5 with synthetic VSIX tests |
+| `T012` | Implement `oxide-ext-host` core (`ActivationRouter`, `ExtensionRuntimeBackend` trait, Tier 0 native loader, Embedded JS & Tier 4 Sidecar supervisor scaffolds) | `05-ext-host-rpc` | `crates/oxide-ext-host` | `T010`, `T011` | `[~]` | Lazy activation dispatch + Tier 0 mounting + host lifecycle tests |
+| `T013` | Implement `oxide-workbench` headless shell state (Layout grid, EditorGroups, Tabs, ThemeRegistry, Contribution mount, ExtensionManager) | `03-workbench-ui` | `crates/oxide-workbench` | `T009`, `T012` | `[~]` | Headless workbench opens files, applies Tier 0 themes, mounts extensions |
+| `T014` | Implement `oxide-cli` (`oxide` editor CLI + `oxide ext search/pull/convert/inspect/list/serve` direct HTTP Handler API) | `04-ext-converter` | `crates/oxide-cli` | `T013` | `[~]` | Working CLI commands + `axum` local HTTP Handler API (`/v1/extensions/...`) |
+| `T015` | Run full toolchain verification (`cargo fmt`, `cargo clippy`, `cargo test`) on host with Rust installed | `08-qa-compat` | Workspace | `T014` | `[ ]` | Zero warnings, 100% unit tests passing (requires `rustup` install on host) |
+
+---
+
+## Phase 1 — Core Editor Parity & Tier 0/1 Native Extensions
+
+| ID | Task | Owner | Target Crate | Deps | Status | Acceptance Criteria |
+| :--- | :--- | :--- | :--- | :--- | :---: | :--- |
+| `T020` | Upgrade `PieceTreeTextBuffer` to full balanced Red-Black Tree with 64 KiB chunked mmap/streaming load | `02-editor-engine` | `oxide-editor` | `T015` | `[ ]` | Load 100 MB file < 150 ms; `proptest` passes 10k random edit fuzz cases |
+| `T021` | Implement multi-cursor editing, word-boundary motion, bracket auto-close & `language-configuration.json` rules | `02-editor-engine` | `oxide-editor` | `T020` | `[ ]` | Multi-cursor insert/delete/undo matches Code-OSS behavior |
+| `T022` | Implement interval-tree `DecorationStore`, soft-wrap `ViewModel`, folding ranges, and Myers/Patience diff engine | `02-editor-engine` | `oxide-editor` | `T020` | `[ ]` | Sub-millisecond viewport decoration queries on 100k decorations |
+| `T023` | Build dual syntax highlighter: `tree-sitter` primary (with TextMate scope mapping) + `onig` TextMate grammar fallback | `02-editor-engine` | `oxide-editor` | `T020` | `[ ]` | Renders built-in Rust/TS/Python/JSON + arbitrary `.tmLanguage.json` from Tier 0 `.rvx` |
+| `T024` | Implement `FileService` with `file://`, `untitled:`, and pluggable `FileSystemProvider` schemes | `01-base-platform` | `oxide-platform` | `T015` | `[ ]` | Supports atomic writes, encoding detection, virtual FS dispatch |
+| `T025` | Compile Tier 0 Color Themes (`colors` + `tokenColors` + `semanticTokenColors`), Icon Themes, Snippets & Keymaps in `oxide-ext-converter` | `04-ext-converter` | `oxide-ext-converter` | `T015` | `[ ]` | Pull & activate `dracula-theme.theme-dracula` + `PKief.material-icon-theme` < 2 s |
+| `T026` | Implement `extensionPack` and `extensionDependencies` recursive DAG resolver with cycle protection | `04-ext-converter` | `oxide-ext-converter` | `T015` | `[ ]` | Pulls multi-extension packs cleanly in topological order |
+
+---
+
+## Phase 2 — GPU Workbench Shell (GPUI) & Essential Developer Workflow
+
+| ID | Task | Owner | Target Crate | Deps | Status | Acceptance Criteria |
+| :--- | :--- | :--- | :--- | :--- | :---: | :--- |
+| `T030` | Integrate standalone `gpui` + `taffy` desktop window shell behind `oxide-workbench::ui` (`gpui-ui` feature) | `03-workbench-ui` | `oxide-workbench` | `T023` | `[ ]` | Renders Activity Bar, Sidebars, Editor Groups, Tabs, Status Bar at 120 FPS |
+| `T031` | Build GPU `EditorView` (virtualized line rendering, gutter, minimap, multi-cursor carets, selection, squiggles, IME) | `03-workbench-ui` | `oxide-workbench` | `T030` | `[ ]` | Frame time <= 8.33 ms typing on 10k-line syntax-highlighted file |
+| `T032` | Build Command Palette (`QuickPick` / `InputBox`), File Explorer TreeView, Settings UI, and Toast Notifications | `03-workbench-ui` | `oxide-workbench` | `T030` | `[ ]` | Fuzzy quick-open across 50k files < 30 ms |
+| `T033` | Implement isolated `fileWatcher` utility worker (`notify` + `ignore`) with debouncing & correlated watches | `06-lsp-dap-term` | `oxide-workbench` / `oxide-watcher` | `T024` | `[ ]` | Zero UI lag under `cargo clean` / `npm install` event storms |
+| `T034` | Implement native Ripgrep Workspace Search (`grep-searcher` + `ignore` + `rayon`) + Search Sidebar + Replace All | `06-lsp-dap-term` | `oxide-workbench` | `T032` | `[ ]` | First match < 100 ms on 100k-file repo |
+| `T035` | Implement isolated `ptyHost` utility worker (`portable-pty` + `alacritty_terminal`) + GPU Terminal Panel | `06-lsp-dap-term` | `oxide-pty`, `oxide-workbench` | `T030` | `[ ]` | ConPTY (Windows) & POSIX shells run smoothly with OSC-633 & flood backpressure |
+| `T036` | Implement native Git SCM (`gix`) with gutter diff bars, staging, commit, branch picker & `StorageService` (SQLite) | `06-lsp-dap-term` | `oxide-git`, `oxide-platform` | `T032` | `[ ]` | Self-hosting milestone: edit, search, commit & test OxideCode inside OxideCode |
+
+---
+
+## Phase 3 — Isolated Extension Host (`deno_core`/V8) & P0 `vscode.*` APIs
+
+| ID | Task | Owner | Target Crate | Deps | Status | Acceptance Criteria |
+| :--- | :--- | :--- | :--- | :--- | :---: | :--- |
+| `T040` | Implement OS IPC transport in `oxide-rpc` (Windows Named Pipes + Unix Domain Sockets) + process watchdog | `05-ext-host-rpc` | `oxide-rpc`, `oxide-ext-host` | `T015` | `[ ]` | Local IPC RTT < 0.3 ms; killing worker triggers clean restart |
+| `T041` | Embed `deno_core` (V8 + `deno_node` compat ops) in isolated `oxide-ext-host` worker binary (`v8-host` feature) | `05-ext-host-rpc` | `oxide-ext-host` | `T040` | `[ ]` | Loads CommonJS & ESM extension bundles with Node stdlib (`fs`, `path`, `child_process`, `net`, `crypto`) |
+| `T042` | Implement JS `vscode` shim module (`shims/vscode.mjs`) wired over `oxide-rpc` for P0 namespaces (`commands`, `window`, `workspace`, `languages`, `env`, `extensions`, `l10n`) | `05-ext-host-rpc` | `oxide-ext-host`, `oxide-rpc` | `T041` | `[ ]` | Passes VS Code P0 API contract test suite |
+| `T043` | Implement Workbench `MainThread*` P0 handlers (`Commands`, `Documents`, `TextEditors`, `BulkEdits`, `Diagnostics`, `LanguageFeatures`, `MessageService`, `QuickOpen`, `StatusBar`, `OutputService`, `TreeViews`, `FileSystem`) | `05-ext-host-rpc` | `oxide-workbench` | `T032`, `T042` | `[ ]` | Real-time completions, hover, diagnostics, go-to-def, formatting & tree views live |
+| `T044` | Implement native LSP 3.17 client & `vscode-languageclient` fast-path Tier 1 integration | `06-lsp-dap-term` | `oxide-lsp`, `oxide-ext-converter` | `T043` | `[ ]` | `rust-lang.rust-analyzer`, `golang.go`, `esbenp.prettier-vscode`, `dbaeumer.vscode-eslint` pass E2E pull->run |
+
+---
+
+## Phase 4 — Tier 4 Native Addons, DAP Debugging, SCM & Tasks
+
+| ID | Task | Owner | Target Crate | Deps | Status | Acceptance Criteria |
+| :--- | :--- | :--- | :--- | :--- | :---: | :--- |
+| `T050` | Implement Rust ops for Known-Native Replacement Table (`@vscode/ripgrep`, `node-pty`, `vscode-oniguruma`, `keytar`, `@parcel/watcher`) | `04-ext-converter` | `oxide-ext-host`, `oxide-ext-converter` | `T041` | `[ ]` | Extensions importing replaced native packages run with zero `.node` FFI |
+| `T051` | Build Tier 4 Isolated N-API Sidecar Extension Host (`oxide-ext-sidecar`) speaking identical `oxide-rpc` protocol | `05-ext-host-rpc` | `oxide-ext-host` | `T042` | `[ ]` | Arbitrary third-party `.node` binary extensions pull & activate cleanly |
+| `T052` | Implement `SecretStorageService` (OS Keychain/DPAPI/libsecret) + `MainThreadAuthentication` + `MainThreadSecretState` | `01-base-platform` | `oxide-platform`, `oxide-workbench` | `T043` | `[ ]` | Encrypted credential persistence across restarts |
+| `T053` | Implement DAP Debug Engine (`oxide-dap`), Breakpoints, Call Stack, Variables UI & `vscode.debug` RPC proxies | `06-lsp-dap-term` | `oxide-dap`, `oxide-workbench` | `T043` | `[ ]` | Debug Rust (`CodeLLDB`) & Node/Python projects with stepping & watches |
+| `T054` | Implement `vscode.tasks`, `vscode.scm`, `vscode.tests`, and `vscode.comments` RPC proxies & UI panels | `06-lsp-dap-term` | `oxide-workbench`, `oxide-ext-host` | `T043` | `[ ]` | `eamodio.gitlens` and test runner extensions pass E2E smoke suite |
+
+---
+
+## Phase 5 — Tier 5 WebViews, Custom Editors, Notebooks & AI/MCP APIs
+
+| ID | Task | Owner | Target Crate | Deps | Status | Acceptance Criteria |
+| :--- | :--- | :--- | :--- | :--- | :---: | :--- |
+| `T060` | Build isolated `oxide-webview` crate (`wry`: WebView2 / WKWebView / WebKitGTK) with `oxide-webview-resource://` scheme & CSP | `07-webview-nb` | `oxide-webview` | `T030` | `[ ]` | Passes `localResourceRoots` escape security tests |
+| `T061` | Implement `acquireVsCodeApi()` preload bridge + live `--vscode-*` CSS theme variable sync + `MainThreadWebviews` RPC | `07-webview-nb` | `oxide-webview`, `oxide-rpc` | `T060`, `T043` | `[ ]` | Markdown Preview & `hediet.vscode-drawio` render and message cleanly |
+| `T062` | Implement Custom Editors (`CustomTextEditorProvider` / `CustomEditorProvider`) & Notebook UI (`vscode.notebooks`, `.ipynb`) | `07-webview-nb` | `oxide-workbench`, `oxide-webview` | `T061` | `[ ]` | Jupyter notebooks open, execute cells, and render rich outputs |
+| `T063` | Implement modern P2 APIs (`vscode.lm`, `vscode.chat`, `chatAgents`, `languageModelTools`, `mcpServerDefinitionProviders`) | `05-ext-host-rpc` | `oxide-rpc`, `oxide-ext-host`, `oxide-workbench` | `T061` | `[ ]` | MCP servers & chat participant extensions register and respond |
+
+---
+
+## Phase 6 — Remote Development, Accessibility, Golden Top-100 Certification & v1.0
+
+| ID | Task | Owner | Target Crate | Deps | Status | Acceptance Criteria |
+| :--- | :--- | :--- | :--- | :--- | :---: | :--- |
+| `T070` | Implement `oxide-server` headless Remote SSH / WSL / Container server multiplexing `oxide-rpc` + remote `ptyHost`/`fileWatcher` | `05-ext-host-rpc` | `oxide-server` | `T054` | `[ ]` | Remote workspace opens & runs remote extensions over SSH tunnel |
+| `T071` | Full AccessKit screen-reader & keyboard-only navigation audit across all Workbench parts | `03-workbench-ui` | `oxide-workbench` | `T062` | `[ ]` | Passes WCAG AA keyboard & screen reader checks |
+| `T072` | Build & run **Golden Top-100 Open VSX Extension Compatibility Harness** across Windows, macOS, and Linux | `08-qa-compat` | `tests/`, CI | `T063` | `[ ]` | >= 95% pass rate across all 6 tiers; published compat dashboard |
+| `T073` | Complete `cargo-fuzz` security audit (VSIX unpacker, manifest parser, `when`-clause parser, `oxide-rpc` decoder) & benchmarks | `08-qa-compat` | `fuzz/`, `benches/` | `T072` | `[ ]` | Zero fuzz crashes across 10M iterations; all North Star SLAs green |
+| `T074` | Signed native installers (Windows MSI/MSIX, macOS universal DMG, Linux AppImage/deb/rpm) & v1.0 release | `00-orchestrator` | Release pipeline | `T073` | `[ ]` | Reproducible signed v1.0 artifacts published |

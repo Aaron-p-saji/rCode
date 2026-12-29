@@ -1,0 +1,72 @@
+# Open-Source VS Code (`microsoft/vscode`) Parity Matrix
+
+> Comprehensive architectural mapping from **`microsoft/vscode`** subsystems, `vscode.d.ts` API namespaces, and `package.json` contribution points to **OxideCode** Rust crates, target phases, and verification strategy.
+
+---
+
+## 1. Core Subsystem Parity (`src/vs/` -> `crates/`)
+
+| Code-OSS Source Path | Subsystem | OxideCode Target | Phase | Parity Status |
+| :--- | :--- | :--- | :--- | :--- |
+| `src/vs/base/common/uri.ts` | URI parsing, normalization, `$mid: 1` serialization | `oxide-base::uri` | Phase 0 | **Implemented (Core)** |
+| `src/vs/base/common/lifecycle.ts` | `IDisposable`, `DisposableStore` | `oxide-base::disposable` | Phase 0 | **Implemented (Core)** |
+| `src/vs/base/common/event.ts` | `Emitter<T>`, `Event<T>` | `oxide-base::event` | Phase 0 | **Implemented (Core)** |
+| `src/vs/base/common/cancellation.ts` | `CancellationTokenSource`, `CancellationToken` | `oxide-base::cancellation` | Phase 0 | **Implemented (Core)** |
+| `src/vs/base/common/buffer.ts` | `VSBuffer` byte buffer | `oxide-base::buffer` | Phase 0 | **Implemented (Core)** |
+| `src/vs/platform/instantiation/` | `InstantiationService` DI container | `oxide-platform::di` | Phase 0 | **Implemented (Core)** |
+| `src/vs/platform/commands/` | `CommandRegistry` | `oxide-platform::commands` | Phase 0 | **Implemented (Core)** |
+| `src/vs/platform/configuration/` | Cascading Config (Default/User/Workspace/Language) | `oxide-platform::config` | Phase 0 | **Implemented (Core)** |
+| `src/vs/platform/contextkey/` | `ContextKeyService` & `when`-clause AST/evaluator | `oxide-platform::context_key` | Phase 0 | **Implemented (Core)** |
+| `src/vs/platform/keybinding/` | Chords, platform overrides, `when`-gated dispatch | `oxide-platform::keybindings` | Phase 0 | **Implemented (Core)** |
+| `src/vs/platform/workspace/common/workspaceTrust.ts` | Workspace Trust gating | `oxide-platform::trust` | Phase 0 | **Implemented (Core)** |
+| `src/vs/platform/files/` | Virtual `FileSystemProvider` dispatch | `oxide-platform::files` | Phase 1 | Planned |
+| `src/vs/platform/storage/` & `secrets/` | SQLite state KV + OS Keychain SecretStorage | `oxide-platform::storage` | Phase 2 | Planned |
+| `src/vs/editor/common/model/pieceTreeTextBuffer/` | `PieceTreeTextBuffer` + UTF-16 line index | `oxide-editor::piece_tree` | Phase 0–1 | **Implemented (Core)** |
+| `src/vs/editor/common/model/textModel.ts` | `TextModel`, atomic edits, undo/redo, version IDs | `oxide-editor::model` | Phase 0–1 | **Implemented (Core)** |
+| `src/vs/editor/common/core/` | `Position`, `Range`, `Selection`, `EditOperation` | `oxide-editor::position` | Phase 0 | **Implemented (Core)** |
+| `src/vs/editor/common/diff/` | Line & char diff computation | `oxide-editor::diff` | Phase 1 | Planned |
+| `src/vs/editor/common/languages/` | Dual Tree-sitter + TextMate tokenizer, folding, brackets | `oxide-editor::highlight` | Phase 1 | Planned |
+| `src/vs/workbench/api/common/extHost.protocol.ts` | `MainContext` & `ExtHostContext` RPC proxy shapes | `oxide-rpc::protocol` | Phase 0–3 | **Implemented (Core)** |
+| `src/vs/workbench/services/extensions/common/rpcProtocol.ts` | Framed RPC `MessageType`, request/cancel/reply mux | `oxide-rpc::framing` | Phase 0–3 | **Implemented (Core)** |
+| `src/vs/workbench/browser/layout.ts` | Workbench parts (Activity/Sidebars/Editors/Panel/Status) | `oxide-workbench::layout` | Phase 0–2 | **Implemented (State)** |
+| `src/vs/workbench/contrib/search/` | Ripgrep global search & replace | `oxide-workbench::contrib::search` | Phase 2 | Planned |
+| `src/vs/workbench/contrib/terminal/` + `ptyHost` | Isolated PTY host + VT100 GPU terminal | `oxide-pty` / `oxide-workbench` | Phase 2 | Planned |
+| `src/vs/workbench/contrib/git/` | Native Git SCM + `vscode.git` compat API | `oxide-git` / `oxide-workbench` | Phase 2–4 | Planned |
+| `src/vs/workbench/contrib/debug/` | DAP host, breakpoints, stack/variables UI | `oxide-dap` / `oxide-workbench` | Phase 4 | Planned |
+| `src/vs/workbench/contrib/webview/` & `notebook/` | `wry` WebView host, Custom Editors, Notebooks | `oxide-webview` / `oxide-workbench` | Phase 5 | Planned |
+| `src/vs/server/` | Remote SSH / Container headless server | `oxide-server` | Phase 6 | Planned |
+
+---
+
+## 2. `src/vscode-dts/vscode.d.ts` Extension API Namespace Matrix
+
+| `vscode.*` Namespace | Priority | RPC Proxies (`MainThread*` / `ExtHost*`) | Target Phase |
+| :--- | :--- | :--- | :--- |
+| `vscode.commands` | **P0** | `MainThreadCommands` / `ExtHostCommands` | Phase 0 / 3 |
+| `vscode.workspace` | **P0** | `MainThreadWorkspace`, `MainThreadDocuments`, `MainThreadFileSystem`, `MainThreadConfiguration` | Phase 1 / 3 |
+| `vscode.window` (editors, messages, quickPick, inputBox, statusBar, outputChannel, treeView) | **P0** | `MainThreadWindow`, `MainThreadEditors`, `MainThreadMessageService`, `MainThreadQuickOpen`, `MainThreadStatusBar`, `MainThreadOutputService`, `MainThreadTreeViews` | Phase 2 / 3 |
+| `vscode.languages` (LSP providers, diagnostics, semantic tokens, inlay hints, code actions) | **P0** | `MainThreadLanguageFeatures`, `MainThreadDiagnostics` | Phase 3 |
+| `vscode.env` & `vscode.extensions` & `vscode.l10n` | **P0** | `MainThreadClipboard`, `MainThreadExtensionService`, `ExtHostExtensionService` | Phase 3 |
+| `vscode.window` (terminals & shell integration) | **P1** | `MainThreadTerminalService`, `MainThreadTerminalShellIntegration` | Phase 3 / 4 |
+| `vscode.debug` | **P1** | `MainThreadDebugService` / `ExtHostDebugService` | Phase 4 |
+| `vscode.tasks` | **P1** | `MainThreadTask` / `ExtHostTask` | Phase 4 |
+| `vscode.scm` | **P1** | `MainThreadSCM` / `ExtHostSCM` | Phase 4 |
+| `vscode.authentication` & `ExtensionContext.secrets` | **P1** | `MainThreadAuthentication`, `MainThreadSecretState` | Phase 4 |
+| `vscode.tests` & `vscode.comments` | **P1** | `MainThreadTesting`, `MainThreadComments` | Phase 4 |
+| `vscode.window` (WebView panels & WebView views) & Custom Editors | **P2** | `MainThreadWebviews`, `MainThreadWebviewPanels`, `MainThreadCustomEditors` | Phase 5 |
+| `vscode.notebooks` | **P2** | `MainThreadNotebook`, `MainThreadNotebookKernels`, `MainThreadNotebookRenderers` | Phase 5 |
+| `vscode.lm`, `vscode.chat`, `vscode.mcp` | **P2** | `MainThreadLanguageModels`, `MainThreadChatAgents2`, `MainThreadLanguageModelTools`, `MainThreadMcp` | Phase 5 |
+
+---
+
+## 3. `package.json` Contribution Points Matrix (All 38 Standard & Modern Points)
+
+| Category | Contribution Points | Converter Tier | Support Strategy |
+| :--- | :--- | :--- | :--- |
+| **Themes & Icons** | `themes`, `iconThemes`, `productIconThemes`, `colors` | **Tier 0** | Compiled AOT to native OxideCode theme JSON/binary tables |
+| **Languages & Syntax** | `languages`, `grammars`, `snippets`, `semanticTokenTypes`, `semanticTokenModifiers`, `semanticTokenScopes`, `jsonValidation` | **Tier 0** | Compiled AOT to native Rust language registry + TextMate/Tree-sitter tables |
+| **UI, Menus & Shortcuts** | `commands`, `menus`, `submenus`, `keybindings`, `viewsContainers`, `views`, `viewsWelcome`, `walkthroughs`, `resourceLabelFormatters` | **Tier 0 + Host** | Declarative UI registered immediately on install; callbacks lazily activate host |
+| **Config & Localization** | `configuration`, `configurationDefaults`, `localizations` | **Tier 0** | Merged directly into `ConfigurationService` schema & i18n bundle |
+| **Tasks, Debug, Terminal** | `breakpoints`, `debuggers`, `taskDefinitions`, `problemMatchers`, `problemPatterns`, `terminal`, `typescriptServerPlugins` | **Tier 1 / 3** | Declarative schema registered natively; adapter execution via DAP/PTY/Host |
+| **WebViews & Notebooks** | `customEditors`, `notebooks`, `notebookRenderer` | **Tier 5** | Asset manifests & CSP policies compiled into `.rvx`; rendered via `wry` |
+| **Auth, AI & MCP** | `authentication`, `chatAgents`, `chatInstructions`, `chatPromptFiles`, `chatSkills`, `languageModelChatProviders`, `languageModelTools`, `mcpServerDefinitionProviders` | **Tier 2 / 3 / 5** | Parsed by `oxide-ext-converter` manifest model; routed via P1/P2 RPC proxies |
