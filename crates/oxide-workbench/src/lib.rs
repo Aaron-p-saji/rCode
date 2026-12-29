@@ -16,6 +16,10 @@ pub mod ui;
 pub mod workbench;
 
 pub use contrib::git::{GitChangeEntry, GitError, GitFileStatus, GitRepoStatus, GitScmService};
+pub use contrib::lsp::{
+    read_lsp_message, write_lsp_message, LspClient, LspCompletionItem, LspError, LspHover,
+    LspLocation, LspManager, LspServerSpec,
+};
 pub use contrib::search::{
     ReplaceSummary, SearchError, SearchMatch, SearchQuery, SearchResponse, WorkspaceSearchService,
 };

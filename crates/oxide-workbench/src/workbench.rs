@@ -2,8 +2,8 @@
 
 use crate::{
     ColorTheme, DiagnosticStore, ExplorerTreeModel, GitScmService, LanguageFeatureRegistry,
-    NotificationCenter, OutputChannelStore, PtyHostService, QuickPickModel, StatusBarStore,
-    ThemeRegistry, WorkbenchLayout,
+    LspManager, NotificationCenter, OutputChannelStore, PtyHostService, QuickPickModel,
+    StatusBarStore, ThemeRegistry, WorkbenchLayout,
 };
 use oxide_base::Uri;
 use oxide_editor::{
@@ -61,11 +61,12 @@ pub struct OxideWorkbench {
     pub explorer: RwLock<Option<ExplorerTreeModel>>,
     pub git: RwLock<Option<GitScmService>>,
     pub workspace_root: RwLock<Option<PathBuf>>,
-    pub diagnostics: RwLock<DiagnosticStore>,
-    pub output_channels: RwLock<OutputChannelStore>,
+    pub diagnostics: Arc<RwLock<DiagnosticStore>>,
+    pub output_channels: Arc<RwLock<OutputChannelStore>>,
     pub status_bar: RwLock<StatusBarStore>,
     pub language_features: RwLock<LanguageFeatureRegistry>,
     pub ext_commands: RwLock<HashSet<String>>,
+    pub lsp: Arc<LspManager>,
     models: RwLock<HashMap<Uri, TextModel>>,
 }
 
@@ -120,11 +121,12 @@ impl OxideWorkbench {
             explorer: RwLock::new(None),
             git: RwLock::new(None),
             workspace_root: RwLock::new(None),
-            diagnostics: RwLock::new(DiagnosticStore::default()),
-            output_channels: RwLock::new(OutputChannelStore::default()),
+            diagnostics: Arc::new(RwLock::new(DiagnosticStore::default())),
+            output_channels: Arc::new(RwLock::new(OutputChannelStore::default())),
             status_bar: RwLock::new(StatusBarStore::default()),
             language_features: RwLock::new(LanguageFeatureRegistry::default()),
             ext_commands: RwLock::new(HashSet::new()),
+            lsp: Arc::new(LspManager::with_builtin_presets()),
             models: RwLock::new(HashMap::new()),
         }
     }
