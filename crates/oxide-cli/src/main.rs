@@ -7,8 +7,8 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use oxide_base::Uri;
 use oxide_ext_converter::{ConverterConfig, ExtensionHandler, PullRequest, DEFAULT_OPEN_VSX_URL};
-use oxide_platform::WorkspaceTrustState;
-use oxide_workbench::OxideWorkbench;
+use oxide_platform::{StorageService, WorkspaceTrustState};
+use oxide_workbench::{FileWatcherService, OxideWorkbench, WatcherConfig};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -40,10 +40,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Boot OxideCode headless workbench against a workspace path or file
+    /// Launch OxideCode Desktop Workbench UI (or pass --headless for CLI smoke boot)
     Open {
         #[arg(default_value = ".")]
         path: PathBuf,
+        /// Run without spawning the GPU desktop window (useful in headless CI)
+        #[arg(long, default_value_t = false)]
+        headless: bool,
     },
     /// Universal VS Code Extension Handler & Converter commands
     Ext {
@@ -106,7 +109,18 @@ async fn main() -> Result<()> {
         ..ConverterConfig::default()
     };
     let handler = Arc::new(ExtensionHandler::new(config)?);
-    let workbench = Arc::new(OxideWorkbench::new(WorkspaceTrustState::Trusted));
+    let storage_path = cli
+        .store
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new(".oxide-store"))
+        .join("state.redb");
+    let storage = StorageService::open(&storage_path)
+        .map(Arc::new)
+        .unwrap_or_else(|_| Arc::new(StorageService::in_memory()));
+    let workbench = Arc::new(OxideWorkbench::with_storage(
+        WorkspaceTrustState::Trusted,
+        storage,
+    ));
 
     // Auto-mount any previously converted .rvx extensions at startup.
     for ext in handler.list_installed()? {
@@ -114,19 +128,44 @@ async fn main() -> Result<()> {
     }
 
     match cli.command {
-        Commands::Open { path } => {
+        Commands::Open { path, headless } => {
             let abs = std::fs::canonicalize(&path).unwrap_or(path);
             let uri = Uri::file(&abs);
+            let ws_root = if abs.is_file() {
+                abs.parent().unwrap_or(&abs).to_path_buf()
+            } else {
+                abs.clone()
+            };
+            workbench.open_workspace_folder(&ws_root);
             if abs.is_file() {
-                let text = std::fs::read_to_string(&abs)?;
-                workbench.open_text_document(uri.clone(), "plaintext", &text);
+                let _ = workbench.open_file_from_disk(&abs);
             }
+            let _watcher =
+                FileWatcherService::watch_workspace(&ws_root, WatcherConfig::default()).ok();
+
             let theme_count = workbench.themes.read().map(|t| t.list().len()).unwrap_or(0);
             let ext_count = workbench.ext_host.list_extensions().len();
             println!(
                 "OxideCode Workbench Ready | target={} | mounted_extensions={} | themes={}",
                 uri, ext_count, theme_count
             );
+
+            if !headless {
+                #[cfg(feature = "desktop-ui")]
+                {
+                    let rt_handle = tokio::runtime::Handle::current();
+                    oxide_workbench::ui::launch_desktop_app(
+                        Arc::clone(&workbench),
+                        Arc::clone(&handler),
+                        rt_handle,
+                    )
+                    .map_err(|e| anyhow::anyhow!("Desktop UI exited with error: {e}"))?;
+                }
+                #[cfg(not(feature = "desktop-ui"))]
+                {
+                    println!("Built without `desktop-ui` feature; running in headless mode.");
+                }
+            }
         }
         Commands::Ext { action } => match action {
             ExtCommands::Search { query, limit } => {
