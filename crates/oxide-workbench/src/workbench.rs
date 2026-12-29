@@ -1,9 +1,10 @@
 //! Top-level [`OxideWorkbench`] coordinator wiring Platform, Editor, RPC, Converter, and Host.
 
 use crate::{
-    ColorTheme, DebugManager, DiagnosticStore, ExplorerTreeModel, GitScmService,
-    LanguageFeatureRegistry, LspManager, NotificationCenter, OutputChannelStore, PtyHostService,
-    QuickPickModel, StatusBarStore, ThemeRegistry, WorkbenchLayout,
+    ColorTheme, CommentThreadStore, DebugManager, DiagnosticStore, ExplorerTreeModel,
+    GitScmService, LanguageFeatureRegistry, LspManager, NotificationCenter, OutputChannelStore,
+    PtyHostService, QuickPickModel, ScmProviderStore, StatusBarStore, TaskService,
+    TestControllerStore, ThemeRegistry, WorkbenchLayout,
 };
 use oxide_base::Uri;
 use oxide_editor::{
@@ -70,6 +71,10 @@ pub struct OxideWorkbench {
     pub ext_commands: RwLock<HashSet<String>>,
     pub lsp: Arc<LspManager>,
     pub debug: Arc<DebugManager>,
+    pub tasks: Arc<TaskService>,
+    pub scm_providers: RwLock<ScmProviderStore>,
+    pub testing: RwLock<TestControllerStore>,
+    pub comments: RwLock<CommentThreadStore>,
     models: RwLock<HashMap<Uri, TextModel>>,
 }
 
@@ -153,6 +158,10 @@ impl OxideWorkbench {
             ext_commands: RwLock::new(HashSet::new()),
             lsp: Arc::new(LspManager::with_builtin_presets()),
             debug: Arc::new(DebugManager::with_builtin_adapters()),
+            tasks: Arc::new(TaskService::new()),
+            scm_providers: RwLock::new(ScmProviderStore::default()),
+            testing: RwLock::new(TestControllerStore::default()),
+            comments: RwLock::new(CommentThreadStore::default()),
             models: RwLock::new(HashMap::new()),
         }
     }
@@ -169,6 +178,7 @@ impl OxideWorkbench {
         if let Ok(mut git) = self.git.write() {
             *git = GitScmService::discover(&canonical);
         }
+        self.tasks.detect_workspace_tasks(&canonical);
         if let Ok(Some(saved_theme)) = self
             .storage
             .get(StorageScope::Global, ACTIVE_THEME_STORAGE_KEY)

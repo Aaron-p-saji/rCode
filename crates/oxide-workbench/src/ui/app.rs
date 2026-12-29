@@ -374,6 +374,16 @@ impl OxideDesktopApp {
             }
         }
 
+        // Include auto-detected & extension-registered Workspace Tasks (`TaskService`).
+        for task in self.workbench.tasks.list_tasks() {
+            items.push(QuickPickItem {
+                id: format!("task:{}", task.id),
+                label: format!("Tasks: Run {}", task.name),
+                description: Some(task.command),
+                category: QuickPickCategory::Command,
+            });
+        }
+
         if let Ok(themes) = self.workbench.themes.read() {
             for t in themes.list() {
                 items.push(QuickPickItem {
@@ -440,6 +450,29 @@ impl OxideDesktopApp {
             self.sync_active_editor_from_model();
         } else if let Some(cmd_id) = item.id.strip_prefix("extcmd:") {
             self.execute_extension_command_async(cmd_id.to_string());
+        } else if let Some(task_id) = item.id.strip_prefix("task:") {
+            if let Some(def) = self
+                .workbench
+                .tasks
+                .list_tasks()
+                .into_iter()
+                .find(|t| t.id == task_id)
+            {
+                let channel = format!("Task: {}", def.name);
+                let _exec_id = self.workbench.tasks.execute_shell_task(
+                    def.name,
+                    def.command,
+                    def.cwd,
+                    Arc::clone(&self.workbench.output_channels),
+                );
+                if let Ok(mut out) = self.workbench.output_channels.write() {
+                    out.reveal(&channel);
+                }
+                if let Ok(mut l) = self.workbench.layout.write() {
+                    l.panel_visible = true;
+                    l.active_panel = PanelTab::Output;
+                }
+            }
         } else {
             match item.id.as_str() {
                 "view.toggleSidebar" => {
@@ -1499,6 +1532,23 @@ impl OxideDesktopApp {
                             l.panel_visible = true;
                             l.active_panel = PanelTab::Problems;
                         }
+                    }
+
+                    let (test_total, test_passed, test_failed, _) = self
+                        .workbench
+                        .testing
+                        .read()
+                        .map(|t| t.summary())
+                        .unwrap_or((0, 0, 0, 0));
+                    if test_total > 0 {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!(
+                                "Tests: {test_passed}/{test_total} (fail:{test_failed})"
+                            ))
+                            .small()
+                            .color(palette.status_bar_fg),
+                        );
                     }
 
                     // Render live extension status bar items (`MainThreadStatusBar`).
