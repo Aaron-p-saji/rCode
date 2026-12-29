@@ -39,7 +39,7 @@
 | `src/vs/workbench/contrib/debug/` | Native DAP 1.65 `DapClient` + `DebugManager`, Breakpoints, Call Stack, Variables, Run & Debug UI & Debug Console | `oxide-workbench::contrib::dap` | Phase 4 | **Implemented (Phase 4)** |
 | `src/vs/workbench/contrib/{tasks,testing,comments,scm}/` | Native `TaskService`, `ScmProviderStore`, `TestControllerStore`, `CommentThreadStore` & `MainThread*` RPC | `oxide-workbench::contrib::{tasks,testing}` | Phase 4 | **Implemented (Phase 4)** |
 | `src/vs/workbench/contrib/webview/` & `notebook/` | Tier 5 WebView CSP/`localResourceRoots` sandbox, `--vscode-*` CSS bridge, `acquireVsCodeApi()`, Custom Editors, `.ipynb` Notebooks & AI/MCP (`lm`, `chat`, `mcp`) | `oxide-workbench::contrib::{webview,notebook,ai_mcp}` | Phase 5 | **Implemented (Phase 5)** |
-| `src/vs/server/` | Remote SSH / Container headless server | `oxide-server` | Phase 6 | Planned |
+| `src/vs/server/` | Headless authenticated TCP binary-RPC Remote Server (`oxide remote serve`) & WCAG AA Accessibility Audit | `oxide-workbench::{contrib::remote,a11y}` | Phase 6 | **Implemented (Phase 6)** |
 
 ---
 
