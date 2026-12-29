@@ -70,15 +70,15 @@
 
 ---
 
-## Phase 4 — Tier 4 Native Addons, DAP Debugging, SCM & Tasks
+## Phase 4 — Tier 4 Native Addons, DAP Debugging, SecretStorage, SCM & Tasks
 
 | ID | Task | Owner | Target Crate | Deps | Status | Acceptance Criteria |
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
-| `T050` | Implement Rust ops for Known-Native Replacement Table (`@vscode/ripgrep`, `node-pty`, `vscode-oniguruma`, `keytar`, `@parcel/watcher`) | `04-ext-converter` | `oxide-ext-host`, `oxide-ext-converter` | `T041` | `[ ]` | Extensions importing replaced native packages run with zero `.node` FFI |
-| `T051` | Build Tier 4 Isolated N-API Sidecar Extension Host (`oxide-ext-sidecar`) speaking identical `oxide-rpc` protocol | `05-ext-host-rpc` | `oxide-ext-host` | `T042` | `[ ]` | Arbitrary third-party `.node` binary extensions pull & activate cleanly |
-| `T052` | Implement `SecretStorageService` (OS Keychain/DPAPI/libsecret) + `MainThreadAuthentication` + `MainThreadSecretState` | `01-base-platform` | `oxide-platform`, `oxide-workbench` | `T043` | `[ ]` | Encrypted credential persistence across restarts |
-| `T053` | Implement DAP Debug Engine (`oxide-dap`), Breakpoints, Call Stack, Variables UI & `vscode.debug` RPC proxies | `06-lsp-dap-term` | `oxide-dap`, `oxide-workbench` | `T043` | `[ ]` | Debug Rust (`CodeLLDB`) & Node/Python projects with stepping & watches |
-| `T054` | Implement `vscode.tasks`, `vscode.scm`, `vscode.tests`, and `vscode.comments` RPC proxies & UI panels | `06-lsp-dap-term` | `oxide-workbench`, `oxide-ext-host` | `T043` | `[ ]` | `eamodio.gitlens` and test runner extensions pass E2E smoke suite |
+| `T050` | Implement Rust ops for Known-Native Replacement Table (`@vscode/ripgrep`, `node-pty`, `vscode-oniguruma`, `keytar`, `@parcel/watcher`) | `04-ext-converter` | `oxide-ext-host`, `oxide-workbench` | `T041` | `[~]` | Implemented & unit-tested (awaiting user Phase 4 approval): CJS+ESM interception routed over binary `oxide-rpc` with zero `.node` FFI |
+| `T051` | Build Tier 4 Isolated N-API Sidecar Extension Host (`SidecarNapiHostBackend`) speaking identical `oxide-rpc` protocol | `05-ext-host-rpc` | `oxide-ext-host` | `T042` | `[~]` | Implemented & unit-tested (awaiting user Phase 4 approval): distinct OS PID + crash-respawn isolation verified |
+| `T052` | Implement AEAD `SecretStorageService` (`ChaCha20-Poly1305` + `redb`) + `AuthenticationService` + `MainThreadSecretState` / `MainThreadAuthentication` | `01-base-platform` | `oxide-platform`, `oxide-workbench` | `T043` | `[~]` | Implemented & unit-tested (awaiting user Phase 4 approval): encrypted persistence & tamper rejection verified |
+| `T053` | Implement native DAP 1.65 Debug Engine (`DapClient` + `DebugManager`), Breakpoints, Call Stack, Variables UI & `vscode.debug` RPC | `06-lsp-dap-term` | `oxide-workbench` | `T043` | `[~]` | Implemented & unit-tested (awaiting user Phase 4 approval): duplex DAP 1.65 lifecycle + live Desktop Run & Debug / Console UI |
+| `T054` | Implement `TaskService`, `ScmProviderStore`, `TestControllerStore`, `CommentThreadStore`, and `vscode.{tasks,scm,tests,comments}` RPC proxies | `06-lsp-dap-term` | `oxide-workbench`, `oxide-ext-host` | `T043` | `[~]` | Implemented & unit-tested (awaiting user Phase 4 approval): full Phase 4 E2E extension test passing across all stores |
 
 ---
 

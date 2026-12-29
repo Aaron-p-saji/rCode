@@ -21,6 +21,7 @@
 | `src/vs/platform/workspace/common/workspaceTrust.ts` | Workspace Trust gating | `oxide-platform::trust` | Phase 0 | **Implemented (Core)** |
 | `src/vs/platform/files/` | Virtual `FileSystemProvider` dispatch, atomic writes, BOM detection | `oxide-platform::files` | Phase 1 | **Implemented (Phase 1)** |
 | `src/vs/platform/storage/` | Persistent ACID KV `StorageService` (`redb` Global + Workspace) | `oxide-platform::storage` | Phase 2 | **Implemented (Phase 2)** |
+| `src/vs/platform/secrets/` & `authentication/` | AEAD ChaCha20-Poly1305 `SecretStorageService` (`ring` + `redb`) & `AuthenticationService` | `oxide-platform::{secrets,auth}` | Phase 4 | **Implemented (Phase 4)** |
 | `src/vs/editor/common/model/pieceTreeTextBuffer/` | Balanced Red-Black `PieceTreeTextBuffer` + `O(log N)` UTF-16 index + streaming builder | `oxide-editor::piece_tree` | Phase 0–1 | **Implemented (Phase 1)** |
 | `src/vs/editor/common/model/textModel.ts` | `TextModel`, atomic edits, undo/redo, version IDs | `oxide-editor::model` | Phase 0–1 | **Implemented (Phase 1)** |
 | `src/vs/editor/common/core/` & `cursor/` | `Position`, `Range`, `Selection`, `MultiCursorState`, `LanguageConfiguration` | `oxide-editor::{position,cursor,lang_config}` | Phase 0–1 | **Implemented (Phase 1)** |
@@ -28,14 +29,15 @@
 | `src/vs/editor/common/languages/` | Dual Tree-sitter scope map + TextMate `.tmLanguage.json` tokenizer & `ThemeScopeMatcher` | `oxide-editor::highlight` | Phase 1 | **Implemented (Phase 1)** |
 | `src/vs/workbench/api/common/extHost.protocol.ts` | `MainContext` & `ExtHostContext` RPC proxy shapes + live `MainThread*` P0 bindings | `oxide-rpc::protocol`, `oxide-workbench::rpc_handlers` | Phase 0–3 | **Implemented (Phase 3)** |
 | `src/vs/workbench/services/extensions/common/rpcProtocol.ts` | Framed 13-byte binary `RpcPeer`, OS Named Pipe / UDS transports, request/cancel/reply mux | `oxide-rpc::{framing,transport}` | Phase 0–3 | **Implemented (Phase 3)** |
-| `src/vs/workbench/api/node/extHostExtensionService.ts` | Isolated JS Extension Host worker (`ProcessJsHostBackend`, watchdog) + `require('vscode')` P0 shim | `oxide-ext-host::{process_host,js_shim}` | Phase 3 | **Implemented (Phase 3)** |
+| `src/vs/workbench/api/node/extHostExtensionService.ts` | Isolated JS Host (`ProcessJsHostBackend`), Tier 4 N-API Sidecar (`SidecarNapiHostBackend`), Known-Native Replacements (`keytar`, `@vscode/ripgrep`, `node-pty`, `vscode-oniguruma`, `@parcel/watcher`) & CJS/ESM `vscode` shim | `oxide-ext-host::{process_host,sidecar_host,js_shim}` | Phase 3–4 | **Implemented (Phase 4)** |
 | `src/vs/workbench/contrib/languages/` & LSP client | Native Tier 1 LSP 3.17 JSON-RPC 2.0 client (`LspClient`, `LspManager`) + `DiagnosticStore`/`OutputChannelStore`/`StatusBarStore` | `oxide-workbench::{contrib::lsp,diagnostics,output}` | Phase 3 | **Implemented (Phase 3)** |
 | `src/vs/workbench/browser/layout.ts` | GPU Desktop Workbench shell (`desktop-ui`), QuickPick, Explorer, Notifications | `oxide-workbench::{layout,quick_open,explorer,notifications,ui}` | Phase 0–2 | **Implemented (Phase 2)** |
 | `src/vs/workbench/contrib/search/` | Native Ripgrep global search & Replace All (`grep-searcher` + `ignore`) | `oxide-workbench::contrib::search` | Phase 2 | **Implemented (Phase 2)** |
 | `src/vs/workbench/contrib/terminal/` + `ptyHost` | Isolated ConPTY/POSIX `PtyHostService` + `vt100` emulator | `oxide-workbench::contrib::terminal` | Phase 2 | **Implemented (Phase 2)** |
 | `src/vs/workbench/contrib/git/` | `GitScmService` (status, stage/unstage, commit, Myers diff hunks) | `oxide-workbench::contrib::git` | Phase 2–4 | **Implemented (Phase 2)** |
 | `src/vs/platform/files/node/watcher/` | Debounced workspace `FileWatcherService` (`notify`) | `oxide-workbench::contrib::watcher` | Phase 2 | **Implemented (Phase 2)** |
-| `src/vs/workbench/contrib/debug/` | DAP host, breakpoints, stack/variables UI | `oxide-dap` / `oxide-workbench` | Phase 4 | Planned |
+| `src/vs/workbench/contrib/debug/` | Native DAP 1.65 `DapClient` + `DebugManager`, Breakpoints, Call Stack, Variables, Run & Debug UI & Debug Console | `oxide-workbench::contrib::dap` | Phase 4 | **Implemented (Phase 4)** |
+| `src/vs/workbench/contrib/{tasks,testing,comments,scm}/` | Native `TaskService`, `ScmProviderStore`, `TestControllerStore`, `CommentThreadStore` & `MainThread*` RPC | `oxide-workbench::contrib::{tasks,testing}` | Phase 4 | **Implemented (Phase 4)** |
 | `src/vs/workbench/contrib/webview/` & `notebook/` | `wry` WebView host, Custom Editors, Notebooks | `oxide-webview` / `oxide-workbench` | Phase 5 | Planned |
 | `src/vs/server/` | Remote SSH / Container headless server | `oxide-server` | Phase 6 | Planned |
 
