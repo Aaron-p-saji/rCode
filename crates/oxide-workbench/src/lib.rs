@@ -3,16 +3,23 @@
 //! mirroring `microsoft/vscode/src/vs/workbench` (ADR-0002).
 
 pub mod contrib;
+pub mod diagnostics;
 pub mod explorer;
 pub mod layout;
 pub mod notifications;
+pub mod output;
 pub mod quick_open;
+pub mod rpc_handlers;
 pub mod themes;
 #[cfg(feature = "desktop-ui")]
 pub mod ui;
 pub mod workbench;
 
 pub use contrib::git::{GitChangeEntry, GitError, GitFileStatus, GitRepoStatus, GitScmService};
+pub use contrib::lsp::{
+    read_lsp_message, write_lsp_message, LspClient, LspCompletionItem, LspError, LspHover,
+    LspLocation, LspManager, LspServerSpec,
+};
 pub use contrib::search::{
     ReplaceSummary, SearchError, SearchMatch, SearchQuery, SearchResponse, WorkspaceSearchService,
 };
@@ -22,9 +29,15 @@ pub use contrib::terminal::{
 pub use contrib::watcher::{
     FileWatcherService, WatchEvent, WatchEventKind, WatcherConfig, WatcherError,
 };
+pub use diagnostics::{DiagnosticStore, WorkspaceDiagnostic};
 pub use explorer::{ExplorerNode, ExplorerTreeModel};
 pub use layout::{ActivityView, EditorGroup, EditorTab, PanelTab, WorkbenchLayout};
 pub use notifications::{NotificationCenter, NotificationItem, NotificationSeverity};
+pub use output::{
+    LanguageFeatureKind, LanguageFeatureRegistry, LanguageProviderRegistration, OutputChannelStore,
+    StatusBarEntry, StatusBarStore,
+};
 pub use quick_open::{fuzzy_score, QuickPickCategory, QuickPickItem, QuickPickModel};
+pub use rpc_handlers::bind_main_thread_rpc;
 pub use themes::{ColorTheme, ThemeRegistry};
 pub use workbench::{detect_language_id, OxideWorkbench, WorkbenchError};

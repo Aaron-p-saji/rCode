@@ -1,8 +1,9 @@
 //! Top-level [`OxideWorkbench`] coordinator wiring Platform, Editor, RPC, Converter, and Host.
 
 use crate::{
-    ColorTheme, ExplorerTreeModel, GitScmService, NotificationCenter, PtyHostService,
-    QuickPickModel, ThemeRegistry, WorkbenchLayout,
+    ColorTheme, DiagnosticStore, ExplorerTreeModel, GitScmService, LanguageFeatureRegistry,
+    LspManager, NotificationCenter, OutputChannelStore, PtyHostService, QuickPickModel,
+    StatusBarStore, ThemeRegistry, WorkbenchLayout,
 };
 use oxide_base::Uri;
 use oxide_editor::{
@@ -19,7 +20,7 @@ use oxide_platform::{
     WorkspaceTrustService, WorkspaceTrustState,
 };
 use oxide_rpc::RpcRouter;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -60,6 +61,12 @@ pub struct OxideWorkbench {
     pub explorer: RwLock<Option<ExplorerTreeModel>>,
     pub git: RwLock<Option<GitScmService>>,
     pub workspace_root: RwLock<Option<PathBuf>>,
+    pub diagnostics: Arc<RwLock<DiagnosticStore>>,
+    pub output_channels: Arc<RwLock<OutputChannelStore>>,
+    pub status_bar: RwLock<StatusBarStore>,
+    pub language_features: RwLock<LanguageFeatureRegistry>,
+    pub ext_commands: RwLock<HashSet<String>>,
+    pub lsp: Arc<LspManager>,
     models: RwLock<HashMap<Uri, TextModel>>,
 }
 
@@ -114,6 +121,12 @@ impl OxideWorkbench {
             explorer: RwLock::new(None),
             git: RwLock::new(None),
             workspace_root: RwLock::new(None),
+            diagnostics: Arc::new(RwLock::new(DiagnosticStore::default())),
+            output_channels: Arc::new(RwLock::new(OutputChannelStore::default())),
+            status_bar: RwLock::new(StatusBarStore::default()),
+            language_features: RwLock::new(LanguageFeatureRegistry::default()),
+            ext_commands: RwLock::new(HashSet::new()),
+            lsp: Arc::new(LspManager::with_builtin_presets()),
             models: RwLock::new(HashMap::new()),
         }
     }
@@ -204,6 +217,26 @@ impl OxideWorkbench {
             }
         }
         if changed {
+            if let Ok(mut layout) = self.layout.write() {
+                layout.set_tab_dirty(uri, true);
+            }
+        }
+    }
+
+    /// Applies targeted [`TextEdit`]s (e.g. from `MainThreadBulkEdits` or LSP formatting)
+    /// directly onto an open [`TextModel`].
+    pub fn apply_document_edits(&self, uri: &Uri, edits: Vec<TextEdit>) {
+        if edits.is_empty() {
+            return;
+        }
+        let mut applied = false;
+        if let Ok(mut models) = self.models.write() {
+            if let Some(model) = models.get_mut(uri) {
+                model.apply_edits(edits);
+                applied = true;
+            }
+        }
+        if applied {
             if let Ok(mut layout) = self.layout.write() {
                 layout.set_tab_dirty(uri, true);
             }

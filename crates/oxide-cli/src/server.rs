@@ -93,6 +93,7 @@ pub async fn serve_handler_api(
         .route("/v1/registry/search", get(search_registry))
         .route("/v1/extensions", get(list_extensions))
         .route("/v1/extensions/:id", get(get_extension))
+        .route("/v1/extensions/:id/activate", post(activate_extension))
         .route("/v1/extensions/pull", post(pull_extension))
         .route("/v1/extensions/pull-pack", post(pull_extension_pack))
         .route("/v1/extensions/convert-local", post(convert_local_vsix))
@@ -154,6 +155,40 @@ async fn get_extension(
             }),
         )),
     }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ActivateResponse {
+    extension_id: String,
+    state: &'static str,
+    registered_commands: Vec<String>,
+}
+
+async fn activate_extension(
+    State(state): State<ApiState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<ActivateResponse> {
+    state
+        .workbench
+        .ext_host
+        .activate_extension(&id, "*")
+        .await
+        .map_err(|e| bad_request(e.to_string()))?;
+
+    let mut registered_commands: Vec<String> = state
+        .workbench
+        .ext_commands
+        .read()
+        .map(|c| c.iter().cloned().collect())
+        .unwrap_or_default();
+    registered_commands.sort();
+
+    Ok(Json(ActivateResponse {
+        extension_id: id,
+        state: "Active",
+        registered_commands,
+    }))
 }
 
 async fn pull_extension(

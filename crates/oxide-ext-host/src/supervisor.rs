@@ -1,13 +1,16 @@
 //! Extension Host Supervisor: registers `.rvx` bundles, enforces Workspace Trust,
 //! and dispatches lazy `ActivationEvent` triggers to the appropriate tier backend.
 
+use crate::process_host::ProcessJsHostBackend;
 use crate::runtime::{
-    EmbeddedJsHostBackend, ExtensionHostError, ExtensionRuntimeBackend, ExtensionState,
-    LoadedExtension, NativeTier0Backend, SidecarNapiHostBackend,
+    ExtensionHostError, ExtensionRuntimeBackend, ExtensionState, LoadedExtension,
+    NativeTier0Backend, SidecarNapiHostBackend,
 };
+use oxide_base::{CancellationToken, Uri};
 use oxide_ext_converter::{CompiledContributes, ConvertedExtension, ExecutionTier};
 use oxide_platform::WorkspaceTrustService;
 use oxide_rpc::RpcRouter;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::sync::{Arc, RwLock};
@@ -17,7 +20,7 @@ pub struct ExtensionHostSupervisor {
     trust: Arc<WorkspaceTrustService>,
     rpc_router: Arc<RpcRouter>,
     tier0: Arc<dyn ExtensionRuntimeBackend>,
-    embedded_js: Arc<dyn ExtensionRuntimeBackend>,
+    js_host: Arc<ProcessJsHostBackend>,
     sidecar_napi: Arc<dyn ExtensionRuntimeBackend>,
     extensions: RwLock<HashMap<String, LoadedExtension>>,
     activation_index: RwLock<HashMap<String, Vec<String>>>,
@@ -25,11 +28,12 @@ pub struct ExtensionHostSupervisor {
 
 impl ExtensionHostSupervisor {
     pub fn new(trust: Arc<WorkspaceTrustService>, rpc_router: Arc<RpcRouter>) -> Self {
+        let js_host = Arc::new(ProcessJsHostBackend::new(Arc::clone(&rpc_router)));
         Self {
             trust,
             rpc_router,
             tier0: Arc::new(NativeTier0Backend),
-            embedded_js: Arc::new(EmbeddedJsHostBackend),
+            js_host,
             sidecar_napi: Arc::new(SidecarNapiHostBackend),
             extensions: RwLock::new(HashMap::new()),
             activation_index: RwLock::new(HashMap::new()),
@@ -38,6 +42,37 @@ impl ExtensionHostSupervisor {
 
     pub fn rpc_router(&self) -> &Arc<RpcRouter> {
         &self.rpc_router
+    }
+
+    pub fn js_host(&self) -> &Arc<ProcessJsHostBackend> {
+        &self.js_host
+    }
+
+    /// Executes a command contributed by any active JS extension (auto-activating `onCommand:<id>` first).
+    pub async fn execute_extension_command(
+        &self,
+        command_id: &str,
+        args: Vec<Value>,
+        token: CancellationToken,
+    ) -> Result<Value, ExtensionHostError> {
+        let _ = self
+            .activate_by_event(&format!("onCommand:{command_id}"))
+            .await;
+        self.js_host.execute_command(command_id, args, token).await
+    }
+
+    /// Propagates document open events to the active isolated JS host (if running).
+    pub async fn sync_document_opened(
+        &self,
+        uri: &Uri,
+        language_id: &str,
+        version: u64,
+        text: &str,
+    ) {
+        let _ = self
+            .js_host
+            .notify_document_opened(uri, language_id, version, text)
+            .await;
     }
 
     /// Registers a converted `.rvx` extension and indexes all of its activation events.
@@ -165,14 +200,17 @@ impl ExtensionHostSupervisor {
             .unwrap_or_default()
     }
 
-    fn backend_for_tier(&self, tier: ExecutionTier) -> &Arc<dyn ExtensionRuntimeBackend> {
+    fn backend_for_tier(&self, tier: ExecutionTier) -> Arc<dyn ExtensionRuntimeBackend> {
         match tier {
-            ExecutionTier::Tier0Declarative => &self.tier0,
-            ExecutionTier::Tier4NativeAddon => &self.sidecar_napi,
+            ExecutionTier::Tier0Declarative => Arc::clone(&self.tier0),
+            ExecutionTier::Tier4NativeAddon => Arc::clone(&self.sidecar_napi),
             ExecutionTier::Tier1ToolingWrapper
             | ExecutionTier::Tier2WebJs
             | ExecutionTier::Tier3NodeRuntime
-            | ExecutionTier::Tier5WebviewHybrid => &self.embedded_js,
+            | ExecutionTier::Tier5WebviewHybrid => {
+                let h: Arc<ProcessJsHostBackend> = Arc::clone(&self.js_host);
+                h
+            }
         }
     }
 }

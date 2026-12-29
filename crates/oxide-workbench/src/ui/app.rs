@@ -11,9 +11,10 @@ use crate::{
     QuickPickItem, SearchQuery, SearchResponse, WorkspaceSearchService,
 };
 use egui::{Align, Color32, Key, Layout, RichText, ScrollArea, SidePanel, TopBottomPanel, Vec2};
-use oxide_base::Uri;
-use oxide_editor::ThemeScopeMatcher;
+use oxide_base::{CancellationToken, Uri};
+use oxide_editor::{DiagnosticSeverity, ThemeScopeMatcher};
 use oxide_ext_converter::{ConvertedExtension, ExtensionHandler, PullRequest};
+use oxide_ext_host::ExtensionState;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
@@ -102,11 +103,22 @@ impl OxideDesktopApp {
             .and_then(|l| l.active_tab_uri());
         if desired_uri != self.active_editor_uri {
             self.active_editor_uri = desired_uri.clone();
-            self.editor_buffer = desired_uri
-                .as_ref()
-                .and_then(|u| self.workbench.document_snapshot(u))
-                .map(|(text, _, _, _)| text)
-                .unwrap_or_default();
+            if let Some(uri) = &desired_uri {
+                if let Some((text, lang, _, ver)) = self.workbench.document_snapshot(uri) {
+                    self.editor_buffer = text.clone();
+                    let wb = Arc::clone(&self.workbench);
+                    let u = uri.clone();
+                    self.rt_handle.spawn(async move {
+                        wb.ext_host
+                            .sync_document_opened(&u, &lang, ver, &text)
+                            .await;
+                    });
+                } else {
+                    self.editor_buffer.clear();
+                }
+            } else {
+                self.editor_buffer.clear();
+            }
         }
     }
 
@@ -193,6 +205,91 @@ impl OxideDesktopApp {
         }
     }
 
+    fn activate_extension_async(&self, extension_id: String) {
+        let wb = Arc::clone(&self.workbench);
+        self.rt_handle.spawn(async move {
+            match wb.ext_host.activate_extension(&extension_id, "*").await {
+                Ok(()) => {
+                    if let Ok(mut n) = wb.notifications.write() {
+                        n.info(format!(
+                            "Activated extension '{extension_id}' in isolated host."
+                        ));
+                    }
+                }
+                Err(err) => {
+                    if let Ok(mut n) = wb.notifications.write() {
+                        n.error(format!("Activation failed for '{extension_id}': {err}"));
+                    }
+                }
+            }
+        });
+    }
+
+    fn execute_extension_command_async(&self, command_id: String) {
+        let wb = Arc::clone(&self.workbench);
+        self.rt_handle.spawn(async move {
+            match wb
+                .ext_host
+                .execute_extension_command(&command_id, vec![], CancellationToken::none())
+                .await
+            {
+                Ok(val) => {
+                    if !val.is_null() {
+                        if let Ok(mut n) = wb.notifications.write() {
+                            n.info(format!("Command '{command_id}' -> {val}"));
+                        }
+                    }
+                }
+                Err(err) => {
+                    if let Ok(mut n) = wb.notifications.write() {
+                        n.error(format!("Command '{command_id}' failed: {err}"));
+                    }
+                }
+            }
+        });
+    }
+
+    fn start_lsp_for_active_file(&self) {
+        let Some(uri) = self.active_editor_uri.clone() else {
+            if let Ok(mut n) = self.workbench.notifications.write() {
+                n.warn("Open a source file first to start its native LSP server.");
+            }
+            return;
+        };
+        let Some((text, lang, _, ver)) = self.workbench.document_snapshot(&uri) else {
+            return;
+        };
+        let root = self.workspace_root();
+        let wb = Arc::clone(&self.workbench);
+        self.rt_handle.spawn(async move {
+            match wb
+                .lsp
+                .ensure_client_for_language(
+                    &lang,
+                    &root,
+                    Arc::clone(&wb.diagnostics),
+                    Some(Arc::clone(&wb.output_channels)),
+                )
+                .await
+            {
+                Ok(client) => {
+                    let _ = client.did_open(&uri, &lang, ver as i64, &text);
+                    if let Ok(mut n) = wb.notifications.write() {
+                        n.info(format!(
+                            "LSP server '{}' attached for {lang}.",
+                            client.server_id()
+                        ));
+                    }
+                }
+                Err(err) => {
+                    if let Ok(mut n) = wb.notifications.write() {
+                        n.warn(format!("LSP unavailable for '{lang}': {err}"));
+                    }
+                }
+            }
+        });
+    }
+
     fn open_command_palette(&mut self) {
         let mut items = vec![
             QuickPickItem {
@@ -208,6 +305,24 @@ impl OxideDesktopApp {
                 category: QuickPickCategory::Command,
             },
             QuickPickItem {
+                id: "view.showProblems".into(),
+                label: "View: Show Problems Panel".into(),
+                description: Some("Diagnostics".into()),
+                category: QuickPickCategory::Command,
+            },
+            QuickPickItem {
+                id: "view.showOutput".into(),
+                label: "View: Show Output Panel".into(),
+                description: Some("Extension & LSP Logs".into()),
+                category: QuickPickCategory::Command,
+            },
+            QuickPickItem {
+                id: "lsp.startActive".into(),
+                label: "LSP: Start Language Server for Active File".into(),
+                description: Some("Tier 1 Native".into()),
+                category: QuickPickCategory::Command,
+            },
+            QuickPickItem {
                 id: "file.save".into(),
                 label: "File: Save Active File".into(),
                 description: Some("Ctrl+S".into()),
@@ -220,6 +335,33 @@ impl OxideDesktopApp {
                 category: QuickPickCategory::Command,
             },
         ];
+
+        // Include contributed & dynamically registered extension commands.
+        let mut seen_ext_cmds = std::collections::HashSet::new();
+        for ext in self.workbench.ext_host.list_extensions() {
+            for cmd in ext.contributes.commands {
+                if seen_ext_cmds.insert(cmd.command.clone()) {
+                    items.push(QuickPickItem {
+                        id: format!("extcmd:{}", cmd.command),
+                        label: format!("Ext: {}", cmd.title),
+                        description: Some(cmd.command),
+                        category: QuickPickCategory::Command,
+                    });
+                }
+            }
+        }
+        if let Ok(dyn_cmds) = self.workbench.ext_commands.read() {
+            for cmd in dyn_cmds.iter() {
+                if seen_ext_cmds.insert(cmd.clone()) {
+                    items.push(QuickPickItem {
+                        id: format!("extcmd:{cmd}"),
+                        label: format!("Ext: {cmd}"),
+                        description: Some("Active JS Host".into()),
+                        category: QuickPickCategory::Command,
+                    });
+                }
+            }
+        }
 
         if let Ok(themes) = self.workbench.themes.read() {
             for t in themes.list() {
@@ -285,6 +427,8 @@ impl OxideDesktopApp {
                 }
             }
             self.sync_active_editor_from_model();
+        } else if let Some(cmd_id) = item.id.strip_prefix("extcmd:") {
+            self.execute_extension_command_async(cmd_id.to_string());
         } else {
             match item.id.as_str() {
                 "view.toggleSidebar" => {
@@ -303,6 +447,19 @@ impl OxideDesktopApp {
                         self.ensure_terminal_spawned();
                     }
                 }
+                "view.showProblems" => {
+                    if let Ok(mut l) = self.workbench.layout.write() {
+                        l.panel_visible = true;
+                        l.active_panel = PanelTab::Problems;
+                    }
+                }
+                "view.showOutput" => {
+                    if let Ok(mut l) = self.workbench.layout.write() {
+                        l.panel_visible = true;
+                        l.active_panel = PanelTab::Output;
+                    }
+                }
+                "lsp.startActive" => self.start_lsp_for_active_file(),
                 "file.save" => {
                     if let Some(uri) = self.active_editor_uri.clone() {
                         let _ = self.workbench.save_document(&uri);
@@ -828,9 +985,38 @@ impl OxideDesktopApp {
                         .color(palette.muted_fg),
                 );
             }
+            let mut activate_id: Option<String> = None;
             for ext in installed {
                 ui.group(|ui| {
-                    ui.label(RichText::new(&ext.manifest.display_name).strong());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&ext.manifest.display_name).strong());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            match &ext.state {
+                                ExtensionState::Active => {
+                                    ui.label(
+                                        RichText::new("ACTIVE")
+                                            .small()
+                                            .strong()
+                                            .color(Color32::from_rgb(0x22, 0xC5, 0x5E)),
+                                    );
+                                }
+                                ExtensionState::Failed(msg) => {
+                                    ui.label(
+                                        RichText::new("FAILED")
+                                            .small()
+                                            .strong()
+                                            .color(Color32::from_rgb(0xEF, 0x44, 0x44)),
+                                    )
+                                    .on_hover_text(msg);
+                                }
+                                _ => {
+                                    if ui.small_button("Activate").clicked() {
+                                        activate_id = Some(ext.manifest.extension_id.clone());
+                                    }
+                                }
+                            }
+                        });
+                    });
                     ui.label(
                         RichText::new(format!(
                             "{} v{} | {:?}",
@@ -842,6 +1028,9 @@ impl OxideDesktopApp {
                         .color(palette.muted_fg),
                     );
                 });
+            }
+            if let Some(id) = activate_id {
+                self.activate_extension_async(id);
             }
         });
     }
@@ -928,20 +1117,117 @@ impl OxideDesktopApp {
                         ctx.request_repaint_after(Duration::from_millis(80));
                     }
                     PanelTab::Output => {
-                        ui.label(
-                            RichText::new("OxideCode Extension Host & Converter logs active.")
-                                .monospace()
-                                .small(),
-                        );
+                        let (channels, active_name, content) = self
+                            .workbench
+                            .output_channels
+                            .read()
+                            .map(|o| {
+                                let names = o.channel_names();
+                                let sel = o
+                                    .active_channel
+                                    .clone()
+                                    .or_else(|| names.first().cloned())
+                                    .unwrap_or_default();
+                                let body = o.content(&sel).to_string();
+                                (names, sel, body)
+                            })
+                            .unwrap_or_default();
+
+                        if channels.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "No extension or LSP output channels registered yet.",
+                                )
+                                .small()
+                                .color(palette.muted_fg),
+                            );
+                        } else {
+                            let mut chosen = active_name.clone();
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Channel:").small());
+                                egui::ComboBox::from_id_salt("oxide_output_channel_combo")
+                                    .selected_text(&chosen)
+                                    .show_ui(ui, |ui| {
+                                        for name in &channels {
+                                            ui.selectable_value(&mut chosen, name.clone(), name);
+                                        }
+                                    });
+                                if ui.small_button("Clear").clicked() {
+                                    if let Ok(mut o) = self.workbench.output_channels.write() {
+                                        o.clear(&chosen);
+                                    }
+                                }
+                            });
+                            if chosen != active_name {
+                                if let Ok(mut o) = self.workbench.output_channels.write() {
+                                    o.reveal(&chosen);
+                                }
+                            }
+                            ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(content)
+                                        .monospace()
+                                        .small()
+                                        .color(palette.editor_fg),
+                                );
+                            });
+                        }
                     }
                     PanelTab::Problems => {
-                        ui.label(
-                            RichText::new(
-                                "No workspace diagnostics reported yet (LSP binds in Phase 3).",
-                            )
-                            .small()
-                            .color(palette.muted_fg),
-                        );
+                        let diags = self
+                            .workbench
+                            .diagnostics
+                            .read()
+                            .map(|d| d.all())
+                            .unwrap_or_default();
+                        if diags.is_empty() {
+                            ui.label(
+                                RichText::new("No problems detected in workspace.")
+                                    .small()
+                                    .color(palette.muted_fg),
+                            );
+                        } else {
+                            let mut open_diag_path: Option<PathBuf> = None;
+                            ScrollArea::vertical().show(ui, |ui| {
+                                for d in &diags {
+                                    let (badge, color) = match d.severity {
+                                        DiagnosticSeverity::Error => {
+                                            ("[ERR]", Color32::from_rgb(0xEF, 0x44, 0x44))
+                                        }
+                                        DiagnosticSeverity::Warning => {
+                                            ("[WRN]", Color32::from_rgb(0xEA, 0xB3, 0x08))
+                                        }
+                                        DiagnosticSeverity::Information => {
+                                            ("[INF]", Color32::from_rgb(0x3B, 0x82, 0xF6))
+                                        }
+                                        DiagnosticSeverity::Hint => ("[HNT]", palette.muted_fg),
+                                    };
+                                    let file_name =
+                                        d.uri.path().rsplit('/').next().unwrap_or("file");
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(badge).monospace().strong().color(color),
+                                        );
+                                        let label = format!(
+                                            "{}  ({}:{} [{}])",
+                                            d.message,
+                                            file_name,
+                                            d.line + 1,
+                                            d.source
+                                        );
+                                        if ui.selectable_label(false, label).clicked()
+                                            && d.uri.scheme() == "file"
+                                        {
+                                            open_diag_path = Some(PathBuf::from(d.uri.fs_path()));
+                                        }
+                                    });
+                                }
+                            });
+                            if let Some(p) = open_diag_path {
+                                let _ = self.workbench.open_file_from_disk(&p);
+                                self.sync_active_editor_from_model();
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -972,6 +1258,61 @@ impl OxideDesktopApp {
                             .small()
                             .color(palette.status_bar_fg),
                     );
+                    ui.separator();
+
+                    let (err_count, warn_count) = self
+                        .workbench
+                        .diagnostics
+                        .read()
+                        .map(|d| d.counts())
+                        .unwrap_or((0, 0));
+                    let diag_text = format!("E:{err_count} W:{warn_count}");
+                    if ui
+                        .selectable_label(
+                            false,
+                            RichText::new(diag_text)
+                                .small()
+                                .color(palette.status_bar_fg),
+                        )
+                        .on_hover_text("Toggle Problems Panel")
+                        .clicked()
+                    {
+                        if let Ok(mut l) = self.workbench.layout.write() {
+                            l.panel_visible = true;
+                            l.active_panel = PanelTab::Problems;
+                        }
+                    }
+
+                    // Render live extension status bar items (`MainThreadStatusBar`).
+                    let ext_sb_items = self
+                        .workbench
+                        .status_bar
+                        .read()
+                        .map(|s| s.list())
+                        .unwrap_or_default();
+                    let mut run_sb_cmd: Option<String> = None;
+                    for item in ext_sb_items {
+                        ui.separator();
+                        let resp = ui.selectable_label(
+                            false,
+                            RichText::new(&item.text)
+                                .small()
+                                .color(palette.status_bar_fg),
+                        );
+                        let resp = if !item.tooltip.is_empty() {
+                            resp.on_hover_text(&item.tooltip)
+                        } else {
+                            resp
+                        };
+                        if resp.clicked() {
+                            if let Some(cmd) = item.command {
+                                run_sb_cmd = Some(cmd);
+                            }
+                        }
+                    }
+                    if let Some(cmd) = run_sb_cmd {
+                        self.execute_extension_command_async(cmd);
+                    }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // Live Color Theme Picker

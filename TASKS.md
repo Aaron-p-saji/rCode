@@ -48,25 +48,25 @@
 
 | ID | Task | Owner | Target Crate | Deps | Status | Acceptance Criteria |
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
-| `T030` | Integrate feature-gated GPU Desktop Workbench shell (`desktop-ui` via `eframe`/`egui` per ADR-0013) behind `oxide-workbench::ui` | `03-workbench-ui` | `oxide-workbench`, `oxide-cli` | `T023` | `[~]` | Implemented on `phase-2/T030-T031-desktop-gpu-workbench-ui`; Activity Bar, Sidebars, Tabs, Bottom Panel, Status Bar + `--headless` mode |
-| `T031` | Build GPU `EditorView` (line gutter, TextMate + `ThemeScopeMatcher` syntax highlighting, live `.rvx` theme styling, undo/redo/save) | `03-workbench-ui` | `oxide-workbench` | `T030` | `[~]` | Implemented on `phase-2/T030-T031-desktop-gpu-workbench-ui`; passes Clippy `--all-features` & headless checks |
-| `T032` | Build Command Palette (`QuickPickModel`), File Explorer (`ExplorerTreeModel`), `NotificationCenter`, and full Workbench wiring | `03-workbench-ui` | `oxide-workbench` | `T030` | `[~]` | Implemented on `phase-2/T032-quickpick-explorer-notifications`; fuzzy scoring & tree tests passing |
-| `T033` | Implement isolated debounced `FileWatcherService` (`notify` + storm exclusion) | `06-lsp-dap-term` | `oxide-workbench` | `T024` | `[~]` | Implemented on `phase-2/T033-file-watcher-service`; coalescing & exclusion tests passing |
-| `T034` | Implement native Ripgrep Workspace Search & Replace (`grep-searcher` + `grep-regex` + `ignore`) | `06-lsp-dap-term` | `oxide-workbench` | `T032` | `[~]` | Implemented on `phase-2/T034-ripgrep-workspace-search`; `.gitignore` search & Replace All tests passing |
-| `T035` | Implement isolated `PtyHostService` (`portable-pty` ConPTY/POSIX + `vt100` emulator) + Terminal Panel | `06-lsp-dap-term` | `oxide-workbench` | `T030` | `[~]` | Implemented on `phase-2/T035-pty-terminal-host`; VT100 ANSI snapshot & multi-session tests passing |
-| `T036` | Implement `GitScmService` (status, stage/unstage, commit, Myers diff hunks) & persistent `redb` `StorageService` | `06-lsp-dap-term` | `oxide-platform`, `oxide-workbench` | `T032` | `[~]` | Implemented on `phase-2/T036-storage-and-git-scm`; temp Git repo & `redb` reopen ACID tests passing |
+| `T030` | Integrate feature-gated GPU Desktop Workbench shell (`desktop-ui` via `eframe`/`egui` per ADR-0013) behind `oxide-workbench::ui` | `03-workbench-ui` | `oxide-workbench`, `oxide-cli` | `T023` | `[x]` | Verified & approved on `master`: Activity Bar, Sidebars, Tabs, Bottom Panel, Status Bar + `--headless` mode |
+| `T031` | Build GPU `EditorView` (line gutter, TextMate + `ThemeScopeMatcher` syntax highlighting, live `.rvx` theme styling, undo/redo/save) | `03-workbench-ui` | `oxide-workbench` | `T030` | `[x]` | Verified & approved on `master`: Clippy `--all-features` & headless checks green |
+| `T032` | Build Command Palette (`QuickPickModel`), File Explorer (`ExplorerTreeModel`), `NotificationCenter`, and full Workbench wiring | `03-workbench-ui` | `oxide-workbench` | `T030` | `[x]` | Verified & approved on `master`: fuzzy scoring & tree tests passing |
+| `T033` | Implement isolated debounced `FileWatcherService` (`notify` + storm exclusion) | `06-lsp-dap-term` | `oxide-workbench` | `T024` | `[x]` | Verified & approved on `master`: coalescing & exclusion tests passing |
+| `T034` | Implement native Ripgrep Workspace Search & Replace (`grep-searcher` + `grep-regex` + `ignore`) | `06-lsp-dap-term` | `oxide-workbench` | `T032` | `[x]` | Verified & approved on `master`: `.gitignore` search & Replace All tests passing |
+| `T035` | Implement isolated `PtyHostService` (`portable-pty` ConPTY/POSIX + `vt100` emulator) + Terminal Panel | `06-lsp-dap-term` | `oxide-workbench` | `T030` | `[x]` | Verified & approved on `master`: VT100 ANSI snapshot & multi-session tests passing |
+| `T036` | Implement `GitScmService` (status, stage/unstage, commit, Myers diff hunks) & persistent `redb` `StorageService` | `06-lsp-dap-term` | `oxide-platform`, `oxide-workbench` | `T032` | `[x]` | Verified & approved on `master`: temp Git repo & `redb` reopen ACID tests passing |
 
 ---
 
-## Phase 3 — Isolated Extension Host (`deno_core`/V8) & P0 `vscode.*` APIs
+## Phase 3 — Isolated Extension Host & P0 `vscode.*` APIs + Native LSP 3.17
 
 | ID | Task | Owner | Target Crate | Deps | Status | Acceptance Criteria |
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
-| `T040` | Implement OS IPC transport in `oxide-rpc` (Windows Named Pipes + Unix Domain Sockets) + process watchdog | `05-ext-host-rpc` | `oxide-rpc`, `oxide-ext-host` | `T015` | `[ ]` | Local IPC RTT < 0.3 ms; killing worker triggers clean restart |
-| `T041` | Embed `deno_core` (V8 + `deno_node` compat ops) in isolated `oxide-ext-host` worker binary (`v8-host` feature) | `05-ext-host-rpc` | `oxide-ext-host` | `T040` | `[ ]` | Loads CommonJS & ESM extension bundles with Node stdlib (`fs`, `path`, `child_process`, `net`, `crypto`) |
-| `T042` | Implement JS `vscode` shim module (`shims/vscode.mjs`) wired over `oxide-rpc` for P0 namespaces (`commands`, `window`, `workspace`, `languages`, `env`, `extensions`, `l10n`) | `05-ext-host-rpc` | `oxide-ext-host`, `oxide-rpc` | `T041` | `[ ]` | Passes VS Code P0 API contract test suite |
-| `T043` | Implement Workbench `MainThread*` P0 handlers (`Commands`, `Documents`, `TextEditors`, `BulkEdits`, `Diagnostics`, `LanguageFeatures`, `MessageService`, `QuickOpen`, `StatusBar`, `OutputService`, `TreeViews`, `FileSystem`) | `05-ext-host-rpc` | `oxide-workbench` | `T032`, `T042` | `[ ]` | Real-time completions, hover, diagnostics, go-to-def, formatting & tree views live |
-| `T044` | Implement native LSP 3.17 client & `vscode-languageclient` fast-path Tier 1 integration | `06-lsp-dap-term` | `oxide-lsp`, `oxide-ext-converter` | `T043` | `[ ]` | `rust-lang.rust-analyzer`, `golang.go`, `esbenp.prettier-vscode`, `dbaeumer.vscode-eslint` pass E2E pull->run |
+| `T040` | Implement OS IPC transport in `oxide-rpc` (Windows Named Pipes + Unix Domain Sockets + duplex `RpcPeer`) & cancellation | `05-ext-host-rpc` | `oxide-rpc`, `oxide-ext-host` | `T015` | `[~]` | Implemented & unit-tested (awaiting user Phase 3 approval): bidirectional 13-byte binary framing & cancellation passing |
+| `T041` | Implement isolated supervised JS Extension Host process (`ProcessJsHostBackend`, `$ping` watchdog, auto-respawn, `stderr` log isolation) | `05-ext-host-rpc` | `oxide-ext-host` | `T040` | `[~]` | Implemented & unit-tested (awaiting user Phase 3 approval): spawns isolated JS host over binary `oxide-rpc` (ADR-0014) |
+| `T042` | Implement embedded JS `vscode` API shim (`Module._load` interceptor) wired over `oxide-rpc` for P0 namespaces (`commands`, `window`, `workspace`, `languages`, `env`, `extensions`, `l10n`) | `05-ext-host-rpc` | `oxide-ext-host`, `oxide-rpc` | `T041` | `[~]` | Implemented & unit-tested (awaiting user Phase 3 approval): real CommonJS `require('vscode')` extension round-trip passing |
+| `T043` | Implement Workbench `MainThread*` P0 handlers (`Commands`, `Documents`, `BulkEdits`, `Diagnostics`, `LanguageFeatures`, `MessageService`, `QuickOpen`, `StatusBar`, `OutputService`, `TreeViews`, `Configuration`) + `oxide ext activate` | `05-ext-host-rpc` | `oxide-workbench`, `oxide-cli` | `T032`, `T042` | `[~]` | Implemented & unit-tested (awaiting user Phase 3 approval): full `.vsix` -> `.rvx` -> JS -> live `OxideWorkbench` E2E test passing |
+| `T044` | Implement native LSP 3.17 JSON-RPC 2.0 client (`LspClient` + Tier 1 `LspManager` presets) & live Desktop Problems/Output/StatusBar/Ext UI hooks | `06-lsp-dap-term` | `oxide-workbench` | `T043` | `[~]` | Implemented & unit-tested (awaiting user Phase 3 approval): full duplex LSP 3.17 lifecycle + `publishDiagnostics` -> `DiagnosticStore` passing |
 
 ---
 
