@@ -1,0 +1,180 @@
+//! Extension Host Supervisor: registers `.rvx` bundles, enforces Workspace Trust,
+//! and dispatches lazy `ActivationEvent` triggers to the appropriate tier backend.
+
+use crate::runtime::{
+    EmbeddedJsHostBackend, ExtensionHostError, ExtensionRuntimeBackend, ExtensionState,
+    LoadedExtension, NativeTier0Backend, SidecarNapiHostBackend,
+};
+use oxide_ext_converter::{CompiledContributes, ConvertedExtension, ExecutionTier};
+use oxide_platform::WorkspaceTrustService;
+use oxide_rpc::RpcRouter;
+use std::collections::HashMap;
+use std::fs;
+use std::sync::{Arc, RwLock};
+
+/// Coordinates all loaded `.rvx` extensions across Tiers 0–5.
+pub struct ExtensionHostSupervisor {
+    trust: Arc<WorkspaceTrustService>,
+    rpc_router: Arc<RpcRouter>,
+    tier0: Arc<dyn ExtensionRuntimeBackend>,
+    embedded_js: Arc<dyn ExtensionRuntimeBackend>,
+    sidecar_napi: Arc<dyn ExtensionRuntimeBackend>,
+    extensions: RwLock<HashMap<String, LoadedExtension>>,
+    activation_index: RwLock<HashMap<String, Vec<String>>>,
+}
+
+impl ExtensionHostSupervisor {
+    pub fn new(trust: Arc<WorkspaceTrustService>, rpc_router: Arc<RpcRouter>) -> Self {
+        Self {
+            trust,
+            rpc_router,
+            tier0: Arc::new(NativeTier0Backend),
+            embedded_js: Arc::new(EmbeddedJsHostBackend),
+            sidecar_napi: Arc::new(SidecarNapiHostBackend),
+            extensions: RwLock::new(HashMap::new()),
+            activation_index: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn rpc_router(&self) -> &Arc<RpcRouter> {
+        &self.rpc_router
+    }
+
+    /// Registers a converted `.rvx` extension and indexes all of its activation events.
+    pub fn register_converted(
+        &self,
+        converted: &ConvertedExtension,
+    ) -> Result<LoadedExtension, ExtensionHostError> {
+        let contributes_path = converted.rvx_dir.join("contributes.compiled.json");
+        let contributes: CompiledContributes = if contributes_path.is_file() {
+            serde_json::from_slice(&fs::read(&contributes_path)?)?
+        } else {
+            CompiledContributes::default()
+        };
+
+        let ext_id = converted.manifest.extension_id.clone();
+        let loaded = LoadedExtension {
+            rvx_dir: converted.rvx_dir.clone(),
+            manifest: converted.manifest.clone(),
+            contributes,
+            state: ExtensionState::Installed,
+        };
+
+        if let Ok(mut map) = self.extensions.write() {
+            map.insert(ext_id.clone(), loaded.clone());
+        }
+
+        if let Ok(mut idx) = self.activation_index.write() {
+            for event in &converted.manifest.activation_events {
+                let list = idx.entry(event.clone()).or_default();
+                if !list.contains(&ext_id) {
+                    list.push(ext_id.clone());
+                }
+            }
+        }
+
+        Ok(loaded)
+    }
+
+    /// Activates all extensions subscribed to `event` (e.g., `onCommand:acme.format` or `*`).
+    pub async fn activate_by_event(
+        &self,
+        event: &str,
+    ) -> Result<Vec<String>, ExtensionHostError> {
+        let targets: Vec<String> = {
+            let mut ids = Vec::new();
+            if let Ok(idx) = self.activation_index.read() {
+                if let Some(exact) = idx.get(event) {
+                    ids.extend(exact.iter().cloned());
+                }
+                if event != "*" {
+                    if let Some(star) = idx.get("*") {
+                        for id in star {
+                            if !ids.contains(id) {
+                                ids.push(id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            ids
+        };
+
+        let mut activated = Vec::new();
+        for ext_id in targets {
+            self.activate_extension(&ext_id, event).await?;
+            activated.push(ext_id);
+        }
+        Ok(activated)
+    }
+
+    /// Activates a specific extension by ID, enforcing Workspace Trust policy first.
+    pub async fn activate_extension(
+        &self,
+        extension_id: &str,
+        trigger_event: &str,
+    ) -> Result<(), ExtensionHostError> {
+        let ext = {
+            let map = self.extensions.read().map_err(|_| {
+                ExtensionHostError::ActivationFailed {
+                    id: extension_id.to_string(),
+                    reason: "extension registry lock poisoned".into(),
+                }
+            })?;
+            map.get(extension_id)
+                .cloned()
+                .ok_or_else(|| ExtensionHostError::NotFound(extension_id.to_string()))?
+        };
+
+        if ext.state == ExtensionState::Active {
+            return Ok(());
+        }
+
+        // Tier 0 pure declarative extensions are always safe; JS/native tiers enforce Workspace Trust.
+        if ext.manifest.execution_tier != ExecutionTier::Tier0Declarative
+            && !self
+                .trust
+                .can_activate_extension(ext.manifest.untrusted_workspace_support)
+        {
+            return Err(ExtensionHostError::TrustDenied(extension_id.to_string()));
+        }
+
+        let backend = self.backend_for_tier(ext.manifest.execution_tier);
+        match backend.activate(&ext, trigger_event).await {
+            Ok(()) => {
+                if let Ok(mut map) = self.extensions.write() {
+                    if let Some(entry) = map.get_mut(extension_id) {
+                        entry.state = ExtensionState::Active;
+                    }
+                }
+                Ok(())
+            }
+            Err(err) => {
+                if let Ok(mut map) = self.extensions.write() {
+                    if let Some(entry) = map.get_mut(extension_id) {
+                        entry.state = ExtensionState::Failed(err.to_string());
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub fn list_extensions(&self) -> Vec<LoadedExtension> {
+        self.extensions
+            .read()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn backend_for_tier(&self, tier: ExecutionTier) -> &Arc<dyn ExtensionRuntimeBackend> {
+        match tier {
+            ExecutionTier::Tier0Declarative => &self.tier0,
+            ExecutionTier::Tier4NativeAddon => &self.sidecar_napi,
+            ExecutionTier::Tier1ToolingWrapper
+            | ExecutionTier::Tier2WebJs
+            | ExecutionTier::Tier3NodeRuntime
+            | ExecutionTier::Tier5WebviewHybrid => &self.embedded_js,
+        }
+    }
+}

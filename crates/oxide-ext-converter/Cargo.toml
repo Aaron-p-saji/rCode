@@ -1,0 +1,28 @@
+[package]
+name = "oxide-ext-converter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Universal Direct-API VS Code Extension Puller, Analyzer & 6-Tier .rvx Converter"
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+hex.workspace = true
+oxide-base.workspace = true
+oxide-platform.workspace = true
+reqwest.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
