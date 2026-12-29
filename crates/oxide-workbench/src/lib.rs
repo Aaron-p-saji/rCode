@@ -25,6 +25,10 @@ pub use contrib::lsp::{
     read_lsp_message, write_lsp_message, LspClient, LspCompletionItem, LspError, LspHover,
     LspLocation, LspManager, LspServerSpec,
 };
+pub use contrib::notebook::{
+    NotebookCell, NotebookCellKind, NotebookCellOutput, NotebookControllerRecord, NotebookDocument,
+    NotebookError, NotebookService,
+};
 pub use contrib::search::{
     ReplaceSummary, SearchError, SearchMatch, SearchQuery, SearchResponse, WorkspaceSearchService,
 };
