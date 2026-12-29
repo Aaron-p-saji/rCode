@@ -28,6 +28,7 @@ use crate::ui::quick_access::{
     extract_document_symbols, parse_goto_line_query, search_workspace_symbols, NavigationHistory,
     QuickAccessMode,
 };
+use crate::ui::settings_view::{EditorPreferences, SettingsViewState};
 use crate::ui::theme_bridge::{build_highlighted_layout_job_with_find, ResolvedUiPalette};
 use crate::{
     audit_workbench_accessibility, ActivityView, ChatTurnRecord, DebugSessionStatus, GitRepoStatus,
@@ -50,6 +51,7 @@ enum ActiveCenterTab {
     Welcome,
     File,
     Settings,
+    Keybindings,
     Diff,
 }
 
@@ -70,13 +72,12 @@ pub struct OxideDesktopApp {
     center_mode: ActiveCenterTab,
     welcome_tab_open: bool,
     settings_tab_open: bool,
+    keybindings_tab_open: bool,
     is_maximized: bool,
 
-    // Editor & Workspace UI preferences
-    show_minimap: bool,
-    word_wrap: bool,
-    editor_font_size: f32,
-    tab_size: u8,
+    // Editor & Workspace UI preferences (VS Code Settings Editor 2)
+    prefs: EditorPreferences,
+    settings_view: SettingsViewState,
     find_widget: FindReplaceWidget,
     pending_scroll_line: Option<u32>,
     active_cursor_line: u32,
@@ -154,11 +155,10 @@ impl OxideDesktopApp {
             center_mode,
             welcome_tab_open: true,
             settings_tab_open: false,
+            keybindings_tab_open: false,
             is_maximized: false,
-            show_minimap: true,
-            word_wrap: false,
-            editor_font_size: 14.0,
-            tab_size: 4,
+            prefs: EditorPreferences::default(),
+            settings_view: SettingsViewState::default(),
             find_widget: FindReplaceWidget::default(),
             pending_scroll_line: None,
             active_cursor_line: 1,
@@ -646,6 +646,12 @@ impl OxideDesktopApp {
                 category: QuickPickCategory::Command,
             },
             QuickPickItem {
+                id: "preferences.keybindings".into(),
+                label: "Preferences: Open Keyboard Shortcuts".into(),
+                description: Some("Ctrl+Alt+S".into()),
+                category: QuickPickCategory::Command,
+            },
+            QuickPickItem {
                 id: "view.extensions".into(),
                 label: "Extensions: Search Open VSX Marketplace".into(),
                 description: Some("Ctrl+Shift+X".into()),
@@ -831,6 +837,30 @@ impl OxideDesktopApp {
                     self.settings_tab_open = true;
                     self.center_mode = ActiveCenterTab::Settings;
                 }
+                "preferences.keybindings" => {
+                    self.keybindings_tab_open = true;
+                    self.center_mode = ActiveCenterTab::Keybindings;
+                }
+                "view.commandPalette" => self.open_command_palette(),
+                "file.quickOpen" => self.open_file_quick_open(),
+                "file.close" => {
+                    if let Some(uri) = self.active_editor_uri.clone() {
+                        self.workbench.close_document(&uri);
+                        self.sync_active_editor_from_model();
+                    }
+                }
+                "go.back" => self.navigate_back(),
+                "go.forward" => self.navigate_forward(),
+                "view.splitEditor" => self.split_active_editor(),
+                "view.togglePanel" => {
+                    if let Ok(mut l) = self.workbench.layout.write() {
+                        l.panel_visible = !l.panel_visible;
+                    }
+                }
+                "view.explorer" => self.switch_activity(ActivityView::Explorer),
+                "view.search" => self.switch_activity(ActivityView::Search),
+                "view.scm" => self.switch_activity(ActivityView::SourceControl),
+                "view.debug" => self.switch_activity(ActivityView::RunAndDebug),
                 "view.extensions" => self.switch_activity(ActivityView::Extensions),
                 "view.toggleSidebar" => {
                     if let Ok(mut l) = self.workbench.layout.write() {
@@ -843,7 +873,7 @@ impl OxideDesktopApp {
                     }
                 }
                 "view.toggleTerminal" => self.toggle_terminal_panel(),
-                "view.toggleMinimap" => self.show_minimap = !self.show_minimap,
+                "view.toggleMinimap" => self.prefs.minimap_enabled = !self.prefs.minimap_enabled,
                 "lsp.startActive" => self.start_lsp_for_active_file(),
                 "git.refresh" => self.refresh_git_status(),
                 _ => {}
@@ -990,6 +1020,14 @@ impl OxideDesktopApp {
             match self.center_mode {
                 ActiveCenterTab::Settings => {
                     self.settings_tab_open = false;
+                    self.center_mode = if self.active_editor_uri.is_some() {
+                        ActiveCenterTab::File
+                    } else {
+                        ActiveCenterTab::Welcome
+                    };
+                }
+                ActiveCenterTab::Keybindings => {
+                    self.keybindings_tab_open = false;
                     self.center_mode = if self.active_editor_uri.is_some() {
                         ActiveCenterTab::File
                     } else {
@@ -1184,6 +1222,11 @@ impl OxideDesktopApp {
                                     self.center_mode = ActiveCenterTab::Settings;
                                     ui.close_menu();
                                 }
+                                if ui.button("Preferences: Keyboard Shortcuts").clicked() {
+                                    self.keybindings_tab_open = true;
+                                    self.center_mode = ActiveCenterTab::Keybindings;
+                                    ui.close_menu();
+                                }
                             });
                             ui.menu_button(RichText::new("Edit").size(12.5), |ui| {
                                 if ui.button("Undo   Ctrl+Z").clicked() {
@@ -1263,7 +1306,7 @@ impl OxideDesktopApp {
                                 }
                                 ui.separator();
                                 if ui.button("Toggle Minimap").clicked() {
-                                    self.show_minimap = !self.show_minimap;
+                                    self.prefs.minimap_enabled = !self.prefs.minimap_enabled;
                                     ui.close_menu();
                                 }
                             });
@@ -3139,14 +3182,14 @@ impl OxideDesktopApp {
                                 if ui
                                     .selectable_label(
                                         false,
-                                        RichText::new(format!("Spaces: {}", self.tab_size))
+                                        RichText::new(format!("Spaces: {}", self.prefs.tab_size))
                                             .size(11.0)
                                             .color(palette.status_bar_fg),
                                     )
                                     .on_hover_text("Click to cycle Indentation Size (2 / 4 / 8)")
                                     .clicked()
                                 {
-                                    self.tab_size = match self.tab_size {
+                                    self.prefs.tab_size = match self.prefs.tab_size {
                                         2 => 4,
                                         4 => 8,
                                         _ => 2,
@@ -3437,71 +3480,19 @@ impl OxideDesktopApp {
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui, palette: &ResolvedUiPalette) {
-        ScrollArea::vertical().show(ui, |ui| {
-            egui::Frame::new()
-                .inner_margin(Margin::symmetric(36, 24))
-                .show(ui, |ui| {
-                    ui.heading(
-                        RichText::new("Settings")
-                            .size(22.0)
-                            .color(palette.editor_fg),
-                    );
-                    ui.label(
-                        RichText::new("User Preferences - Live synced with OxideCode Workbench")
-                            .size(12.0)
-                            .color(palette.muted_fg),
-                    );
-                    ui.add_space(16.0);
+        self.settings_view
+            .render_settings(ui, &mut self.prefs, &self.workbench, palette);
+    }
 
-                    ui.label(RichText::new("Workbench: Color Theme").strong().size(13.5));
-                    let (active_id, active_label, all_themes) = self
-                        .workbench
-                        .themes
-                        .read()
-                        .map(|t| {
-                            let act = t.active();
-                            (
-                                act.map(|a| a.id.clone()).unwrap_or_default(),
-                                act.map(|a| a.label.clone()).unwrap_or_default(),
-                                t.list()
-                                    .into_iter()
-                                    .map(|th| (th.id.clone(), th.label.clone()))
-                                    .collect::<Vec<_>>(),
-                            )
-                        })
-                        .unwrap_or_default();
-                    let mut chosen = active_id.clone();
-                    egui::ComboBox::from_id_salt("settings_theme_combo")
-                        .width(280.0)
-                        .selected_text(active_label)
-                        .show_ui(ui, |ui| {
-                            for (id, label) in all_themes {
-                                ui.selectable_value(&mut chosen, id, label);
-                            }
-                        });
-                    if chosen != active_id {
-                        self.workbench.set_active_theme(&chosen);
-                    }
-                    ui.add_space(14.0);
-
-                    ui.label(RichText::new("Editor: Font Size").strong().size(13.5));
-                    ui.add(
-                        egui::Slider::new(&mut self.editor_font_size, 11.0..=22.0).suffix(" px"),
-                    );
-                    ui.add_space(10.0);
-
-                    ui.checkbox(&mut self.show_minimap, "Editor: Minimap Enabled");
-                    ui.checkbox(&mut self.word_wrap, "Editor: Word Wrap");
-                    ui.add_space(10.0);
-
-                    ui.label(RichText::new("Editor: Tab Size").strong().size(13.5));
-                    ui.horizontal(|ui| {
-                        for sz in [2u8, 4, 8] {
-                            ui.selectable_value(&mut self.tab_size, sz, format!("{sz} spaces"));
-                        }
-                    });
-                });
-        });
+    fn render_keybindings_tab(&mut self, ui: &mut egui::Ui, palette: &ResolvedUiPalette) {
+        if let Some(cmd_id) = self.settings_view.render_keybindings(ui, palette) {
+            self.execute_quick_pick_item(QuickPickItem {
+                id: cmd_id.to_string(),
+                label: cmd_id.to_string(),
+                description: None,
+                category: QuickPickCategory::Command,
+            });
+        }
     }
 
     fn render_editor_area(
@@ -3541,6 +3532,8 @@ impl OxideDesktopApp {
                 let mut close_welcome = false;
                 let mut select_settings = false;
                 let mut close_settings = false;
+                let mut select_keybindings = false;
+                let mut close_keybindings = false;
                 let mut select_diff = false;
                 let mut close_diff = false;
 
@@ -3891,6 +3884,71 @@ impl OxideDesktopApp {
                                 );
                             }
 
+                            // Keyboard Shortcuts Tab
+                            if self.keybindings_tab_open {
+                                let is_active = self.center_mode == ActiveCenterTab::Keybindings;
+                                let fill = if is_active {
+                                    palette.tab_active_bg
+                                } else {
+                                    palette.tab_inactive_bg
+                                };
+                                let frame_resp = egui::Frame::new()
+                                    .fill(fill)
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                                            inline_icon(
+                                                ui,
+                                                Codicon::Settings,
+                                                12.0,
+                                                palette.link_fg,
+                                            );
+                                            if ui
+                                                .selectable_label(
+                                                    false,
+                                                    RichText::new("Keyboard Shortcuts")
+                                                        .size(12.5)
+                                                        .color(if is_active {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            palette.muted_fg
+                                                        }),
+                                                )
+                                                .clicked()
+                                            {
+                                                select_keybindings = true;
+                                            }
+                                            if icon_button(
+                                                ui,
+                                                Codicon::CloseX,
+                                                16.0,
+                                                9.0,
+                                                "Close Keyboard Shortcuts",
+                                                palette.muted_fg,
+                                                palette.hover_bg,
+                                            )
+                                            .clicked()
+                                            {
+                                                close_keybindings = true;
+                                            }
+                                        });
+                                    })
+                                    .response;
+                                let tr = frame_resp.rect;
+                                if is_active {
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_max(tr.min, pos2(tr.max.x, tr.min.y + 1.5)),
+                                        0.0,
+                                        palette.accent,
+                                    );
+                                }
+                                ui.painter().line_segment(
+                                    [tr.right_top(), tr.right_bottom()],
+                                    Stroke::new(1.0_f32, palette.tab_border),
+                                );
+                            }
+
                             // Right-aligned Editor Group Actions (`SplitRight`, `MoreDots`)
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.add_space(6.0);
@@ -3968,6 +4026,19 @@ impl OxideDesktopApp {
                     }
                     self.sync_active_editor_from_model();
                 }
+                if select_keybindings {
+                    self.center_mode = ActiveCenterTab::Keybindings;
+                }
+                if close_keybindings {
+                    self.keybindings_tab_open = false;
+                    if self.center_mode == ActiveCenterTab::Keybindings {
+                        self.center_mode = if self.active_editor_uri.is_some() {
+                            ActiveCenterTab::File
+                        } else {
+                            ActiveCenterTab::Welcome
+                        };
+                    }
+                }
                 if select_diff {
                     self.center_mode = ActiveCenterTab::Diff;
                 }
@@ -4042,6 +4113,10 @@ impl OxideDesktopApp {
                         self.render_settings_tab(ui, palette);
                         return;
                     }
+                    ActiveCenterTab::Keybindings => {
+                        self.render_keybindings_tab(ui, palette);
+                        return;
+                    }
                     ActiveCenterTab::Welcome => {
                         self.render_welcome_screen(ui, palette);
                         return;
@@ -4052,7 +4127,7 @@ impl OxideDesktopApp {
                                 ui,
                                 &diff_doc,
                                 &mut self.diff_mode,
-                                self.editor_font_size,
+                                self.prefs.font_size,
                                 palette,
                             );
                             if diff_out.close_diff {
@@ -4156,9 +4231,9 @@ impl OxideDesktopApp {
                 let palette_copy = *palette;
                 let matcher_ref = matcher;
                 let tok_ref = tokenizer.as_deref();
-                let font_size = self.editor_font_size;
-                let show_minimap = self.show_minimap;
-                let word_wrap = self.word_wrap;
+                let font_size = self.prefs.font_size;
+                let show_minimap = self.prefs.minimap_enabled;
+                let word_wrap = self.prefs.word_wrap;
                 let scroll_target_line = self.pending_scroll_line.take();
                 let mut toggle_bp_line: Option<u32> = None;
 
