@@ -39,6 +39,11 @@ pub use contrib::testing::{
 pub use contrib::watcher::{
     FileWatcherService, WatchEvent, WatchEventKind, WatcherConfig, WatcherError,
 };
+pub use contrib::webview::{
+    build_vscode_theme_css, CustomEditorRegistration, WebviewPanelOptions, WebviewPanelRecord,
+    WebviewPanelStore, WebviewResourcePolicy, WebviewSecurityError, ACQUIRE_VSCODE_API_JS,
+    WEBVIEW_RESOURCE_SCHEME,
+};
 pub use diagnostics::{DiagnosticStore, WorkspaceDiagnostic};
 pub use explorer::{ExplorerNode, ExplorerTreeModel};
 pub use layout::{ActivityView, EditorGroup, EditorTab, PanelTab, WorkbenchLayout};
