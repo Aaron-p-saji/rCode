@@ -7,6 +7,7 @@ pub mod commands;
 pub mod config;
 pub mod context_key;
 pub mod di;
+pub mod files;
 pub mod keybindings;
 pub mod trust;
 
@@ -14,5 +15,10 @@ pub use commands::{CommandError, CommandHandler, CommandRegistry};
 pub use config::{ConfigScope, ConfigurationService};
 pub use context_key::{ContextKeyExpr, ContextKeyService, ContextValue};
 pub use di::ServiceRegistry;
+pub use files::{
+    decode_text_bytes, encode_text_bytes, FileChangeEvent, FileChangeType, FileService, FileStat,
+    FileSystemError, FileSystemProvider, FileType, FileWriteOptions, InMemoryFileSystemProvider,
+    LocalFileSystemProvider, TextEncoding,
+};
 pub use keybindings::{KeybindingEntry, KeybindingResolver};
 pub use trust::{UntrustedWorkspaceSupport, WorkspaceTrustService, WorkspaceTrustState};
