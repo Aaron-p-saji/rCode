@@ -139,7 +139,11 @@ impl MultiCursorState {
         let end_pos = byte_to_pos(model, start_byte + needle.len());
         let candidate = Selection::new(start_pos, end_pos);
 
-        if self.selections.iter().any(|s| s.range() == candidate.range()) {
+        if self
+            .selections
+            .iter()
+            .any(|s| s.range() == candidate.range())
+        {
             return false;
         }
         self.add_selection(candidate);
@@ -195,7 +199,8 @@ impl MultiCursorState {
         }
 
         let mut edits = Vec::with_capacity(self.selections.len());
-        let mut cursor_insert_deltas: Vec<(usize, usize)> = Vec::with_capacity(self.selections.len());
+        let mut cursor_insert_deltas: Vec<(usize, usize)> =
+            Vec::with_capacity(self.selections.len());
 
         // Build edits top-to-bottom while remembering how to reposition each caret inside pairs.
         for sel in &self.selections {
@@ -356,7 +361,7 @@ impl MultiCursorState {
             .copied()
             .zip(self.sticky_columns.iter().copied())
             .collect();
-        pairs.sort_by(|(a, _), (b, _)| a.range().start.cmp(&b.range().start));
+        pairs.sort_by_key(|(a, _)| a.range().start);
 
         let mut merged_sel: Vec<Selection> = Vec::with_capacity(pairs.len());
         let mut merged_sticky: Vec<u32> = Vec::with_capacity(pairs.len());
@@ -365,7 +370,9 @@ impl MultiCursorState {
             if let Some(last) = merged_sel.last_mut() {
                 let last_r = last.range();
                 let curr_r = sel.range();
-                if curr_r.start < last_r.end || (curr_r.start == last_r.end && (last_r.is_empty() || curr_r.is_empty())) {
+                if curr_r.start < last_r.end
+                    || (curr_r.start == last_r.end && (last_r.is_empty() || curr_r.is_empty()))
+                {
                     let new_start = last_r.start.min(curr_r.start);
                     let new_end = last_r.end.max(curr_r.end);
                     *last = if sel.is_reversed() {
@@ -444,7 +451,12 @@ fn line_utf16_len(model: &TextModel, line: u32) -> u32 {
         .unwrap_or(0)
 }
 
-fn compute_motion(model: &TextModel, pos: Position, sticky_col: u32, motion: CursorMotion) -> Position {
+fn compute_motion(
+    model: &TextModel,
+    pos: Position,
+    sticky_col: u32,
+    motion: CursorMotion,
+) -> Position {
     let last_line = model.line_count().saturating_sub(1);
     match motion {
         CursorMotion::Left => {
@@ -529,7 +541,10 @@ fn compute_motion(model: &TextModel, pos: Position, sticky_col: u32, motion: Cur
                 return Position::new(pos.line, 0);
             }
             let word = is_word_char(chars[idx - 1].1);
-            while idx > 0 && !chars[idx - 1].1.is_whitespace() && is_word_char(chars[idx - 1].1) == word {
+            while idx > 0
+                && !chars[idx - 1].1.is_whitespace()
+                && is_word_char(chars[idx - 1].1) == word
+            {
                 idx -= 1;
             }
             Position::new(pos.line, chars[idx].0)
@@ -560,7 +575,10 @@ fn compute_motion(model: &TextModel, pos: Position, sticky_col: u32, motion: Cur
                 return Position::new(pos.line, max_col);
             }
             let word = is_word_char(chars[idx].1);
-            while idx < chars.len() && !chars[idx].1.is_whitespace() && is_word_char(chars[idx].1) == word {
+            while idx < chars.len()
+                && !chars[idx].1.is_whitespace()
+                && is_word_char(chars[idx].1) == word
+            {
                 idx += 1;
             }
             if idx < chars.len() {
@@ -597,10 +615,9 @@ fn slice_range(model: &TextModel, range: Range) -> String {
 
 fn pos_to_byte(model: &TextModel, pos: Position) -> usize {
     let full = model.text();
-    let mut cur_line = 0u32;
     let mut byte_idx = 0usize;
-    for segment in full.split_inclusive('\n') {
-        if cur_line == pos.line {
+    for (cur_line, segment) in full.split_inclusive('\n').enumerate() {
+        if cur_line as u32 == pos.line {
             let trimmed = segment.trim_end_matches(['\r', '\n']);
             let mut u16_seen = 0u32;
             let mut rel = 0usize;
@@ -614,7 +631,6 @@ fn pos_to_byte(model: &TextModel, pos: Position) -> usize {
             return byte_idx + rel;
         }
         byte_idx += segment.len();
-        cur_line += 1;
     }
     full.len()
 }

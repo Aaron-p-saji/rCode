@@ -248,10 +248,16 @@ pub fn analyze_unpacked_extension(
     for addon_path in &native_addons {
         let lower = addon_path.to_ascii_lowercase();
         if let Some(hit) = replacements_table.iter().find(|r| {
-            let pkg_key = r.original_package.trim_start_matches('@').to_ascii_lowercase();
+            let pkg_key = r
+                .original_package
+                .trim_start_matches('@')
+                .to_ascii_lowercase();
             lower.contains(&pkg_key) || lower.contains(&r.original_package.to_ascii_lowercase())
         }) {
-            if !matched_replacements.iter().any(|m: &KnownNativeReplacement| m.original_package == hit.original_package) {
+            if !matched_replacements
+                .iter()
+                .any(|m: &KnownNativeReplacement| m.original_package == hit.original_package)
+            {
                 matched_replacements.push(hit.clone());
             }
         } else {

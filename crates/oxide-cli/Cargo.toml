@@ -2,6 +2,9 @@
 name = "oxide-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
 license.workspace = true
 description = "OxideCode CLI and Direct HTTP VS Code Extension Handler & Converter API server"
 

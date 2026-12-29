@@ -247,7 +247,10 @@ mod tests {
         let uri = Uri::file(r"D:\Other Proj\rust-vscode\Cargo.toml");
         assert_eq!(uri.scheme(), "file");
         assert_eq!(uri.path(), "/d:/Other Proj/rust-vscode/Cargo.toml");
-        assert_eq!(uri.to_string(), "file:///d:/Other Proj/rust-vscode/Cargo.toml");
+        assert_eq!(
+            uri.to_string(),
+            "file:///d:/Other Proj/rust-vscode/Cargo.toml"
+        );
     }
 
     #[test]

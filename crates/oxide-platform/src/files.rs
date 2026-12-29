@@ -58,7 +58,10 @@ pub enum TextEncoding {
 /// Decodes raw bytes into UTF-8 text while detecting UTF-8 BOM, UTF-16 LE BOM, or UTF-16 BE BOM.
 pub fn decode_text_bytes(bytes: &[u8]) -> (String, TextEncoding) {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return (String::from_utf8_lossy(rest).into_owned(), TextEncoding::Utf8Bom);
+        return (
+            String::from_utf8_lossy(rest).into_owned(),
+            TextEncoding::Utf8Bom,
+        );
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         let u16s: Vec<u16> = rest
@@ -74,7 +77,10 @@ pub fn decode_text_bytes(bytes: &[u8]) -> (String, TextEncoding) {
             .collect();
         return (String::from_utf16_lossy(&u16s), TextEncoding::Utf16Be);
     }
-    (String::from_utf8_lossy(bytes).into_owned(), TextEncoding::Utf8)
+    (
+        String::from_utf8_lossy(bytes).into_owned(),
+        TextEncoding::Utf8,
+    )
 }
 
 /// Encodes text back to raw bytes honoring its detected [`TextEncoding`].
@@ -324,7 +330,10 @@ impl InMemoryFileSystemProvider {
 #[async_trait]
 impl FileSystemProvider for InMemoryFileSystemProvider {
     async fn stat(&self, uri: &Uri) -> Result<FileStat, FileSystemError> {
-        let map = self.files.read().map_err(|_| FileSystemError::NotFound(uri.to_string()))?;
+        let map = self
+            .files
+            .read()
+            .map_err(|_| FileSystemError::NotFound(uri.to_string()))?;
         let Some(data) = map.get(uri.path()) else {
             return Err(FileSystemError::NotFound(uri.to_string()));
         };
@@ -342,7 +351,10 @@ impl FileSystemProvider for InMemoryFileSystemProvider {
         } else {
             format!("{}/", uri.path())
         };
-        let map = self.files.read().map_err(|_| FileSystemError::NotFound(uri.to_string()))?;
+        let map = self
+            .files
+            .read()
+            .map_err(|_| FileSystemError::NotFound(uri.to_string()))?;
         let mut out: Vec<(String, FileType)> = map
             .keys()
             .filter_map(|k| k.strip_prefix(&prefix))
@@ -354,7 +366,10 @@ impl FileSystemProvider for InMemoryFileSystemProvider {
     }
 
     async fn read_file(&self, uri: &Uri) -> Result<VSBuffer, FileSystemError> {
-        let map = self.files.read().map_err(|_| FileSystemError::NotFound(uri.to_string()))?;
+        let map = self
+            .files
+            .read()
+            .map_err(|_| FileSystemError::NotFound(uri.to_string()))?;
         let Some(data) = map.get(uri.path()) else {
             return Err(FileSystemError::NotFound(uri.to_string()));
         };
@@ -367,7 +382,10 @@ impl FileSystemProvider for InMemoryFileSystemProvider {
         content: &VSBuffer,
         options: FileWriteOptions,
     ) -> Result<(), FileSystemError> {
-        let mut map = self.files.write().map_err(|_| FileSystemError::NotFound(uri.to_string()))?;
+        let mut map = self
+            .files
+            .write()
+            .map_err(|_| FileSystemError::NotFound(uri.to_string()))?;
         let exists = map.contains_key(uri.path());
         if exists && !options.overwrite {
             return Err(FileSystemError::FileExists(uri.to_string()));
@@ -380,14 +398,20 @@ impl FileSystemProvider for InMemoryFileSystemProvider {
     }
 
     async fn delete(&self, uri: &Uri, _recursive: bool) -> Result<(), FileSystemError> {
-        let mut map = self.files.write().map_err(|_| FileSystemError::NotFound(uri.to_string()))?;
+        let mut map = self
+            .files
+            .write()
+            .map_err(|_| FileSystemError::NotFound(uri.to_string()))?;
         map.remove(uri.path())
             .ok_or_else(|| FileSystemError::NotFound(uri.to_string()))?;
         Ok(())
     }
 
     async fn rename(&self, from: &Uri, to: &Uri, overwrite: bool) -> Result<(), FileSystemError> {
-        let mut map = self.files.write().map_err(|_| FileSystemError::NotFound(from.to_string()))?;
+        let mut map = self
+            .files
+            .write()
+            .map_err(|_| FileSystemError::NotFound(from.to_string()))?;
         if !overwrite && map.contains_key(to.path()) {
             return Err(FileSystemError::FileExists(to.to_string()));
         }
@@ -420,8 +444,14 @@ impl FileService {
     pub fn new() -> Self {
         let mut map: HashMap<String, Arc<dyn FileSystemProvider>> = HashMap::new();
         map.insert("file".into(), Arc::new(LocalFileSystemProvider::new()));
-        map.insert("untitled".into(), Arc::new(InMemoryFileSystemProvider::new()));
-        map.insert("inmemory".into(), Arc::new(InMemoryFileSystemProvider::new()));
+        map.insert(
+            "untitled".into(),
+            Arc::new(InMemoryFileSystemProvider::new()),
+        );
+        map.insert(
+            "inmemory".into(),
+            Arc::new(InMemoryFileSystemProvider::new()),
+        );
         Self {
             providers: Arc::new(RwLock::new(map)),
             on_did_change: Emitter::new(),
@@ -472,7 +502,10 @@ impl FileService {
         self.provider_for(uri)?.read_file(uri).await
     }
 
-    pub async fn read_text_file(&self, uri: &Uri) -> Result<(String, TextEncoding), FileSystemError> {
+    pub async fn read_text_file(
+        &self,
+        uri: &Uri,
+    ) -> Result<(String, TextEncoding), FileSystemError> {
         let buf = self.read_file(uri).await?;
         Ok(decode_text_bytes(buf.as_slice()))
     }
@@ -556,12 +589,16 @@ mod tests {
         let (text, _) = fs.read_text_file(&untitled).await.expect("read untitled");
         assert_eq!(text, "let a = 1;");
 
-        let custom_handle = fs.register_provider("vfs", Arc::new(InMemoryFileSystemProvider::new()));
+        let custom_handle =
+            fs.register_provider("vfs", Arc::new(InMemoryFileSystemProvider::new()));
         let custom_uri = Uri::parse("vfs:///virtual.txt").expect("uri");
         fs.write_text_file(&custom_uri, "virtual!", TextEncoding::Utf8)
             .await
             .expect("write vfs");
-        assert_eq!(fs.read_text_file(&custom_uri).await.expect("read").0, "virtual!");
+        assert_eq!(
+            fs.read_text_file(&custom_uri).await.expect("read").0,
+            "virtual!"
+        );
 
         drop(custom_handle);
         assert!(matches!(

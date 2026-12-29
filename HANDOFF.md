@@ -25,16 +25,20 @@ Both **Phase 0 (Governance, Architecture & Layered Foundation)** and **Phase 1 (
 
 ---
 
-## 2. User Testing Checklist (Phase 1 Gate)
+## 2. Verification Status & User Testing Checklist (Phase 1 Gate)
 
-> **[!IMPORTANT] Toolchain Note**: `rustc` and `cargo` are not installed in this agent environment, so compilation and tests must be executed on a host with Rust >= 1.82 installed.
+- **Verified Passing (Rust `1.101.0` `x86_64-pc-windows-msvc`, 0 errors / 0 warnings)**:
+  - `cargo check --workspace --all-targets` — **PASS** (all 8 crates)
+  - `cargo clippy --workspace --all-targets -- -D warnings` — **PASS** (all 8 crates)
+  - `cargo fmt --all -- --check` — **PASS**
+- **Pending Host Linker (`link.exe`)**:
+  - `cargo test --workspace` compiled all crates and failed only at linking (`linker link.exe not found` inside sandbox / requires Visual Studio C++ Build Tools `Desktop development with C++` on Windows).
+
+Once `link.exe` (Visual Studio C++ Build Tools) is available in your shell, run:
 
 ```powershell
-# 1. Verify compilation, tests (including RB-tree fuzz, multi-cursor, diff, TextMate, FileService, Tier 0, Zip-Slip), and strict Clippy
-cargo check --workspace --all-targets
+# 1. Run all unit & differential fuzz tests across all 8 crates
 cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
 
 # 2. Smoke-test Direct Open VSX Extension Pull & Tier 0 AOT Compilation
 cargo run -p oxide-cli -- ext pull dracula-theme.theme-dracula

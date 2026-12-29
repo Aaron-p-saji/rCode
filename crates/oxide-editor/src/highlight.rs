@@ -161,14 +161,13 @@ impl ThemeScopeMatcher {
                     best_bg = Some((score.0, score.1, bg.clone()));
                 }
             }
-            if rule.style.font_style != FontStyle::default() {
-                if best_font
+            if rule.style.font_style != FontStyle::default()
+                && best_font
                     .as_ref()
                     .map(|(s, idx, _)| score >= (*s, *idx))
                     .unwrap_or(true)
-                {
-                    best_font = Some((score.0, score.1, rule.style.font_style));
-                }
+            {
+                best_font = Some((score.0, score.1, rule.style.font_style));
             }
         }
 
@@ -465,7 +464,12 @@ impl TextMateTokenizer {
     }
 
     /// Tokenizes a single line starting from `state`, returning `(LineTokens, next_state)`.
-    pub fn tokenize_line(&self, line_num: u32, line: &str, state: &RuleStack) -> (LineTokens, RuleStack) {
+    pub fn tokenize_line(
+        &self,
+        line_num: u32,
+        line: &str,
+        state: &RuleStack,
+    ) -> (LineTokens, RuleStack) {
         let deadline = Instant::now() + self.line_budget;
         let mut next_state = state.clone();
         let mut spans: Vec<TokenSpan> = Vec::new();
@@ -490,7 +494,9 @@ impl TextMateTokenizer {
                 let end_hit = Regex::new(&frame.end_pattern).ok().and_then(|re| {
                     let mut search_pos = pos_byte;
                     while let Some(m) = re.find_at(line, search_pos) {
-                        if frame.scope.starts_with("string.") && is_backslash_escaped(line, m.start()) {
+                        if frame.scope.starts_with("string.")
+                            && is_backslash_escaped(line, m.start())
+                        {
                             search_pos = m.end().max(next_char_boundary(line, m.start()));
                             continue;
                         }
@@ -672,13 +678,16 @@ fn is_earlier(start: usize, best: &Option<RuleHit>) -> bool {
 }
 
 fn compile_rule(rule: &TextMateRule, skipped: &mut usize) -> CompiledRule {
-    let match_re = rule.match_pattern.as_deref().and_then(|p| match Regex::new(p) {
-        Ok(re) => Some(re),
-        Err(_) => {
-            *skipped += 1;
-            None
-        }
-    });
+    let match_re = rule
+        .match_pattern
+        .as_deref()
+        .and_then(|p| match Regex::new(p) {
+            Ok(re) => Some(re),
+            Err(_) => {
+                *skipped += 1;
+                None
+            }
+        });
     let begin_re = rule.begin.as_deref().and_then(|p| match Regex::new(p) {
         Ok(re) => Some(re),
         Err(_) => {
@@ -702,7 +711,13 @@ fn compile_rule(rule: &TextMateRule, skipped: &mut usize) -> CompiledRule {
     }
 }
 
-fn push_span(spans: &mut Vec<TokenSpan>, line: &str, start_b: usize, end_b: usize, scopes: Vec<String>) {
+fn push_span(
+    spans: &mut Vec<TokenSpan>,
+    line: &str,
+    start_b: usize,
+    end_b: usize,
+    scopes: Vec<String>,
+) {
     if start_b >= end_b {
         return;
     }

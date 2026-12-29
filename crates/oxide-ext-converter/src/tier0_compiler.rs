@@ -125,7 +125,10 @@ pub fn compile_tier0_assets(
                     id: icon_decl.id.clone(),
                     label: icon_decl.label.clone(),
                     file: val.get("file").and_then(Value::as_str).map(str::to_string),
-                    folder: val.get("folder").and_then(Value::as_str).map(str::to_string),
+                    folder: val
+                        .get("folder")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                     folder_expanded: val
                         .get("folderExpanded")
                         .and_then(Value::as_str)
@@ -188,9 +191,7 @@ pub fn compile_tier0_assets(
             Ok(_) => bundle
                 .warnings
                 .push(format!("Snippet file '{rel}' root is not a JSON object")),
-            Err(msg) => bundle
-                .warnings
-                .push(format!("Snippet file '{rel}': {msg}")),
+            Err(msg) => bundle.warnings.push(format!("Snippet file '{rel}': {msg}")),
         }
     }
 
@@ -235,10 +236,9 @@ pub fn compile_tier0_assets(
                     language_id: lang_decl.id.clone(),
                     config_json: val,
                 }),
-                Err(msg) => bundle.warnings.push(format!(
-                    "Language config '{}' ({rel}): {msg}",
-                    lang_decl.id
-                )),
+                Err(msg) => bundle
+                    .warnings
+                    .push(format!("Language config '{}' ({rel}): {msg}", lang_decl.id)),
             }
         }
     }
@@ -301,7 +301,8 @@ fn load_theme_recursive(
 }
 
 fn read_jsonc_value(path: &Path) -> Result<Value, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let text =
+        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let clean = strip_jsonc_comments_and_commas(&text);
     serde_json::from_str(&clean).map_err(|e| format!("JSONC parse error: {e}"))
 }
@@ -416,7 +417,7 @@ mod tests {
 
         fs::write(
             themes_dir.join("base.json"),
-            r#"{
+            r##"{
                 // Base theme colors
                 "colors": {
                     "editor.background": "#111111",
@@ -425,19 +426,19 @@ mod tests {
                 "tokenColors": [
                     { "scope": "comment", "settings": { "foreground": "#6272A4" } }
                 ],
-            }"#,
+            }"##,
         )
         .expect("write base");
 
         fs::write(
             themes_dir.join("child.json"),
-            r#"{
+            r##"{
                 "include": "./base.json",
                 "colors": {
                     "editor.background": "#282A36",
                 },
                 "semanticHighlighting": true,
-            }"#,
+            }"##,
         )
         .expect("write child");
 
@@ -461,8 +462,14 @@ mod tests {
         let compiled = compile_tier0_assets(tmp.path(), &pkg).expect("compile");
         assert_eq!(compiled.color_themes.len(), 1);
         let t = &compiled.color_themes[0];
-        assert_eq!(t.colors.get("editor.background").map(String::as_str), Some("#282A36"));
-        assert_eq!(t.colors.get("editor.foreground").map(String::as_str), Some("#EEEEEE"));
+        assert_eq!(
+            t.colors.get("editor.background").map(String::as_str),
+            Some("#282A36")
+        );
+        assert_eq!(
+            t.colors.get("editor.foreground").map(String::as_str),
+            Some("#EEEEEE")
+        );
         assert_eq!(t.token_colors.len(), 1);
         assert!(t.semantic_highlighting);
     }

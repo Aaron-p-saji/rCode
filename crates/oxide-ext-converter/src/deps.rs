@@ -104,7 +104,10 @@ mod tests {
 
         let plan = resolve_dependency_order(&["pack.app".into()], &edges);
         assert!(plan.cycles_detected.is_empty());
-        assert_eq!(plan.install_order, vec!["core.base", "ext.b", "ext.c", "pack.app"]);
+        assert_eq!(
+            plan.install_order,
+            vec!["core.base", "ext.b", "ext.c", "pack.app"]
+        );
     }
 
     #[test]

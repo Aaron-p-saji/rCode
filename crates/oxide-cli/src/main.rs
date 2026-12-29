@@ -6,9 +6,7 @@ mod server;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use oxide_base::Uri;
-use oxide_ext_converter::{
-    ConverterConfig, ExtensionHandler, PullRequest, DEFAULT_OPEN_VSX_URL,
-};
+use oxide_ext_converter::{ConverterConfig, ExtensionHandler, PullRequest, DEFAULT_OPEN_VSX_URL};
 use oxide_platform::WorkspaceTrustState;
 use oxide_workbench::OxideWorkbench;
 use std::net::SocketAddr;
@@ -179,7 +177,10 @@ async fn main() -> Result<()> {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&list)?);
                 } else if list.is_empty() {
-                    println!("No converted .rvx extensions installed in {}", cli.store.display());
+                    println!(
+                        "No converted .rvx extensions installed in {}",
+                        cli.store.display()
+                    );
                 } else {
                     for ext in list {
                         println!(
@@ -193,12 +194,10 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            ExtCommands::Inspect { extension_id } => {
-                match handler.get_installed(&extension_id)? {
-                    Some(ext) => println!("{}", serde_json::to_string_pretty(&ext)?),
-                    None => anyhow::bail!("Extension '{extension_id}' is not installed"),
-                }
-            }
+            ExtCommands::Inspect { extension_id } => match handler.get_installed(&extension_id)? {
+                Some(ext) => println!("{}", serde_json::to_string_pretty(&ext)?),
+                None => anyhow::bail!("Extension '{extension_id}' is not installed"),
+            },
             ExtCommands::Serve { bind } => {
                 server::serve_handler_api(bind, handler, workbench).await?;
             }

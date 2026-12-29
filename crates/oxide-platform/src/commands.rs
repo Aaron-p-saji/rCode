@@ -52,10 +52,9 @@ impl CommandRegistry {
     /// Executes a command by ID with JSON arguments.
     pub fn execute(&self, id: &str, args: &[Value]) -> Result<Value, CommandError> {
         let handler = {
-            let map = self
-                .commands
-                .read()
-                .map_err(|_| CommandError::ExecutionFailed("command registry lock poisoned".into()))?;
+            let map = self.commands.read().map_err(|_| {
+                CommandError::ExecutionFailed("command registry lock poisoned".into())
+            })?;
             map.get(id).cloned()
         };
 

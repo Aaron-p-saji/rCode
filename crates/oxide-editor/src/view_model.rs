@@ -181,7 +181,11 @@ mod tests {
 
     #[test]
     fn wraps_long_lines_and_roundtrips_coordinates() {
-        let model = TextModel::new(Uri::untitled("wrap.txt"), "plaintext", "hello world from oxide");
+        let model = TextModel::new(
+            Uri::untitled("wrap.txt"),
+            "plaintext",
+            "hello world from oxide",
+        );
         let folding = FoldingModel::default();
         let vm = ViewModel::build(
             &model,
@@ -192,7 +196,9 @@ mod tests {
             },
         );
         assert!(vm.view_lines().len() >= 2);
-        let mapped = vm.model_to_view_position(Position::new(0, 17)).expect("mapped");
+        let mapped = vm
+            .model_to_view_position(Position::new(0, 17))
+            .expect("mapped");
         let back = vm.view_to_model_position(mapped.0, mapped.1).expect("back");
         assert_eq!(back, Position::new(0, 17));
     }

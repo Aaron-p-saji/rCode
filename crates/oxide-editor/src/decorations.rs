@@ -161,12 +161,7 @@ impl DecorationStore {
         for change in changes {
             let new_end = compute_inserted_end(change.range.start, &change.text);
             for dec in self.by_id.values_mut() {
-                dec.range = adjust_range(
-                    dec.range,
-                    change.range,
-                    new_end,
-                    dec.options.stickiness,
-                );
+                dec.range = adjust_range(dec.range, change.range, new_end, dec.options.stickiness);
             }
         }
         self.rebuild_line_index();
@@ -191,7 +186,10 @@ impl DecorationStore {
 fn compute_inserted_end(start: Position, inserted: &str) -> Position {
     let lf_count = inserted.bytes().filter(|&b| b == b'\n').count() as u32;
     if lf_count == 0 {
-        Position::new(start.line, start.character + inserted.encode_utf16().count() as u32)
+        Position::new(
+            start.line,
+            start.character + inserted.encode_utf16().count() as u32,
+        )
     } else {
         let tail = inserted.rsplit('\n').next().unwrap_or("");
         Position::new(start.line + lf_count, tail.encode_utf16().count() as u32)
@@ -220,7 +218,12 @@ fn adjust_range(
     Range::new(start, end)
 }
 
-fn adjust_pos(pos: Position, edit: Range, new_end: Position, shift_on_equal_start: bool) -> Position {
+fn adjust_pos(
+    pos: Position,
+    edit: Range,
+    new_end: Position,
+    shift_on_equal_start: bool,
+) -> Position {
     if pos < edit.start || (pos == edit.start && !shift_on_equal_start) {
         return pos;
     }
@@ -267,7 +270,10 @@ mod tests {
         }]);
 
         let moved = store.get(ids[0]).expect("still tracked");
-        assert_eq!(moved.range, Range::new(Position::new(4, 4), Position::new(4, 10)));
+        assert_eq!(
+            moved.range,
+            Range::new(Position::new(4, 4), Position::new(4, 10))
+        );
         assert!(store.query_lines(0, 3).is_empty());
         assert_eq!(store.query_lines(4, 5).len(), 1);
     }
