@@ -5,6 +5,7 @@ pub mod dap;
 pub mod git;
 pub mod lsp;
 pub mod notebook;
+pub mod remote;
 pub mod search;
 pub mod tasks;
 pub mod terminal;

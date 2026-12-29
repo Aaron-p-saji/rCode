@@ -1,0 +1,42 @@
+name: OxideCode CI & Release Verification
+
+on:
+  push:
+    branches: [master, main, "phase-*"]
+  pull_request:
+    branches: [master, main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Build, Lint & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy strict (--all-features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Headless check (--no-default-features)
+        run: cargo check --workspace --no-default-features
+
+      - name: Run full workspace & certification tests
+        run: cargo test --workspace --all-features
+
+      - name: Build stripped release binary
+        run: cargo build --release -p oxide-cli
