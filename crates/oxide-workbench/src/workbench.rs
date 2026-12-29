@@ -100,7 +100,10 @@ impl OxideWorkbench {
             .to_string();
 
         if let Ok(mut models) = self.models.write() {
-            models.insert(uri.clone(), TextModel::new(uri.clone(), language_id, content));
+            models.insert(
+                uri.clone(),
+                TextModel::new(uri.clone(), language_id, content),
+            );
         }
         if let Ok(mut layout) = self.layout.write() {
             layout.open_tab(uri, label);
@@ -118,7 +121,8 @@ impl OxideWorkbench {
 
         // 1. Merge contributed configuration defaults.
         for (key, value) in &loaded.contributes.configuration_defaults {
-            self.config.set(ConfigScope::Default, key.clone(), value.clone());
+            self.config
+                .set(ConfigScope::Default, key.clone(), value.clone());
         }
 
         // 2. Register contributed keybindings into KeybindingResolver.
@@ -207,7 +211,8 @@ mod tests {
         {
             let mut zip = ZipWriter::new(&mut cursor);
             let opts = SimpleFileOptions::default();
-            zip.start_file("extension/package.json", opts).expect("start");
+            zip.start_file("extension/package.json", opts)
+                .expect("start");
             zip.write_all(
                 br#"{
                 "name": "sunset-theme",
@@ -225,8 +230,9 @@ mod tests {
             )
             .expect("write pkg");
 
-            zip.start_file("extension/themes/sunset.json", opts).expect("start");
-            zip.write_all(br#"{"colors":{"editor.background":"#191724"}}"#)
+            zip.start_file("extension/themes/sunset.json", opts)
+                .expect("start");
+            zip.write_all(br##"{"colors":{"editor.background":"#191724"}}"##)
                 .expect("write theme");
             zip.finish().expect("finish");
         }

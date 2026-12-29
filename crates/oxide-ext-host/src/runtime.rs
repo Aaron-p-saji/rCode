@@ -122,7 +122,10 @@ impl ExtensionRuntimeBackend for EmbeddedJsHostBackend {
     }
 
     async fn deactivate(&self, extension_id: &str) -> Result<(), ExtensionHostError> {
-        info!(extension = extension_id, "Deactivated Embedded JS Host extension");
+        info!(
+            extension = extension_id,
+            "Deactivated Embedded JS Host extension"
+        );
         Ok(())
     }
 }
@@ -152,7 +155,10 @@ impl ExtensionRuntimeBackend for SidecarNapiHostBackend {
     }
 
     async fn deactivate(&self, extension_id: &str) -> Result<(), ExtensionHostError> {
-        info!(extension = extension_id, "Deactivated Tier 4 sidecar extension");
+        info!(
+            extension = extension_id,
+            "Deactivated Tier 4 sidecar extension"
+        );
         Ok(())
     }
 }

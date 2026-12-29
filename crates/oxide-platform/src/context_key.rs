@@ -93,7 +93,10 @@ impl ContextKeyExpr {
         match self {
             ContextKeyExpr::True => true,
             ContextKeyExpr::False => false,
-            ContextKeyExpr::Defined(key) => values.get(key).map(ContextValue::is_truthy).unwrap_or(false),
+            ContextKeyExpr::Defined(key) => values
+                .get(key)
+                .map(ContextValue::is_truthy)
+                .unwrap_or(false),
             ContextKeyExpr::Not(inner) => !inner.evaluate(values),
             ContextKeyExpr::Equals(key, expected) => values
                 .get(key)
