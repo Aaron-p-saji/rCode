@@ -8,6 +8,7 @@ pub mod find_widget;
 pub mod icons;
 pub mod notifications_center;
 pub mod quick_access;
+pub mod settings_view;
 pub mod theme_bridge;
 
 pub use app::{launch_desktop_app, OxideDesktopApp};
@@ -31,6 +32,10 @@ pub use notifications_center::{
 pub use quick_access::{
     extract_document_symbols, parse_goto_line_query, search_workspace_symbols, GotoLineTarget,
     NavigationHistory, NavigationLocation, OutlineSymbol, QuickAccessMode,
+};
+pub use settings_view::{
+    filter_keybindings, setting_matches_query, EditorPreferences, KeybindingRow, SettingsCategory,
+    SettingsScope, SettingsViewState, BUILTIN_KEYBINDINGS,
 };
 pub use theme_bridge::{
     build_highlighted_layout_job, build_highlighted_layout_job_with_find, parse_hex_color,
