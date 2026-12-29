@@ -11,6 +11,9 @@ pub use contrib::git::{GitChangeEntry, GitError, GitFileStatus, GitRepoStatus, G
 pub use contrib::search::{
     ReplaceSummary, SearchError, SearchMatch, SearchQuery, SearchResponse, WorkspaceSearchService,
 };
+pub use contrib::terminal::{
+    default_shell_program, PtyHostService, TerminalError, TerminalScreenBuffer, TerminalSnapshot,
+};
 pub use contrib::watcher::{
     FileWatcherService, WatchEvent, WatchEventKind, WatcherConfig, WatcherError,
 };
