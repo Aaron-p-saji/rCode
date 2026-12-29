@@ -14,6 +14,11 @@
 //! - ZERO missing Unicode tofu boxes (`□`): 100% crisp vector `egui::Painter` icons.
 
 use crate::ui::diff_view::{render_diff_editor, DiffDisplayMode, DiffDocument};
+use crate::ui::editor_widgets::{
+    apply_completion_at, compute_folding_starts, compute_gutter_diff_map, delete_line,
+    duplicate_line_down, move_line_down, move_line_up, toggle_line_comment, GutterDiffKind,
+    SuggestWidgetState,
+};
 use crate::ui::explorer_view::ExplorerViewState;
 use crate::ui::extensions_view::ExtensionsMarketplaceState;
 use crate::ui::find_widget::FindReplaceWidget;
@@ -79,6 +84,8 @@ pub struct OxideDesktopApp {
     prefs: EditorPreferences,
     settings_view: SettingsViewState,
     find_widget: FindReplaceWidget,
+    suggest_widget: SuggestWidgetState,
+    active_head_text: Option<(Uri, String)>,
     pending_scroll_line: Option<u32>,
     active_cursor_line: u32,
     active_cursor_col: u32,
@@ -160,6 +167,8 @@ impl OxideDesktopApp {
             prefs: EditorPreferences::default(),
             settings_view: SettingsViewState::default(),
             find_widget: FindReplaceWidget::default(),
+            suggest_widget: SuggestWidgetState::default(),
+            active_head_text: None,
             pending_scroll_line: None,
             active_cursor_line: 1,
             active_cursor_col: 1,
@@ -226,6 +235,7 @@ impl OxideDesktopApp {
             if let Some(uri) = &desired_uri {
                 self.center_mode = ActiveCenterTab::File;
                 self.nav_history.record(uri.clone(), 1);
+                self.refresh_active_head_cache(uri);
                 if let Some((text, lang, _, ver)) = self.workbench.document_snapshot(uri) {
                     self.editor_buffer = text.clone();
                     let wb = Arc::clone(&self.workbench);
@@ -250,6 +260,66 @@ impl OxideDesktopApp {
                     };
                 }
             }
+        }
+    }
+
+    fn refresh_active_head_cache(&mut self, uri: &Uri) {
+        if uri.scheme() != "file" {
+            self.active_head_text = None;
+            return;
+        }
+        let root = self.workspace_root();
+        let full = PathBuf::from(uri.fs_path());
+        let rel = full
+            .strip_prefix(&root)
+            .unwrap_or(&full)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let head = std::process::Command::new("git")
+            .args(["show", &format!("HEAD:{rel}")])
+            .current_dir(&root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        self.active_head_text = Some((uri.clone(), head));
+    }
+
+    fn active_language_id(&self, uri: &Uri) -> String {
+        self.language_overrides
+            .get(uri)
+            .cloned()
+            .or_else(|| self.workbench.document_snapshot(uri).map(|(_, l, _, _)| l))
+            .unwrap_or_else(|| "plaintext".into())
+    }
+
+    fn apply_editor_buffer_change(&mut self, uri: &Uri) {
+        self.workbench
+            .replace_document_text(uri, &self.editor_buffer);
+        if self.prefs.auto_save {
+            let _ = self.workbench.save_document(uri);
+        }
+    }
+
+    fn trigger_toggle_comment(&mut self) {
+        if let Some(uri) = self.active_editor_uri.clone() {
+            let lang = self.active_language_id(&uri);
+            self.editor_buffer =
+                toggle_line_comment(&self.editor_buffer, self.active_cursor_line, &lang);
+            self.apply_editor_buffer_change(&uri);
+        }
+    }
+
+    fn trigger_autocomplete(&mut self) {
+        if let Some(uri) = self.active_editor_uri.clone() {
+            let lang = self.active_language_id(&uri);
+            self.suggest_widget.trigger(
+                &self.editor_buffer,
+                &lang,
+                self.active_cursor_line,
+                self.active_cursor_col,
+            );
         }
     }
 
@@ -830,6 +900,8 @@ impl OxideDesktopApp {
                         self.find_widget.open_replace();
                     }
                 }
+                "edit.toggleComment" => self.trigger_toggle_comment(),
+                "edit.autocomplete" => self.trigger_autocomplete(),
                 "go.line" => self.open_quick_access(":"),
                 "go.symbol" => self.open_quick_access("@"),
                 "go.workspaceSymbol" => self.open_quick_access("#"),
@@ -935,7 +1007,20 @@ impl OxideDesktopApp {
             )
         });
 
-        let (cmd_g, cmd_shift_o, cmd_t, cmd_backslash, alt_left, alt_right) = ctx.input(|i| {
+        let (
+            cmd_g,
+            cmd_shift_o,
+            cmd_t,
+            cmd_backslash,
+            cmd_slash,
+            cmd_space,
+            alt_up,
+            alt_down,
+            shift_alt_down,
+            cmd_shift_k,
+            alt_left,
+            alt_right,
+        ) = ctx.input(|i| {
             let cmd = i.modifiers.command;
             let shift = i.modifiers.shift;
             let alt = i.modifiers.alt;
@@ -944,6 +1029,12 @@ impl OxideDesktopApp {
                 cmd && shift && !alt && i.key_pressed(Key::O),
                 cmd && !shift && !alt && i.key_pressed(Key::T),
                 cmd && !shift && !alt && i.key_pressed(Key::Backslash),
+                cmd && !shift && !alt && i.key_pressed(Key::Slash),
+                cmd && !shift && !alt && i.key_pressed(Key::Space),
+                alt && !cmd && !shift && i.key_pressed(Key::ArrowUp),
+                alt && !cmd && !shift && i.key_pressed(Key::ArrowDown),
+                alt && shift && !cmd && i.key_pressed(Key::ArrowDown),
+                cmd && shift && !alt && i.key_pressed(Key::K),
                 alt && !cmd && i.key_pressed(Key::ArrowLeft),
                 alt && !cmd && i.key_pressed(Key::ArrowRight),
             )
@@ -956,6 +1047,42 @@ impl OxideDesktopApp {
             self.open_quick_access("#");
         } else if cmd_backslash {
             self.split_active_editor();
+        } else if cmd_slash && self.center_mode == ActiveCenterTab::File {
+            self.trigger_toggle_comment();
+        } else if cmd_space && self.center_mode == ActiveCenterTab::File {
+            self.trigger_autocomplete();
+        } else if alt_up && self.center_mode == ActiveCenterTab::File {
+            if let Some(uri) = self.active_editor_uri.clone() {
+                let (next_text, next_line) =
+                    move_line_up(&self.editor_buffer, self.active_cursor_line);
+                self.editor_buffer = next_text;
+                self.active_cursor_line = next_line;
+                self.apply_editor_buffer_change(&uri);
+            }
+        } else if shift_alt_down && self.center_mode == ActiveCenterTab::File {
+            if let Some(uri) = self.active_editor_uri.clone() {
+                let (next_text, next_line) =
+                    duplicate_line_down(&self.editor_buffer, self.active_cursor_line);
+                self.editor_buffer = next_text;
+                self.active_cursor_line = next_line;
+                self.apply_editor_buffer_change(&uri);
+            }
+        } else if alt_down && self.center_mode == ActiveCenterTab::File {
+            if let Some(uri) = self.active_editor_uri.clone() {
+                let (next_text, next_line) =
+                    move_line_down(&self.editor_buffer, self.active_cursor_line);
+                self.editor_buffer = next_text;
+                self.active_cursor_line = next_line;
+                self.apply_editor_buffer_change(&uri);
+            }
+        } else if cmd_shift_k && self.center_mode == ActiveCenterTab::File {
+            if let Some(uri) = self.active_editor_uri.clone() {
+                let (next_text, next_line) =
+                    delete_line(&self.editor_buffer, self.active_cursor_line);
+                self.editor_buffer = next_text;
+                self.active_cursor_line = next_line;
+                self.apply_editor_buffer_change(&uri);
+            }
         } else if alt_left {
             self.navigate_back();
         } else if alt_right {
@@ -4153,45 +4280,40 @@ impl OxideDesktopApp {
                     return;
                 };
 
-                // 2. 22px Breadcrumb Bar
-                let root = self.workspace_root();
-                let fs_path = PathBuf::from(active_uri.fs_path());
-                let rel_crumb = fs_path
-                    .strip_prefix(&root)
-                    .unwrap_or(&fs_path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let crumbs: Vec<&str> = rel_crumb.split('/').filter(|s| !s.is_empty()).collect();
+                // 2. 22px Breadcrumb Bar (toggled by `breadcrumbs.enabled`)
+                if self.prefs.breadcrumbs_enabled {
+                    let root = self.workspace_root();
+                    let fs_path = PathBuf::from(active_uri.fs_path());
+                    let rel_crumb = fs_path
+                        .strip_prefix(&root)
+                        .unwrap_or(&fs_path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let crumbs: Vec<&str> = rel_crumb.split('/').filter(|s| !s.is_empty()).collect();
 
-                egui::Frame::new()
-                    .fill(palette.editor_bg)
-                    .inner_margin(Margin::symmetric(12, 3))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(self.workspace_name())
-                                    .size(11.5)
-                                    .color(palette.muted_fg),
-                            );
-                            for seg in &crumbs {
-                                inline_icon(ui, Codicon::ChevronRight, 10.0, palette.muted_fg);
-                                ui.label(RichText::new(*seg).size(11.5).color(palette.editor_fg));
-                            }
+                    egui::Frame::new()
+                        .fill(palette.editor_bg)
+                        .inner_margin(Margin::symmetric(12, 3))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(self.workspace_name())
+                                        .size(11.5)
+                                        .color(palette.muted_fg),
+                                );
+                                for seg in &crumbs {
+                                    inline_icon(ui, Codicon::ChevronRight, 10.0, palette.muted_fg);
+                                    ui.label(
+                                        RichText::new(*seg).size(11.5).color(palette.editor_fg),
+                                    );
+                                }
+                            });
                         });
-                    });
+                }
 
-                // 3. Editor Canvas + Breakpoint Gutter + Code Minimap
-                let lang_id = self
-                    .language_overrides
-                    .get(&active_uri)
-                    .cloned()
-                    .or_else(|| {
-                        self.workbench
-                            .document_snapshot(&active_uri)
-                            .map(|(_, l, _, _)| l)
-                    })
-                    .unwrap_or_else(|| "plaintext".into());
+                // 3. Editor Canvas + Breakpoint / Git Diff / Folding / Diagnostic Gutter + Autocomplete + Minimap
+                let lang_id = self.active_language_id(&active_uri);
                 let tokenizer = self
                     .workbench
                     .highlighters
@@ -4206,8 +4328,40 @@ impl OxideDesktopApp {
                     .filter(|bp| bp.uri == active_uri && bp.enabled)
                     .map(|bp| bp.line)
                     .collect();
+                let line_diags: std::collections::HashMap<u32, (DiagnosticSeverity, String)> =
+                    self.workbench
+                        .diagnostics
+                        .read()
+                        .map(|d| {
+                            d.all()
+                                .into_iter()
+                                .filter(|item| item.uri == active_uri)
+                                .map(|item| {
+                                    (
+                                        item.line + 1,
+                                        (
+                                            item.severity,
+                                            format!("[{}] {}", item.source, item.message),
+                                        ),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                let git_gutter_map = if self.prefs.git_gutter {
+                    self.active_head_text
+                        .as_ref()
+                        .filter(|(u, _)| u == &active_uri)
+                        .map(|(_, head)| compute_gutter_diff_map(head, &self.editor_buffer))
+                        .unwrap_or_default()
+                } else {
+                    std::collections::HashMap::new()
+                };
+                let folding_starts =
+                    compute_folding_starts(&self.editor_buffer, self.prefs.tab_size as u32);
 
-                let editor_top_right = pos2(ui.max_rect().max.x, ui.cursor().min.y);
+                let editor_top_left = ui.cursor().min;
+                let editor_top_right = pos2(ui.max_rect().max.x, editor_top_left.y);
                 let find_outcome = self.find_widget.render_overlay(
                     ctx,
                     editor_top_right,
@@ -4215,12 +4369,35 @@ impl OxideDesktopApp {
                     &mut self.editor_buffer,
                 );
                 if find_outcome.text_modified {
-                    self.workbench
-                        .replace_document_text(&active_uri, &self.editor_buffer);
+                    self.apply_editor_buffer_change(&active_uri);
                 }
                 if let Some(line) = find_outcome.jump_to_line {
                     self.pending_scroll_line = Some(line);
                     self.active_cursor_line = line;
+                }
+
+                // Floating Inline Autocomplete / Suggest Popup (`Ctrl+Space`)
+                let suggest_anchor = pos2(
+                    editor_top_left.x + 86.0,
+                    editor_top_left.y
+                        + ((self.active_cursor_line.min(18)) as f32 * (self.prefs.font_size + 2.5)),
+                );
+                if let Some(accepted) =
+                    self.suggest_widget.render_popup(ctx, suggest_anchor, palette)
+                {
+                    let pref = self.suggest_widget.prefix.clone();
+                    self.editor_buffer = apply_completion_at(
+                        &self.editor_buffer,
+                        self.active_cursor_line,
+                        self.active_cursor_col,
+                        &pref,
+                        &accepted,
+                    );
+                    self.active_cursor_col = self
+                        .active_cursor_col
+                        .saturating_sub(pref.chars().count() as u32)
+                        + accepted.chars().count() as u32;
+                    self.apply_editor_buffer_change(&active_uri);
                 }
 
                 let (find_matches_slice, active_find_idx) =
@@ -4267,47 +4444,130 @@ impl OxideDesktopApp {
                             }
                             scroll.show(ui, |ui| {
                                 ui.horizontal_top(|ui| {
-                                    egui::Frame::new()
-                                        .fill(palette.gutter_bg)
-                                        .inner_margin(Margin::symmetric(6, 2))
-                                        .show(ui, |ui| {
-                                            ui.vertical(|ui| {
-                                                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                                                for n in 1..=(line_count as u32) {
-                                                    let has_bp = active_bp_lines.contains(&n);
-                                                    let is_cur = n == self.active_cursor_line;
-                                                    let (gr, gresp) = ui.allocate_exact_size(
-                                                        vec2(46.0, font_size + 2.5),
-                                                        Sense::click(),
-                                                    );
-                                                    if has_bp {
-                                                        ui.painter().circle_filled(
-                                                            pos2(gr.min.x + 6.0, gr.center().y),
-                                                            4.0,
-                                                            Color32::from_rgb(0xE5, 0x14, 0x00),
+                                    if self.prefs.line_numbers {
+                                        egui::Frame::new()
+                                            .fill(palette.gutter_bg)
+                                            .inner_margin(Margin::symmetric(4, 2))
+                                            .show(ui, |ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                                    for n in 1..=(line_count as u32) {
+                                                        let has_bp = active_bp_lines.contains(&n);
+                                                        let is_cur = n == self.active_cursor_line;
+                                                        let (gr, gresp) = ui.allocate_exact_size(
+                                                            vec2(62.0, font_size + 2.5),
+                                                            Sense::click(),
                                                         );
-                                                    }
-                                                    ui.painter().text(
-                                                        pos2(gr.max.x - 4.0, gr.center().y),
-                                                        egui::Align2::RIGHT_CENTER,
-                                                        n.to_string(),
-                                                        FontId::monospace(font_size - 1.0),
                                                         if is_cur {
-                                                            palette.line_number_active_fg
-                                                        } else {
-                                                            palette.line_number_fg
-                                                        },
-                                                    );
-                                                    if gresp
-                                                        .on_hover_text("Click to toggle Breakpoint")
-                                                        .clicked()
-                                                    {
-                                                        toggle_bp_line = Some(n);
+                                                            ui.painter().rect_filled(
+                                                                gr,
+                                                                0.0,
+                                                                palette.hover_bg.gamma_multiply(0.5),
+                                                            );
+                                                        }
+                                                        if has_bp {
+                                                            ui.painter().circle_filled(
+                                                                pos2(gr.min.x + 6.0, gr.center().y),
+                                                                4.0,
+                                                                Color32::from_rgb(0xE5, 0x14, 0x00),
+                                                            );
+                                                        } else if let Some((sev, _)) =
+                                                            line_diags.get(&n)
+                                                        {
+                                                            let dcol = match sev {
+                                                                DiagnosticSeverity::Error => {
+                                                                    palette.error_fg
+                                                                }
+                                                                DiagnosticSeverity::Warning => {
+                                                                    Color32::from_rgb(
+                                                                        0xCC, 0xA7, 0x00,
+                                                                    )
+                                                                }
+                                                                _ => palette.link_fg,
+                                                            };
+                                                            ui.painter().circle_filled(
+                                                                pos2(gr.min.x + 6.0, gr.center().y),
+                                                                3.0,
+                                                                dcol,
+                                                            );
+                                                        }
+                                                        ui.painter().text(
+                                                            pos2(gr.max.x - 18.0, gr.center().y),
+                                                            egui::Align2::RIGHT_CENTER,
+                                                            n.to_string(),
+                                                            FontId::monospace(font_size - 1.0),
+                                                            if is_cur {
+                                                                palette.line_number_active_fg
+                                                            } else {
+                                                                palette.line_number_fg
+                                                            },
+                                                        );
+                                                        if let Some(&fold_end) =
+                                                            folding_starts.get(&n)
+                                                        {
+                                                            paint_codicon(
+                                                                ui.painter(),
+                                                                Rect::from_center_size(
+                                                                    pos2(
+                                                                        gr.max.x - 10.0,
+                                                                        gr.center().y,
+                                                                    ),
+                                                                    vec2(8.0, 8.0),
+                                                                ),
+                                                                Codicon::ChevronDown,
+                                                                palette.muted_fg,
+                                                            );
+                                                            let _ = fold_end;
+                                                        }
+                                                        // VS Code Git Gutter Diff Indicator Bar
+                                                        if let Some(gkind) = git_gutter_map.get(&n)
+                                                        {
+                                                            let gcol = match gkind {
+                                                                GutterDiffKind::Added => {
+                                                                    palette.gutter_added
+                                                                }
+                                                                GutterDiffKind::Modified => {
+                                                                    palette.gutter_modified
+                                                                }
+                                                                GutterDiffKind::Deleted => {
+                                                                    palette.gutter_deleted
+                                                                }
+                                                            };
+                                                            ui.painter().rect_filled(
+                                                                Rect::from_min_max(
+                                                                    pos2(gr.max.x - 3.0, gr.min.y),
+                                                                    pos2(gr.max.x, gr.max.y),
+                                                                ),
+                                                                0.0,
+                                                                gcol,
+                                                            );
+                                                        }
+                                                        let hover_msg =
+                                                            if let Some((_, msg)) =
+                                                                line_diags.get(&n)
+                                                            {
+                                                                format!(
+                                                                    "{msg}\n(Click to toggle Breakpoint)"
+                                                                )
+                                                            } else if let Some(&end) =
+                                                                folding_starts.get(&n)
+                                                            {
+                                                                format!(
+                                                                    "Foldable block: Ln {n}..{end} (Click to toggle Breakpoint)"
+                                                                )
+                                                            } else {
+                                                                "Click to toggle Breakpoint"
+                                                                    .to_string()
+                                                            };
+                                                        if gresp.on_hover_text(hover_msg).clicked()
+                                                        {
+                                                            toggle_bp_line = Some(n);
+                                                        }
                                                     }
-                                                }
+                                                });
                                             });
-                                        });
-                                    ui.add_space(6.0);
+                                        ui.add_space(6.0);
+                                    }
 
                                     let mut layouter =
                                         |ui: &egui::Ui, text: &str, wrap_width: f32| {
@@ -4353,10 +4613,7 @@ impl OxideDesktopApp {
                                         self.active_cursor_col = col;
                                     }
                                     if output.response.changed() {
-                                        self.workbench.replace_document_text(
-                                            &active_uri,
-                                            &self.editor_buffer,
-                                        );
+                                        self.apply_editor_buffer_change(&active_uri);
                                     }
                                 });
                             });
