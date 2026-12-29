@@ -3,7 +3,10 @@
 //! mirroring `microsoft/vscode/src/vs/workbench` (ADR-0002).
 
 pub mod contrib;
+pub mod explorer;
 pub mod layout;
+pub mod notifications;
+pub mod quick_open;
 pub mod themes;
 pub mod workbench;
 
@@ -17,6 +20,9 @@ pub use contrib::terminal::{
 pub use contrib::watcher::{
     FileWatcherService, WatchEvent, WatchEventKind, WatcherConfig, WatcherError,
 };
+pub use explorer::{ExplorerNode, ExplorerTreeModel};
 pub use layout::{ActivityView, EditorGroup, EditorTab, PanelTab, WorkbenchLayout};
+pub use notifications::{NotificationCenter, NotificationItem, NotificationSeverity};
+pub use quick_open::{fuzzy_score, QuickPickCategory, QuickPickItem, QuickPickModel};
 pub use themes::{ColorTheme, ThemeRegistry};
-pub use workbench::{OxideWorkbench, WorkbenchError};
+pub use workbench::{detect_language_id, OxideWorkbench, WorkbenchError};
