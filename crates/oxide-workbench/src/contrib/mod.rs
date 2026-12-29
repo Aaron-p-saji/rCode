@@ -8,3 +8,4 @@ pub mod tasks;
 pub mod terminal;
 pub mod testing;
 pub mod watcher;
+pub mod webview;
