@@ -1,6 +1,7 @@
 //! Feature-gated GPU Desktop Workbench UI (`desktop-ui`, ADR-0002 / ADR-0013, T030-T031).
 
 pub mod app;
+pub mod explorer_view;
 pub mod extensions_view;
 pub mod find_widget;
 pub mod icons;
@@ -8,6 +9,10 @@ pub mod quick_access;
 pub mod theme_bridge;
 
 pub use app::{launch_desktop_app, OxideDesktopApp};
+pub use explorer_view::{
+    build_git_badge_map, filter_explorer_rows, safe_rename_target, ExplorerOutcome,
+    ExplorerViewState,
+};
 pub use extensions_view::{format_downloads, ExtensionsMarketplaceState};
 pub use find_widget::{FindMatch, FindReplaceWidget, FindWidgetOutcome};
 pub use icons::{
