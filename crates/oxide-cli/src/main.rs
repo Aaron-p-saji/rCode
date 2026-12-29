@@ -71,6 +71,9 @@ enum ExtCommands {
         /// Reject extensions that require Tier 4 unmapped native .node sidecar execution
         #[arg(long, default_value_t = false)]
         deny_native_addons: bool,
+        /// Recursively resolve and convert transitive extensionDependencies & extensionPack items
+        #[arg(long, default_value_t = false)]
+        with_deps: bool,
     },
     /// Convert a local .vsix archive offline into an OxideCode .rvx bundle
     Convert {
@@ -143,6 +146,7 @@ async fn main() -> Result<()> {
                 extension_id,
                 version,
                 deny_native_addons,
+                with_deps,
             } => {
                 let req = PullRequest {
                     extension_id,
@@ -150,9 +154,17 @@ async fn main() -> Result<()> {
                     registry_url: None,
                     allow_native_sidecar: !deny_native_addons,
                 };
-                let converted = handler.pull_and_convert(req).await?;
-                workbench.mount_converted_extension(&converted)?;
-                println!("{}", serde_json::to_string_pretty(&converted.report)?);
+                if with_deps {
+                    let pack = handler.pull_with_dependencies(req).await?;
+                    for ext in &pack.extensions {
+                        workbench.mount_converted_extension(ext)?;
+                    }
+                    println!("{}", serde_json::to_string_pretty(&pack)?);
+                } else {
+                    let converted = handler.pull_and_convert(req).await?;
+                    workbench.mount_converted_extension(&converted)?;
+                    println!("{}", serde_json::to_string_pretty(&converted.report)?);
+                }
             }
             ExtCommands::Convert {
                 vsix_path,

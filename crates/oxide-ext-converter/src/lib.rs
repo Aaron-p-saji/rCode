@@ -6,6 +6,7 @@
 //! `.rvx` OxideCode bundles (ADR-0006, ADR-0009, ADR-0012).
 
 pub mod analyzer;
+pub mod deps;
 pub mod error;
 pub mod handler;
 pub mod manifest;
@@ -18,8 +19,11 @@ pub use analyzer::{
     analyze_unpacked_extension, known_native_replacements, CapabilityManifest, ExecutionTier,
     KnownNativeReplacement, RiskLevel, StaticScanResult,
 };
+pub use deps::{resolve_dependency_order, DependencyGraphPlan};
 pub use error::ConverterError;
-pub use handler::{ConvertedExtension, ConverterConfig, ExtensionHandler, PullRequest};
+pub use handler::{
+    ConvertedExtension, ConverterConfig, ExtensionHandler, PackPullResult, PullRequest,
+};
 pub use manifest::{VsCodeContributes, VsCodePackageJson, VsixManifestMetadata};
 pub use registry::{
     detect_target_platform, ExtensionRegistry, OpenVsxRegistry, RegistryExtensionMeta,
