@@ -28,8 +28,13 @@ pub use contrib::lsp::{
 pub use contrib::search::{
     ReplaceSummary, SearchError, SearchMatch, SearchQuery, SearchResponse, WorkspaceSearchService,
 };
+pub use contrib::tasks::{TaskDefinition, TaskExecutionStatus, TaskRunRecord, TaskService};
 pub use contrib::terminal::{
     default_shell_program, PtyHostService, TerminalError, TerminalScreenBuffer, TerminalSnapshot,
+};
+pub use contrib::testing::{
+    CommentThreadRecord, CommentThreadStore, ReviewComment, ScmProviderRecord, ScmProviderStore,
+    ScmResourceGroup, TestControllerRecord, TestControllerStore, TestItemRecord, TestRunState,
 };
 pub use contrib::watcher::{
     FileWatcherService, WatchEvent, WatchEventKind, WatcherConfig, WatcherError,
