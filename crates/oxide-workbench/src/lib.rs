@@ -8,6 +8,8 @@ pub mod layout;
 pub mod notifications;
 pub mod quick_open;
 pub mod themes;
+#[cfg(feature = "desktop-ui")]
+pub mod ui;
 pub mod workbench;
 
 pub use contrib::git::{GitChangeEntry, GitError, GitFileStatus, GitRepoStatus, GitScmService};
