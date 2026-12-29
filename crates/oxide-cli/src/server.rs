@@ -6,7 +6,8 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use oxide_ext_converter::{
-    ConvertedExtension, ExtensionHandler, PullRequest, RegistrySearchItem, RVX_SCHEMA_VERSION,
+    ConvertedExtension, ExtensionHandler, PackPullResult, PullRequest, RegistrySearchItem,
+    RVX_SCHEMA_VERSION,
 };
 use oxide_workbench::OxideWorkbench;
 use serde::{Deserialize, Serialize};
@@ -93,6 +94,7 @@ pub async fn serve_handler_api(
         .route("/v1/extensions", get(list_extensions))
         .route("/v1/extensions/:id", get(get_extension))
         .route("/v1/extensions/pull", post(pull_extension))
+        .route("/v1/extensions/pull-pack", post(pull_extension_pack))
         .route("/v1/extensions/convert-local", post(convert_local_vsix))
         .with_state(state);
 
@@ -181,6 +183,35 @@ async fn pull_extension(
     Ok(Json(converted))
 }
 
+async fn pull_extension_pack(
+    State(state): State<ApiState>,
+    Json(req): Json<PullApiRequest>,
+) -> ApiResult<PackPullResult> {
+    let pull_req = PullRequest {
+        extension_id: req.extension_id,
+        version: req.version,
+        registry_url: req.registry_url,
+        allow_native_sidecar: req.allow_native_sidecar,
+    };
+
+    let pack = state
+        .handler
+        .pull_with_dependencies(pull_req)
+        .await
+        .map_err(|e| bad_request(e.to_string()))?;
+
+    if req.auto_activate {
+        for ext in &pack.extensions {
+            state
+                .workbench
+                .mount_converted_extension(ext)
+                .map_err(|e| internal_error(e.to_string()))?;
+        }
+    }
+
+    Ok(Json(pack))
+}
+
 async fn convert_local_vsix(
     State(state): State<ApiState>,
     Json(req): Json<ConvertLocalRequest>,
@@ -198,6 +229,35 @@ async fn convert_local_vsix(
     }
 
     Ok(Json(converted))
+}
+
+async fn pull_extension_pack(
+    State(state): State<ApiState>,
+    Json(req): Json<PullApiRequest>,
+) -> ApiResult<PackPullResult> {
+    let pull_req = PullRequest {
+        extension_id: req.extension_id,
+        version: req.version,
+        registry_url: req.registry_url,
+        allow_native_sidecar: req.allow_native_sidecar,
+    };
+
+    let pack = state
+        .handler
+        .pull_with_dependencies(pull_req)
+        .await
+        .map_err(|e| bad_request(e.to_string()))?;
+
+    if req.auto_activate {
+        for ext in &pack.extensions {
+            state
+                .workbench
+                .mount_converted_extension(ext)
+                .map_err(|e| internal_error(e.to_string()))?;
+        }
+    }
+
+    Ok(Json(pack))
 }
 
 fn bad_request(msg: String) -> (StatusCode, Json<ApiError>) {
