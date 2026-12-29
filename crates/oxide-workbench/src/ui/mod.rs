@@ -2,13 +2,18 @@
 
 pub mod app;
 pub mod extensions_view;
+pub mod find_widget;
 pub mod icons;
 pub mod theme_bridge;
 
 pub use app::{launch_desktop_app, OxideDesktopApp};
 pub use extensions_view::{format_downloads, ExtensionsMarketplaceState};
+pub use find_widget::{FindMatch, FindReplaceWidget, FindWidgetOutcome};
 pub use icons::{
     activity_bar_icon_button, file_type_badge, icon_button, inline_icon, paint_code_minimap,
     paint_codicon, window_control_button, Codicon,
 };
-pub use theme_bridge::{parse_hex_color, ResolvedUiPalette};
+pub use theme_bridge::{
+    build_highlighted_layout_job, build_highlighted_layout_job_with_find, parse_hex_color,
+    ResolvedUiPalette,
+};
