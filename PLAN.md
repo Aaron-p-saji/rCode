@@ -110,3 +110,10 @@ OxideCode solves this via an **Automated 6-Tier Conversion Pipeline** (detailed 
 | Tier 0 Extension Pull -> Usable | 5–10 s | **< 2 s** (conversion < 100 ms) |
 | Tier 2/3/4 Extension Pull -> Usable | 10–30 s | **< 30–120 s** (cached reload < 150 ms) |
 | Golden Top-100 Extension Compatibility | 100% (reference) | **>= 95% automated pass rate by v1.0** |
+
+---
+
+## Phase 7 — Visual Studio Code UI Parity & Live Extensions Marketplace (`T080`–`T086`)
+
+- **Specification**: [VSCODE_UI_PARITY_PLAN.md](file:///d:/Other%20Proj/rust-vscode/docs/architecture/VSCODE_UI_PARITY_PLAN.md) | **ADR**: [ADR-0018](file:///d:/Other%20Proj/rust-vscode/docs/adr/0018-phase7-vscode-visual-ui-parity-and-marketplace-ux.md)
+- Delivers 1:1 VS Code Modern Dark/Light shell geometry (34px Title/Menu & Command Center bar, 48px Vector Codicon Activity Bar with left active accent bar & badges, 35px Tabs with top active accent border, 22px Breadcrumbs, clickable Breakpoint Gutter, painted Code Minimap, Welcome Walkthrough, interactive Settings UI `Ctrl+,`, 22px Status Bar, and live Open VSX Marketplace Search + 1-Click Install `.rvx`).
