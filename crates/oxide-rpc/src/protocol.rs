@@ -31,6 +31,10 @@ pub enum MainContextId {
     MainThreadLanguageModels = 22,
     MainThreadChatAgents = 23,
     MainThreadMcp = 24,
+    MainThreadTask = 25,
+    MainThreadTesting = 26,
+    MainThreadComments = 27,
+    MainThreadNativeOps = 28,
 }
 
 impl MainContextId {
@@ -60,6 +64,10 @@ impl MainContextId {
             Self::MainThreadLanguageModels => "MainThreadLanguageModels",
             Self::MainThreadChatAgents => "MainThreadChatAgents2",
             Self::MainThreadMcp => "MainThreadMcp",
+            Self::MainThreadTask => "MainThreadTask",
+            Self::MainThreadTesting => "MainThreadTesting",
+            Self::MainThreadComments => "MainThreadComments",
+            Self::MainThreadNativeOps => "MainThreadNativeOps",
         }
     }
 }
@@ -81,6 +89,11 @@ pub enum ExtHostContextId {
     ExtHostTerminalService = 111,
     ExtHostDebugService = 112,
     ExtHostWebviews = 113,
+    ExtHostSecretState = 114,
+    ExtHostAuthentication = 115,
+    ExtHostTask = 116,
+    ExtHostScm = 117,
+    ExtHostTesting = 118,
 }
 
 impl ExtHostContextId {
@@ -99,6 +112,11 @@ impl ExtHostContextId {
             Self::ExtHostTerminalService => "ExtHostTerminalService",
             Self::ExtHostDebugService => "ExtHostDebugService",
             Self::ExtHostWebviews => "ExtHostWebviews",
+            Self::ExtHostSecretState => "ExtHostSecretState",
+            Self::ExtHostAuthentication => "ExtHostAuthentication",
+            Self::ExtHostTask => "ExtHostTask",
+            Self::ExtHostScm => "ExtHostScm",
+            Self::ExtHostTesting => "ExtHostTesting",
         }
     }
 }
