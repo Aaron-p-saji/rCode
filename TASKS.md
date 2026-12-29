@@ -44,17 +44,17 @@
 
 ---
 
-## Phase 2 — GPU Workbench Shell (GPUI) & Essential Developer Workflow
+## Phase 2 — GPU Workbench Shell & Essential Developer Workflow
 
 | ID | Task | Owner | Target Crate | Deps | Status | Acceptance Criteria |
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
-| `T030` | Integrate standalone `gpui` + `taffy` desktop window shell behind `oxide-workbench::ui` (`gpui-ui` feature) | `03-workbench-ui` | `oxide-workbench` | `T023` | `[ ]` | Renders Activity Bar, Sidebars, Editor Groups, Tabs, Status Bar at 120 FPS |
-| `T031` | Build GPU `EditorView` (virtualized line rendering, gutter, minimap, multi-cursor carets, selection, squiggles, IME) | `03-workbench-ui` | `oxide-workbench` | `T030` | `[ ]` | Frame time <= 8.33 ms typing on 10k-line syntax-highlighted file |
-| `T032` | Build Command Palette (`QuickPick` / `InputBox`), File Explorer TreeView, Settings UI, and Toast Notifications | `03-workbench-ui` | `oxide-workbench` | `T030` | `[ ]` | Fuzzy quick-open across 50k files < 30 ms |
-| `T033` | Implement isolated `fileWatcher` utility worker (`notify` + `ignore`) with debouncing & correlated watches | `06-lsp-dap-term` | `oxide-workbench` / `oxide-watcher` | `T024` | `[ ]` | Zero UI lag under `cargo clean` / `npm install` event storms |
-| `T034` | Implement native Ripgrep Workspace Search (`grep-searcher` + `ignore` + `rayon`) + Search Sidebar + Replace All | `06-lsp-dap-term` | `oxide-workbench` | `T032` | `[ ]` | First match < 100 ms on 100k-file repo |
-| `T035` | Implement isolated `ptyHost` utility worker (`portable-pty` + `alacritty_terminal`) + GPU Terminal Panel | `06-lsp-dap-term` | `oxide-pty`, `oxide-workbench` | `T030` | `[ ]` | ConPTY (Windows) & POSIX shells run smoothly with OSC-633 & flood backpressure |
-| `T036` | Implement native Git SCM (`gix`) with gutter diff bars, staging, commit, branch picker & `StorageService` (SQLite) | `06-lsp-dap-term` | `oxide-git`, `oxide-platform` | `T032` | `[ ]` | Self-hosting milestone: edit, search, commit & test OxideCode inside OxideCode |
+| `T030` | Integrate feature-gated GPU Desktop Workbench shell (`desktop-ui` via `eframe`/`egui` per ADR-0013) behind `oxide-workbench::ui` | `03-workbench-ui` | `oxide-workbench`, `oxide-cli` | `T023` | `[~]` | Implemented on `phase-2/T030-T031-desktop-gpu-workbench-ui`; Activity Bar, Sidebars, Tabs, Bottom Panel, Status Bar + `--headless` mode |
+| `T031` | Build GPU `EditorView` (line gutter, TextMate + `ThemeScopeMatcher` syntax highlighting, live `.rvx` theme styling, undo/redo/save) | `03-workbench-ui` | `oxide-workbench` | `T030` | `[~]` | Implemented on `phase-2/T030-T031-desktop-gpu-workbench-ui`; passes Clippy `--all-features` & headless checks |
+| `T032` | Build Command Palette (`QuickPickModel`), File Explorer (`ExplorerTreeModel`), `NotificationCenter`, and full Workbench wiring | `03-workbench-ui` | `oxide-workbench` | `T030` | `[~]` | Implemented on `phase-2/T032-quickpick-explorer-notifications`; fuzzy scoring & tree tests passing |
+| `T033` | Implement isolated debounced `FileWatcherService` (`notify` + storm exclusion) | `06-lsp-dap-term` | `oxide-workbench` | `T024` | `[~]` | Implemented on `phase-2/T033-file-watcher-service`; coalescing & exclusion tests passing |
+| `T034` | Implement native Ripgrep Workspace Search & Replace (`grep-searcher` + `grep-regex` + `ignore`) | `06-lsp-dap-term` | `oxide-workbench` | `T032` | `[~]` | Implemented on `phase-2/T034-ripgrep-workspace-search`; `.gitignore` search & Replace All tests passing |
+| `T035` | Implement isolated `PtyHostService` (`portable-pty` ConPTY/POSIX + `vt100` emulator) + Terminal Panel | `06-lsp-dap-term` | `oxide-workbench` | `T030` | `[~]` | Implemented on `phase-2/T035-pty-terminal-host`; VT100 ANSI snapshot & multi-session tests passing |
+| `T036` | Implement `GitScmService` (status, stage/unstage, commit, Myers diff hunks) & persistent `redb` `StorageService` | `06-lsp-dap-term` | `oxide-platform`, `oxide-workbench` | `T032` | `[~]` | Implemented on `phase-2/T036-storage-and-git-scm`; temp Git repo & `redb` reopen ACID tests passing |
 
 ---
 

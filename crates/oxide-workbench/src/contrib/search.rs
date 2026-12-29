@@ -146,7 +146,8 @@ impl WorkspaceSearchService {
                         .find_iter(clean_line)
                         .map(|m| {
                             let s = clean_line[..m.start()].encode_utf16().count() as u32;
-                            let e = s + clean_line[m.start()..m.end()].encode_utf16().count() as u32;
+                            let e =
+                                s + clean_line[m.start()..m.end()].encode_utf16().count() as u32;
                             (s, e)
                         })
                         .collect();
@@ -253,13 +254,10 @@ mod tests {
         let query = SearchQuery::literal("oxide_token");
         let res = WorkspaceSearchService::search(tmp.path(), &query).expect("search");
         assert_eq!(res.matches.len(), 2);
-        assert!(res
-            .matches
-            .iter()
-            .all(|m| m.relative_path == "main.rs"));
+        assert!(res.matches.iter().all(|m| m.relative_path == "main.rs"));
 
-        let summary =
-            WorkspaceSearchService::replace_all(tmp.path(), &query, "oxide_ready").expect("replace");
+        let summary = WorkspaceSearchService::replace_all(tmp.path(), &query, "oxide_ready")
+            .expect("replace");
         assert_eq!(summary.files_modified, 1);
         assert_eq!(summary.replacements_made, 2);
 

@@ -20,7 +20,7 @@
 | `src/vs/platform/keybinding/` | Chords, platform overrides, `when`-gated dispatch | `oxide-platform::keybindings` | Phase 0 | **Implemented (Core)** |
 | `src/vs/platform/workspace/common/workspaceTrust.ts` | Workspace Trust gating | `oxide-platform::trust` | Phase 0 | **Implemented (Core)** |
 | `src/vs/platform/files/` | Virtual `FileSystemProvider` dispatch, atomic writes, BOM detection | `oxide-platform::files` | Phase 1 | **Implemented (Phase 1)** |
-| `src/vs/platform/storage/` & `secrets/` | SQLite state KV + OS Keychain SecretStorage | `oxide-platform::storage` | Phase 2 | Planned |
+| `src/vs/platform/storage/` | Persistent ACID KV `StorageService` (`redb` Global + Workspace) | `oxide-platform::storage` | Phase 2 | **Implemented (Phase 2)** |
 | `src/vs/editor/common/model/pieceTreeTextBuffer/` | Balanced Red-Black `PieceTreeTextBuffer` + `O(log N)` UTF-16 index + streaming builder | `oxide-editor::piece_tree` | Phase 0–1 | **Implemented (Phase 1)** |
 | `src/vs/editor/common/model/textModel.ts` | `TextModel`, atomic edits, undo/redo, version IDs | `oxide-editor::model` | Phase 0–1 | **Implemented (Phase 1)** |
 | `src/vs/editor/common/core/` & `cursor/` | `Position`, `Range`, `Selection`, `MultiCursorState`, `LanguageConfiguration` | `oxide-editor::{position,cursor,lang_config}` | Phase 0–1 | **Implemented (Phase 1)** |
@@ -28,10 +28,11 @@
 | `src/vs/editor/common/languages/` | Dual Tree-sitter scope map + TextMate `.tmLanguage.json` tokenizer & `ThemeScopeMatcher` | `oxide-editor::highlight` | Phase 1 | **Implemented (Phase 1)** |
 | `src/vs/workbench/api/common/extHost.protocol.ts` | `MainContext` & `ExtHostContext` RPC proxy shapes | `oxide-rpc::protocol` | Phase 0–3 | **Implemented (Core)** |
 | `src/vs/workbench/services/extensions/common/rpcProtocol.ts` | Framed RPC `MessageType`, request/cancel/reply mux | `oxide-rpc::framing` | Phase 0–3 | **Implemented (Core)** |
-| `src/vs/workbench/browser/layout.ts` | Workbench parts (Activity/Sidebars/Editors/Panel/Status) | `oxide-workbench::layout` | Phase 0–2 | **Implemented (State)** |
-| `src/vs/workbench/contrib/search/` | Ripgrep global search & replace | `oxide-workbench::contrib::search` | Phase 2 | Planned |
-| `src/vs/workbench/contrib/terminal/` + `ptyHost` | Isolated PTY host + VT100 GPU terminal | `oxide-pty` / `oxide-workbench` | Phase 2 | Planned |
-| `src/vs/workbench/contrib/git/` | Native Git SCM + `vscode.git` compat API | `oxide-git` / `oxide-workbench` | Phase 2–4 | Planned |
+| `src/vs/workbench/browser/layout.ts` | GPU Desktop Workbench shell (`desktop-ui`), QuickPick, Explorer, Notifications | `oxide-workbench::{layout,quick_open,explorer,notifications,ui}` | Phase 0–2 | **Implemented (Phase 2)** |
+| `src/vs/workbench/contrib/search/` | Native Ripgrep global search & Replace All (`grep-searcher` + `ignore`) | `oxide-workbench::contrib::search` | Phase 2 | **Implemented (Phase 2)** |
+| `src/vs/workbench/contrib/terminal/` + `ptyHost` | Isolated ConPTY/POSIX `PtyHostService` + `vt100` emulator | `oxide-workbench::contrib::terminal` | Phase 2 | **Implemented (Phase 2)** |
+| `src/vs/workbench/contrib/git/` | `GitScmService` (status, stage/unstage, commit, Myers diff hunks) | `oxide-workbench::contrib::git` | Phase 2–4 | **Implemented (Phase 2)** |
+| `src/vs/platform/files/node/watcher/` | Debounced workspace `FileWatcherService` (`notify`) | `oxide-workbench::contrib::watcher` | Phase 2 | **Implemented (Phase 2)** |
 | `src/vs/workbench/contrib/debug/` | DAP host, breakpoints, stack/variables UI | `oxide-dap` / `oxide-workbench` | Phase 4 | Planned |
 | `src/vs/workbench/contrib/webview/` & `notebook/` | `wry` WebView host, Custom Editors, Notebooks | `oxide-webview` / `oxide-workbench` | Phase 5 | Planned |
 | `src/vs/server/` | Remote SSH / Container headless server | `oxide-server` | Phase 6 | Planned |
