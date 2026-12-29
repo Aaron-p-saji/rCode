@@ -15,6 +15,11 @@ pub mod themes;
 pub mod ui;
 pub mod workbench;
 
+pub use contrib::dap::{
+    read_dap_message, write_dap_message, DapClient, DapError, DebugAdapterSpec, DebugManager,
+    DebugSessionSnapshot, DebugSessionStatus, DebugThread, DebugVariable, LaunchConfiguration,
+    SourceBreakpoint, StackFrame,
+};
 pub use contrib::git::{GitChangeEntry, GitError, GitFileStatus, GitRepoStatus, GitScmService};
 pub use contrib::lsp::{
     read_lsp_message, write_lsp_message, LspClient, LspCompletionItem, LspError, LspHover,
