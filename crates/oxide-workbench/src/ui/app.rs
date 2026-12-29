@@ -1759,6 +1759,7 @@ impl OxideDesktopApp {
                             let job = build_highlighted_layout_job(
                                 text,
                                 wrap_width,
+                                14.0,
                                 &palette_copy,
                                 tok_ref,
                                 matcher_ref,
