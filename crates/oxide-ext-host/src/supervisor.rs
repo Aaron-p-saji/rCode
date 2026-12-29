@@ -4,8 +4,9 @@
 use crate::process_host::ProcessJsHostBackend;
 use crate::runtime::{
     ExtensionHostError, ExtensionRuntimeBackend, ExtensionState, LoadedExtension,
-    NativeTier0Backend, SidecarNapiHostBackend,
+    NativeTier0Backend,
 };
+use crate::sidecar_host::SidecarNapiHostBackend;
 use oxide_base::{CancellationToken, Uri};
 use oxide_ext_converter::{CompiledContributes, ConvertedExtension, ExecutionTier};
 use oxide_platform::WorkspaceTrustService;
@@ -21,7 +22,7 @@ pub struct ExtensionHostSupervisor {
     rpc_router: Arc<RpcRouter>,
     tier0: Arc<dyn ExtensionRuntimeBackend>,
     js_host: Arc<ProcessJsHostBackend>,
-    sidecar_napi: Arc<dyn ExtensionRuntimeBackend>,
+    sidecar_napi: Arc<SidecarNapiHostBackend>,
     extensions: RwLock<HashMap<String, LoadedExtension>>,
     activation_index: RwLock<HashMap<String, Vec<String>>>,
 }
@@ -29,12 +30,13 @@ pub struct ExtensionHostSupervisor {
 impl ExtensionHostSupervisor {
     pub fn new(trust: Arc<WorkspaceTrustService>, rpc_router: Arc<RpcRouter>) -> Self {
         let js_host = Arc::new(ProcessJsHostBackend::new(Arc::clone(&rpc_router)));
+        let sidecar_napi = Arc::new(SidecarNapiHostBackend::new(Arc::clone(&rpc_router)));
         Self {
             trust,
             rpc_router,
             tier0: Arc::new(NativeTier0Backend),
             js_host,
-            sidecar_napi: Arc::new(SidecarNapiHostBackend),
+            sidecar_napi,
             extensions: RwLock::new(HashMap::new()),
             activation_index: RwLock::new(HashMap::new()),
         }
@@ -48,17 +50,49 @@ impl ExtensionHostSupervisor {
         &self.js_host
     }
 
-    /// Executes a command contributed by any active JS extension (auto-activating `onCommand:<id>` first).
+    pub fn sidecar_host(&self) -> &Arc<SidecarNapiHostBackend> {
+        &self.sidecar_napi
+    }
+
+    /// Executes a command contributed by any active JS or Tier 4 Sidecar extension
+    /// (auto-activating `onCommand:<id>` first).
     pub async fn execute_extension_command(
         &self,
         command_id: &str,
         args: Vec<Value>,
         token: CancellationToken,
     ) -> Result<Value, ExtensionHostError> {
-        let _ = self
+        let activated = self
             .activate_by_event(&format!("onCommand:{command_id}"))
-            .await;
-        self.js_host.execute_command(command_id, args, token).await
+            .await
+            .unwrap_or_default();
+
+        // Check if any extension contributing/activated for this command lives in Tier 4 Sidecar.
+        let is_tier4 = self
+            .extensions
+            .read()
+            .map(|map| {
+                activated.iter().any(|id| {
+                    map.get(id)
+                        .map(|e| e.manifest.execution_tier == ExecutionTier::Tier4NativeAddon)
+                        .unwrap_or(false)
+                }) || map.values().any(|e| {
+                    e.manifest.execution_tier == ExecutionTier::Tier4NativeAddon
+                        && e.contributes
+                            .commands
+                            .iter()
+                            .any(|c| c.command == command_id)
+                })
+            })
+            .unwrap_or(false);
+
+        if is_tier4 {
+            self.sidecar_napi
+                .execute_command(command_id, args, token)
+                .await
+        } else {
+            self.js_host.execute_command(command_id, args, token).await
+        }
     }
 
     /// Propagates document open events to the active isolated JS host (if running).
@@ -203,7 +237,10 @@ impl ExtensionHostSupervisor {
     fn backend_for_tier(&self, tier: ExecutionTier) -> Arc<dyn ExtensionRuntimeBackend> {
         match tier {
             ExecutionTier::Tier0Declarative => Arc::clone(&self.tier0),
-            ExecutionTier::Tier4NativeAddon => Arc::clone(&self.sidecar_napi),
+            ExecutionTier::Tier4NativeAddon => {
+                let s: Arc<SidecarNapiHostBackend> = Arc::clone(&self.sidecar_napi);
+                s
+            }
             ExecutionTier::Tier1ToolingWrapper
             | ExecutionTier::Tier2WebJs
             | ExecutionTier::Tier3NodeRuntime

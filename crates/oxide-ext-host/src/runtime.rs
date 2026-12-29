@@ -129,36 +129,3 @@ impl ExtensionRuntimeBackend for EmbeddedJsHostBackend {
         Ok(())
     }
 }
-
-/// Isolated Tier 4 N-API sidecar backend for extensions carrying unmapped `.node` binaries.
-#[derive(Default)]
-pub struct SidecarNapiHostBackend;
-
-#[async_trait]
-impl ExtensionRuntimeBackend for SidecarNapiHostBackend {
-    fn backend_name(&self) -> &'static str {
-        "isolated-tier4-napi-sidecar"
-    }
-
-    async fn activate(
-        &self,
-        ext: &LoadedExtension,
-        trigger_event: &str,
-    ) -> Result<(), ExtensionHostError> {
-        info!(
-            extension = %ext.manifest.extension_id,
-            native_addons = ?ext.manifest.capabilities.unmapped_native_addons,
-            trigger = trigger_event,
-            "Routed Tier 4 native-addon extension to isolated N-API sidecar bridge"
-        );
-        Ok(())
-    }
-
-    async fn deactivate(&self, extension_id: &str) -> Result<(), ExtensionHostError> {
-        info!(
-            extension = extension_id,
-            "Deactivated Tier 4 sidecar extension"
-        );
-        Ok(())
-    }
-}

@@ -314,7 +314,7 @@ impl ExtensionRuntimeBackend for ProcessJsHostBackend {
     }
 }
 
-fn resolve_js_entrypoint(ext_dir: &std::path::Path, entry_rel: &str) -> PathBuf {
+pub(crate) fn resolve_js_entrypoint(ext_dir: &std::path::Path, entry_rel: &str) -> PathBuf {
     let trimmed = entry_rel.trim_start_matches("./");
     let direct = ext_dir.join(trimmed);
     if direct.is_file() {
@@ -329,7 +329,7 @@ fn resolve_js_entrypoint(ext_dir: &std::path::Path, entry_rel: &str) -> PathBuf 
 
 /// Converts a potentially relative path into a clean OS absolute path without Windows `\\?\` prefix
 /// so Node.js `require(entryPath)` resolves the exact module regardless of bootstrapper temp dir.
-fn absolutize_for_node(path: &std::path::Path) -> PathBuf {
+pub(crate) fn absolutize_for_node(path: &std::path::Path) -> PathBuf {
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| {
         if path.is_absolute() {
             path.to_path_buf()
