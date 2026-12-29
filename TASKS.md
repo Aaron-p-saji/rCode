@@ -102,3 +102,17 @@
 | `T072` | Build & run **Golden 6-Tier Extension Compatibility Harness** (`tests/phase6_certification.rs`) | `08-qa-compat` | `oxide-workbench/tests` | `T063` | `[x]` | Verified on `master`: 100% pass rate across Tiers 0–5 (>= 95% SLA) |
 | `T073` | Adversarial security fuzz suite (VSIX unpacker, `when`-clause parser, 13-byte `oxide-rpc` decoder) & PieceTree edit SLA benchmark | `08-qa-compat` | `oxide-workbench/tests` | `T072` | `[x]` | Verified on `master`: 3,200+ adversarial fuzz cases (0 panics) + 15k-line PieceTree < 5 ms SLA |
 | `T074` | Cross-platform CI workflow (`.github/workflows/ci.yml`) & stripped LTO release packager (`scripts/package-release.ps1` + SHA-256) | `00-orchestrator` | Release pipeline | `T073` | `[x]` | Verified on `master`: Windows/macOS/Linux CI & reproducible single-binary packager ready |
+
+---
+
+## Phase 7 — Visual Studio Code UI Parity & Live Extensions Marketplace (`VSCODE_UI_PARITY_PLAN.md`)
+
+| ID | Task | Owner | Target Crate | Deps | Status | Acceptance Criteria |
+| :--- | :--- | :--- | :--- | :--- | :---: | :--- |
+| `T080` | Upgrade `ResolvedUiPalette` to full VS Code Modern Dark/Light tokens, flat chrome visuals, hairline borders & vector Codicon painter (`ui/icons.rs`) | `03-workbench-ui` | `oxide-workbench` | `T074` | `[ ]` | Sharp 1px VS Code chrome + crisp painted vector icons with zero asset bloat |
+| `T081` | Build VS Code 34px Top Menu Bar (`File..Help`), Centered Command Center Search Pill & Layout Toggle Buttons | `03-workbench-ui` | `oxide-workbench` | `T080` | `[ ]` | Interactive menus, Command Center quick-open pill, and sidebar/panel/minimap toggles |
+| `T082` | Build Live Open VSX Extensions Marketplace Sidebar (Search, Category Chips, Rich Cards, 1-Click Install `.rvx`, Apply Theme, Activate & Audit Modal) | `03-workbench-ui` | `oxide-workbench` | `T080` | `[ ]` | Searching Open VSX returns live cards; clicking Install converts & mounts live |
+| `T083` | Upgrade 48px Activity Bar (2px left accent bar + live Git/Ext badges + bottom Settings Gear) & Explorer (colored file badges + New File) | `03-workbench-ui` | `oxide-workbench` | `T080` | `[ ]` | Authentic VS Code Activity Bar & Explorer interaction |
+| `T084` | Upgrade Editor Tabs (top active accent border, file-type badges, dirty dot), Breadcrumbs, Clickable Breakpoint Gutter, Code Minimap & Welcome Screen | `03-workbench-ui` | `oxide-workbench` | `T081` | `[ ]` | Tabs + breadcrumbs + painted Minimap + clickable gutter breakpoints + Welcome screen live |
+| `T085` | Build Interactive Settings UI Tab (`Ctrl+,`) & Authentic 22px Status Bar (`><` Remote pill, Git, `E/W`, Lines/UTF-8/Lang/Theme/Bell) | `03-workbench-ui` | `oxide-workbench` | `T084` | `[ ]` | Live font size, minimap, word-wrap, theme & notifications controls |
+| `T086` | Wire complete VS Code keyboard shortcuts (`Ctrl+Shift+E/F/G/D/X`, `Ctrl+,`, `Ctrl+W`, `Ctrl+J`), UI unit tests & verify release build | `03-workbench-ui` | `oxide-workbench` | `T085` | `[ ]` | All shortcuts, tests, strict Clippy, headless build, and release binary verified |
