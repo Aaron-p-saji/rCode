@@ -1,7 +1,12 @@
 //! Feature-gated GPU Desktop Workbench UI (`desktop-ui`, ADR-0002 / ADR-0013, T030-T031).
 
 pub mod app;
+pub mod icons;
 pub mod theme_bridge;
 
 pub use app::{launch_desktop_app, OxideDesktopApp};
+pub use icons::{
+    activity_bar_icon_button, file_type_badge, paint_code_minimap, paint_codicon,
+    title_bar_toggle_button, Codicon,
+};
 pub use theme_bridge::{parse_hex_color, ResolvedUiPalette};
