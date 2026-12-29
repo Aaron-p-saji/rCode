@@ -8,6 +8,10 @@ repository.workspace = true
 license.workspace = true
 description = "OxideCode CLI and Direct HTTP VS Code Extension Handler & Converter API server"
 
+[features]
+default = ["desktop-ui"]
+desktop-ui = ["oxide-workbench/desktop-ui"]
+
 [[bin]]
 name = "oxide"
 path = "src/main.rs"
