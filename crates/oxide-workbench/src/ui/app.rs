@@ -19,6 +19,10 @@ use crate::ui::icons::{
     activity_bar_icon_button, file_type_badge, icon_button, inline_icon, paint_code_minimap,
     paint_codicon, window_control_button, Codicon,
 };
+use crate::ui::quick_access::{
+    extract_document_symbols, parse_goto_line_query, search_workspace_symbols, NavigationHistory,
+    QuickAccessMode,
+};
 use crate::ui::theme_bridge::{build_highlighted_layout_job_with_find, ResolvedUiPalette};
 use crate::{
     audit_workbench_accessibility, ActivityView, ChatTurnRecord, DebugSessionStatus, GitRepoStatus,
@@ -66,6 +70,11 @@ pub struct OxideDesktopApp {
     pending_scroll_line: Option<u32>,
     active_cursor_line: u32,
     active_cursor_col: u32,
+    nav_history: NavigationHistory,
+    quick_access_open: bool,
+    quick_access_query: String,
+    quick_access_selected: usize,
+    quick_access_focus: bool,
 
     // Explorer state
     creating_new_file: bool,
@@ -140,6 +149,11 @@ impl OxideDesktopApp {
             pending_scroll_line: None,
             active_cursor_line: 1,
             active_cursor_col: 1,
+            nav_history: NavigationHistory::default(),
+            quick_access_open: false,
+            quick_access_query: String::new(),
+            quick_access_selected: 0,
+            quick_access_focus: false,
             creating_new_file: false,
             creating_new_folder: false,
             new_entry_name: String::new(),
@@ -199,6 +213,7 @@ impl OxideDesktopApp {
             self.active_editor_uri = desired_uri.clone();
             if let Some(uri) = &desired_uri {
                 self.center_mode = ActiveCenterTab::File;
+                self.nav_history.record(uri.clone(), 1);
                 if let Some((text, lang, _, ver)) = self.workbench.document_snapshot(uri) {
                     self.editor_buffer = text.clone();
                     let wb = Arc::clone(&self.workbench);
@@ -474,7 +489,43 @@ impl OxideDesktopApp {
         self.assistant_messages.push(("OxideCode".into(), reply));
     }
 
-    fn open_command_palette(&mut self) {
+    fn open_quick_access(&mut self, initial_query: &str) {
+        self.quick_access_open = true;
+        self.quick_access_query = initial_query.to_string();
+        self.quick_access_selected = 0;
+        self.quick_access_focus = true;
+    }
+
+    fn navigate_to_location(&mut self, uri: Uri, line: u32, record: bool) {
+        let fs_path = PathBuf::from(uri.fs_path());
+        if self.workbench.document_snapshot(&uri).is_none() && fs_path.exists() {
+            let _ = self.workbench.open_file_from_disk(&fs_path);
+        } else if let Ok(mut l) = self.workbench.layout.write() {
+            let label = uri.path().rsplit('/').next().unwrap_or("File").to_string();
+            l.open_tab(uri.clone(), label);
+        }
+        self.center_mode = ActiveCenterTab::File;
+        self.sync_active_editor_from_model();
+        self.active_cursor_line = line.max(1);
+        self.pending_scroll_line = Some(line.max(1));
+        if record {
+            self.nav_history.record(uri, line.max(1));
+        }
+    }
+
+    fn navigate_back(&mut self) {
+        if let Some(loc) = self.nav_history.go_back() {
+            self.navigate_to_location(loc.uri, loc.line, false);
+        }
+    }
+
+    fn navigate_forward(&mut self) {
+        if let Some(loc) = self.nav_history.go_forward() {
+            self.navigate_to_location(loc.uri, loc.line, false);
+        }
+    }
+
+    fn collect_command_items(&self) -> Vec<QuickPickItem> {
         let mut items = vec![
             QuickPickItem {
                 id: "file.new".into(),
@@ -486,6 +537,36 @@ impl OxideDesktopApp {
                 id: "file.save".into(),
                 label: "File: Save Active File".into(),
                 description: Some("Ctrl+S".into()),
+                category: QuickPickCategory::Command,
+            },
+            QuickPickItem {
+                id: "edit.find".into(),
+                label: "Find in Editor".into(),
+                description: Some("Ctrl+F".into()),
+                category: QuickPickCategory::Command,
+            },
+            QuickPickItem {
+                id: "edit.replace".into(),
+                label: "Replace in Editor".into(),
+                description: Some("Ctrl+H".into()),
+                category: QuickPickCategory::Command,
+            },
+            QuickPickItem {
+                id: "go.line".into(),
+                label: "Go to Line/Column...".into(),
+                description: Some("Ctrl+G".into()),
+                category: QuickPickCategory::Command,
+            },
+            QuickPickItem {
+                id: "go.symbol".into(),
+                label: "Go to Symbol in Editor...".into(),
+                description: Some("Ctrl+Shift+O".into()),
+                category: QuickPickCategory::Command,
+            },
+            QuickPickItem {
+                id: "go.workspaceSymbol".into(),
+                label: "Go to Symbol in Workspace...".into(),
+                description: Some("Ctrl+T".into()),
                 category: QuickPickCategory::Command,
             },
             QuickPickItem {
@@ -583,50 +664,43 @@ impl OxideDesktopApp {
                 });
             }
         }
+        items
+    }
 
-        if let Ok(mut qp) = self.workbench.quick_pick.write() {
-            qp.open("Type a command, task, or color theme name...", items);
-        }
+    fn open_command_palette(&mut self) {
+        self.open_quick_access("> ");
     }
 
     fn open_file_quick_open(&mut self) {
-        let files = self
-            .workbench
-            .explorer
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().map(|e| e.collect_quick_open_files(3_000)))
-            .unwrap_or_default();
-        let root = self.workspace_root();
-        let items: Vec<QuickPickItem> = files
-            .into_iter()
-            .map(|p| {
-                let rel = p
-                    .strip_prefix(&root)
-                    .unwrap_or(&p)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| rel.clone());
-                QuickPickItem {
-                    id: format!("file:{}", p.display()),
-                    label: name,
-                    description: Some(rel),
-                    category: QuickPickCategory::File,
-                }
-            })
-            .collect();
-
-        if let Ok(mut qp) = self.workbench.quick_pick.write() {
-            qp.open("Search files by name (Ctrl+P)...", items);
-        }
+        self.open_quick_access("");
     }
 
     fn execute_quick_pick_item(&mut self, item: QuickPickItem) {
         if let Some(theme_id) = item.id.strip_prefix("theme:") {
             self.workbench.set_active_theme(theme_id);
+        } else if let Some(prefix) = item.id.strip_prefix("prefix:") {
+            self.open_quick_access(prefix);
+        } else if let Some(line_spec) = item.id.strip_prefix("gotoline:") {
+            let mut sp = line_spec.split(':');
+            if let Some(line) = sp.next().and_then(|s| s.parse::<u32>().ok()) {
+                let col = sp.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+                if let Some(uri) = self.active_editor_uri.clone() {
+                    self.active_cursor_col = col;
+                    self.navigate_to_location(uri, line, true);
+                }
+            }
+        } else if let Some(ws_sym) = item.id.strip_prefix("wssym:") {
+            if let Some((line_str, path_str)) = ws_sym.split_once('|') {
+                let line = line_str.parse::<u32>().unwrap_or(1);
+                let path = PathBuf::from(path_str);
+                if self.workbench.open_file_from_disk(&path).is_ok() {
+                    self.center_mode = ActiveCenterTab::File;
+                    self.sync_active_editor_from_model();
+                    if let Some(uri) = self.active_editor_uri.clone() {
+                        self.navigate_to_location(uri, line, true);
+                    }
+                }
+            }
         } else if let Some(file_str) = item.id.strip_prefix("file:") {
             if let Err(err) = self.workbench.open_file_from_disk(&PathBuf::from(file_str)) {
                 if let Ok(mut n) = self.workbench.notifications.write() {
@@ -668,6 +742,21 @@ impl OxideDesktopApp {
                         let _ = self.workbench.save_document(&uri);
                     }
                 }
+                "edit.find" => {
+                    if self.active_editor_uri.is_some() {
+                        self.center_mode = ActiveCenterTab::File;
+                        self.find_widget.open_find();
+                    }
+                }
+                "edit.replace" => {
+                    if self.active_editor_uri.is_some() {
+                        self.center_mode = ActiveCenterTab::File;
+                        self.find_widget.open_replace();
+                    }
+                }
+                "go.line" => self.open_quick_access(":"),
+                "go.symbol" => self.open_quick_access("@"),
+                "go.workspaceSymbol" => self.open_quick_access("#"),
                 "preferences.settings" => {
                     self.settings_tab_open = true;
                     self.center_mode = ActiveCenterTab::Settings;
@@ -745,6 +834,30 @@ impl OxideDesktopApp {
                 cmd && shift && i.key_pressed(Key::X),
             )
         });
+
+        let (cmd_g, cmd_shift_o, cmd_t, alt_left, alt_right) = ctx.input(|i| {
+            let cmd = i.modifiers.command;
+            let shift = i.modifiers.shift;
+            let alt = i.modifiers.alt;
+            (
+                cmd && !shift && !alt && i.key_pressed(Key::G),
+                cmd && shift && !alt && i.key_pressed(Key::O),
+                cmd && !shift && !alt && i.key_pressed(Key::T),
+                alt && !cmd && i.key_pressed(Key::ArrowLeft),
+                alt && !cmd && i.key_pressed(Key::ArrowRight),
+            )
+        });
+        if cmd_g {
+            self.open_quick_access(":");
+        } else if cmd_shift_o {
+            self.open_quick_access("@");
+        } else if cmd_t {
+            self.open_quick_access("#");
+        } else if alt_left {
+            self.navigate_back();
+        } else if alt_right {
+            self.navigate_forward();
+        }
 
         if cmd_f && self.center_mode == ActiveCenterTab::File && self.active_editor_uri.is_some() {
             self.find_widget.open_find();
@@ -1133,24 +1246,42 @@ impl OxideDesktopApp {
                     ui.allocate_new_ui(UiBuilder::new().max_rect(center_rect), |ui| {
                         ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
-                            let _ = icon_button(
+                            let back_col = if self.nav_history.can_go_back() {
+                                palette.editor_fg
+                            } else {
+                                palette.muted_fg
+                            };
+                            if icon_button(
                                 ui,
                                 Codicon::ArrowLeft,
                                 22.0,
                                 12.0,
-                                "Go Back",
-                                palette.muted_fg,
+                                "Go Back (Alt+Left)",
+                                back_col,
                                 palette.hover_bg,
-                            );
-                            let _ = icon_button(
+                            )
+                            .clicked()
+                            {
+                                self.navigate_back();
+                            }
+                            let fwd_col = if self.nav_history.can_go_forward() {
+                                palette.editor_fg
+                            } else {
+                                palette.muted_fg
+                            };
+                            if icon_button(
                                 ui,
                                 Codicon::ArrowRight,
                                 22.0,
                                 12.0,
-                                "Go Forward",
-                                palette.muted_fg,
+                                "Go Forward (Alt+Right)",
+                                fwd_col,
                                 palette.hover_bg,
-                            );
+                            )
+                            .clicked()
+                            {
+                                self.navigate_forward();
+                            }
 
                             let (pill_r, pill_resp) =
                                 ui.allocate_exact_size(vec2(center_w, 22.0), Sense::click());
@@ -4013,88 +4144,294 @@ impl OxideDesktopApp {
     }
 
     fn render_quick_pick_modal(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
-        let is_open = self
+        // Also respect legacy workbench.quick_pick if opened programmatically by an extension
+        let legacy_open = self
             .workbench
             .quick_pick
             .read()
             .map(|q| q.is_open)
             .unwrap_or(false);
-        if !is_open {
+        if legacy_open && !self.quick_access_open {
+            if let Ok(mut qp) = self.workbench.quick_pick.write() {
+                qp.close();
+            }
+            self.open_command_palette();
+        }
+
+        if !self.quick_access_open {
             return;
         }
 
         let mut chosen_item: Option<QuickPickItem> = None;
         let mut should_close = ctx.input(|i| i.key_pressed(Key::Escape));
 
-        egui::Window::new("Command Palette")
+        // Build live items dynamically from the active VS Code Quick Access prefix (`>`, `:`, `@`, `#`, `?`, files)
+        let mode = QuickAccessMode::parse(&self.quick_access_query);
+        let items: Vec<QuickPickItem> = match &mode {
+            QuickAccessMode::Help => vec![
+                QuickPickItem {
+                    id: "prefix:".into(),
+                    label: "Go to File...".into(),
+                    description: Some("Ctrl+P (default)".into()),
+                    category: QuickPickCategory::File,
+                },
+                QuickPickItem {
+                    id: "prefix:> ".into(),
+                    label: "> Show and Run Commands".into(),
+                    description: Some("Ctrl+Shift+P".into()),
+                    category: QuickPickCategory::Command,
+                },
+                QuickPickItem {
+                    id: "prefix::".into(),
+                    label: ": Go to Line/Column...".into(),
+                    description: Some("Ctrl+G (e.g. :42 or :42:5)".into()),
+                    category: QuickPickCategory::Command,
+                },
+                QuickPickItem {
+                    id: "prefix:@".into(),
+                    label: "@ Go to Symbol in Editor...".into(),
+                    description: Some("Ctrl+Shift+O".into()),
+                    category: QuickPickCategory::Command,
+                },
+                QuickPickItem {
+                    id: "prefix:#".into(),
+                    label: "# Go to Symbol in Workspace...".into(),
+                    description: Some("Ctrl+T".into()),
+                    category: QuickPickCategory::Command,
+                },
+            ],
+            QuickAccessMode::Commands(q) => {
+                let ql = q.to_lowercase();
+                self.collect_command_items()
+                    .into_iter()
+                    .filter(|item| {
+                        ql.is_empty()
+                            || item.label.to_lowercase().contains(&ql)
+                            || item
+                                .description
+                                .as_deref()
+                                .unwrap_or("")
+                                .to_lowercase()
+                                .contains(&ql)
+                    })
+                    .take(16)
+                    .collect()
+            }
+            QuickAccessMode::GotoLine(q) => {
+                let total_lines = self.editor_buffer.lines().count().max(1) as u32;
+                if let Some(target) = parse_goto_line_query(q, total_lines) {
+                    let preview = self
+                        .editor_buffer
+                        .lines()
+                        .nth(target.line.saturating_sub(1) as usize)
+                        .unwrap_or("")
+                        .trim();
+                    vec![QuickPickItem {
+                        id: format!("gotoline:{}:{}", target.line, target.column),
+                        label: format!(
+                            "Go to Line {}, Column {} (of {total_lines} lines)",
+                            target.line, target.column
+                        ),
+                        description: Some(preview.chars().take(54).collect()),
+                        category: QuickPickCategory::Command,
+                    }]
+                } else {
+                    vec![QuickPickItem {
+                        id: "gotoline:1:1".into(),
+                        label: format!(
+                            "Current Line: {} (type a line number 1..={total_lines}, or -1 for bottom)",
+                            self.active_cursor_line
+                        ),
+                        description: Some("e.g. :42 or :42:5".into()),
+                        category: QuickPickCategory::Command,
+                    }]
+                }
+            }
+            QuickAccessMode::EditorSymbols(q) => {
+                let ql = q.to_lowercase();
+                let syms = extract_document_symbols(&self.editor_buffer);
+                syms.into_iter()
+                    .filter(|s| ql.is_empty() || s.name.to_lowercase().contains(&ql))
+                    .take(18)
+                    .map(|s| QuickPickItem {
+                        id: format!("gotoline:{}:1", s.line),
+                        label: format!("[{}] {}", s.kind_tag, s.name),
+                        description: Some(format!("{} · Ln {}", s.detail, s.line)),
+                        category: QuickPickCategory::Command,
+                    })
+                    .collect()
+            }
+            QuickAccessMode::WorkspaceSymbols(q) => {
+                let files = self
+                    .workbench
+                    .explorer
+                    .read()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|e| e.collect_quick_open_files(300)))
+                    .unwrap_or_default();
+                let root = self.workspace_root();
+                search_workspace_symbols(&files, &root, q, 16)
+                    .into_iter()
+                    .map(|(path, rel, sym)| QuickPickItem {
+                        id: format!("wssym:{}|{}", sym.line, path.display()),
+                        label: format!("[{}] {}", sym.kind_tag, sym.name),
+                        description: Some(format!("{rel}:{}", sym.line)),
+                        category: QuickPickCategory::File,
+                    })
+                    .collect()
+            }
+            QuickAccessMode::Files(q) => {
+                let files = self
+                    .workbench
+                    .explorer
+                    .read()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|e| e.collect_quick_open_files(3_000)))
+                    .unwrap_or_default();
+                let root = self.workspace_root();
+                let ql = q.to_lowercase();
+                files
+                    .into_iter()
+                    .filter_map(|p| {
+                        let rel = p
+                            .strip_prefix(&root)
+                            .unwrap_or(&p)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| rel.clone());
+                        if !ql.is_empty()
+                            && !name.to_lowercase().contains(&ql)
+                            && !rel.to_lowercase().contains(&ql)
+                        {
+                            return None;
+                        }
+                        Some(QuickPickItem {
+                            id: format!("file:{}", p.display()),
+                            label: name,
+                            description: Some(rel),
+                            category: QuickPickCategory::File,
+                        })
+                    })
+                    .take(16)
+                    .collect()
+            }
+        };
+
+        if !items.is_empty() && self.quick_access_selected >= items.len() {
+            self.quick_access_selected = 0;
+        }
+
+        egui::Window::new("Quick Access")
             .title_bar(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 40.0))
-            .default_width(580.0)
-            .min_width(580.0)
-            .show(ctx, |ui| {
-                let (mut query, placeholder, filtered, sel_idx) = self
-                    .workbench
-                    .quick_pick
-                    .read()
-                    .map(|q| {
-                        (
-                            q.query.clone(),
-                            q.placeholder.clone(),
-                            q.filtered_items()
-                                .into_iter()
-                                .take(12)
-                                .cloned()
-                                .collect::<Vec<_>>(),
-                            q.selected_index,
-                        )
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.quick_input_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.input_border))
+                    .corner_radius(CornerRadius::same(6))
+                    .shadow(egui::Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_black_alpha(140),
                     })
-                    .unwrap_or_default();
-
+                    .inner_margin(Margin::symmetric(10, 8)),
+            )
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 38.0))
+            .default_width(600.0)
+            .min_width(600.0)
+            .show(ctx, |ui| {
                 let resp = ui.add(
-                    egui::TextEdit::singleline(&mut query)
-                        .hint_text(placeholder)
+                    egui::TextEdit::singleline(&mut self.quick_access_query)
+                        .hint_text("Search files by name (type > commands, : line, @ symbol, # workspace, ? help)")
                         .desired_width(f32::INFINITY),
                 );
-                resp.request_focus();
-
-                if let Ok(mut qp) = self.workbench.quick_pick.write() {
-                    if qp.query != query {
-                        qp.set_query(query);
-                    }
-                    if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
-                        qp.move_selection(1);
-                    }
-                    if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
-                        qp.move_selection(-1);
-                    }
-                    if ui.input(|i| i.key_pressed(Key::Enter)) {
-                        chosen_item = qp.selected_item();
-                        should_close = true;
-                    }
+                if self.quick_access_focus {
+                    resp.request_focus();
+                    self.quick_access_focus = false;
+                }
+                if resp.changed() {
+                    self.quick_access_selected = 0;
                 }
 
+                if ui.input(|i| i.key_pressed(Key::ArrowDown)) && !items.is_empty() {
+                    self.quick_access_selected = (self.quick_access_selected + 1) % items.len();
+                }
+                if ui.input(|i| i.key_pressed(Key::ArrowUp)) && !items.is_empty() {
+                    self.quick_access_selected = if self.quick_access_selected == 0 {
+                        items.len() - 1
+                    } else {
+                        self.quick_access_selected - 1
+                    };
+                }
+                if ui.input(|i| i.key_pressed(Key::Enter)) {
+                    chosen_item = items.get(self.quick_access_selected).cloned();
+                    should_close = true;
+                }
+
+                ui.add_space(4.0);
                 ui.separator();
-                for (idx, item) in filtered.into_iter().enumerate() {
-                    let is_sel = idx == sel_idx;
-                    ui.horizontal(|ui| {
-                        if ui.selectable_label(is_sel, &item.label).clicked() {
-                            chosen_item = Some(item.clone());
-                            should_close = true;
-                        }
-                        if let Some(desc) = &item.description {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new(desc).size(11.0).color(palette.muted_fg));
-                            });
+
+                if items.is_empty() {
+                    ui.label(
+                        RichText::new("No matching results")
+                            .size(12.0)
+                            .color(palette.muted_fg),
+                    );
+                } else {
+                    ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for (idx, item) in items.iter().enumerate() {
+                            let is_sel = idx == self.quick_access_selected;
+                            let row_w = ui.available_width();
+                            let (rect, r) =
+                                ui.allocate_exact_size(vec2(row_w, 24.0), Sense::click());
+                            if is_sel {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(3),
+                                    palette.selection_bg,
+                                );
+                            } else if r.hovered() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(3),
+                                    palette.hover_bg,
+                                );
+                            }
+                            ui.painter().text(
+                                pos2(rect.min.x + 8.0, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                &item.label,
+                                FontId::proportional(12.5),
+                                if is_sel {
+                                    Color32::WHITE
+                                } else {
+                                    palette.editor_fg
+                                },
+                            );
+                            if let Some(desc) = &item.description {
+                                ui.painter().text(
+                                    pos2(rect.max.x - 8.0, rect.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    desc,
+                                    FontId::proportional(11.0),
+                                    palette.muted_fg,
+                                );
+                            }
+                            if r.clicked() {
+                                chosen_item = Some(item.clone());
+                                should_close = true;
+                            }
                         }
                     });
                 }
             });
 
         if should_close {
-            if let Ok(mut qp) = self.workbench.quick_pick.write() {
-                qp.close();
-            }
+            self.quick_access_open = false;
         }
         if let Some(item) = chosen_item {
             self.execute_quick_pick_item(item);
