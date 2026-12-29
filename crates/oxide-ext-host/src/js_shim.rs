@@ -1,0 +1,903 @@
+//! Embedded JS Extension Host runtime & P0 `vscode.*` API shim (T041-T042 / ADR-0014).
+//!
+//! Speaks OxideCode's exact 13-byte big-endian `oxide-rpc` binary wire protocol over stdio
+//! pipes, redirects `console.log` to `stderr` so stdout stays strictly binary-framed, and
+//! intercepts `require("vscode")` via `Module._load` to expose live P0 VS Code APIs.
+
+/// Self-contained CommonJS bootstrapper executed inside the isolated Extension Host worker process.
+pub const OXIDE_EXT_HOST_RUNTIME_CJS: &str = r##"'use strict';
+
+const Module = require('module');
+const path = require('path');
+
+// Keep stdout strictly reserved for 13-byte big-endian binary oxide-rpc frames.
+const rawStdoutWrite = process.stdout.write.bind(process.stdout);
+console.log = (...args) => process.stderr.write('[ext-host] ' + args.map(String).join(' ') + '\n');
+console.info = console.log;
+console.warn = (...args) => process.stderr.write('[ext-host:warn] ' + args.map(String).join(' ') + '\n');
+console.error = (...args) => process.stderr.write('[ext-host:err] ' + args.map(String).join(' ') + '\n');
+
+const MSG = {
+  RequestJsonArgs: 1,
+  RequestJsonArgsWithCancellation: 2,
+  Acknowledged: 5,
+  Cancel: 6,
+  ReplyOkEmpty: 7,
+  ReplyOkBuffer: 8,
+  ReplyOkJson: 9,
+  ReplyErrError: 10,
+  ReplyErrEmpty: 11,
+};
+
+const MAIN_CTX = {
+  MainThreadCommands: 1,
+  MainThreadConfiguration: 2,
+  MainThreadDocuments: 3,
+  MainThreadTextEditors: 4,
+  MainThreadBulkEdits: 5,
+  MainThreadDiagnostics: 6,
+  MainThreadLanguageFeatures: 7,
+  MainThreadMessageService: 8,
+  MainThreadQuickOpen: 9,
+  MainThreadStatusBar: 10,
+  MainThreadOutputService: 11,
+  MainThreadTreeViews: 12,
+  MainThreadFileSystem: 13,
+  MainThreadWorkspace: 14,
+};
+
+const EXT_CTX = {
+  ExtHostExtensionService: 101,
+  ExtHostCommands: 102,
+  ExtHostConfiguration: 103,
+  ExtHostDocumentsAndEditors: 104,
+  ExtHostDocuments: 105,
+  ExtHostLanguageFeatures: 106,
+  ExtHostWorkspace: 110,
+};
+
+// --- 13-byte big-endian oxide-rpc wire client/server ---
+let nextReqId = 1;
+const pendingCalls = new Map();
+const inFlightTokens = new Map();
+const extHandlers = new Map();
+
+function sendFrame(msgType, reqId, ackOrMeta, payloadBuf) {
+  const payload = payloadBuf || Buffer.alloc(0);
+  const header = Buffer.alloc(13);
+  header.writeUInt8(msgType, 0);
+  header.writeUInt32BE(reqId >>> 0, 1);
+  header.writeUInt32BE(ackOrMeta >>> 0, 5);
+  header.writeUInt32BE(payload.length >>> 0, 9);
+  rawStdoutWrite(Buffer.concat([header, payload]));
+}
+
+function callMain(rpcId, method, args = []) {
+  const reqId = nextReqId++;
+  const payload = Buffer.from(JSON.stringify({ rpcId, method, args }), 'utf8');
+  return new Promise((resolve, reject) => {
+    pendingCalls.set(reqId, { resolve, reject });
+    sendFrame(MSG.RequestJsonArgs, reqId, 0, payload);
+  });
+}
+
+let rxBuffer = Buffer.alloc(0);
+process.stdin.on('data', (chunk) => {
+  rxBuffer = Buffer.concat([rxBuffer, chunk]);
+  while (rxBuffer.length >= 13) {
+    const msgType = rxBuffer.readUInt8(0);
+    const reqId = rxBuffer.readUInt32BE(1);
+    const payloadLen = rxBuffer.readUInt32BE(9);
+    if (rxBuffer.length < 13 + payloadLen) break;
+    const payload = rxBuffer.subarray(13, 13 + payloadLen);
+    rxBuffer = rxBuffer.subarray(13 + payloadLen);
+    handleIncomingFrame(msgType, reqId, payload);
+  }
+});
+
+process.stdin.on('end', () => process.exit(0));
+
+async function handleIncomingFrame(msgType, reqId, payload) {
+  if (msgType === MSG.Cancel) {
+    const cts = inFlightTokens.get(reqId);
+    if (cts) {
+      cts.cancel();
+      inFlightTokens.delete(reqId);
+    }
+    return;
+  }
+
+  if (msgType === MSG.ReplyOkEmpty) {
+    const p = pendingCalls.get(reqId);
+    if (p) { pendingCalls.delete(reqId); p.resolve(undefined); }
+    return;
+  }
+  if (msgType === MSG.ReplyOkJson) {
+    const p = pendingCalls.get(reqId);
+    if (p) {
+      pendingCalls.delete(reqId);
+      try { p.resolve(JSON.parse(payload.toString('utf8'))); }
+      catch (e) { p.reject(e); }
+    }
+    return;
+  }
+  if (msgType === MSG.ReplyErrError) {
+    const p = pendingCalls.get(reqId);
+    if (p) {
+      pendingCalls.delete(reqId);
+      try {
+        const body = JSON.parse(payload.toString('utf8'));
+        const err = new Error(body.message || 'Remote RPC error');
+        err.name = body.name || 'RpcError';
+        p.reject(err);
+      } catch (e) {
+        p.reject(new Error('Remote RPC error'));
+      }
+    }
+    return;
+  }
+
+  if (msgType === MSG.RequestJsonArgs || msgType === MSG.RequestJsonArgsWithCancellation) {
+    let req;
+    try {
+      req = JSON.parse(payload.toString('utf8'));
+    } catch (err) {
+      sendErrorReply(reqId, 'SerializationError', String(err));
+      return;
+    }
+
+    const handler = extHandlers.get(req.rpcId);
+    if (!handler) {
+      sendErrorReply(reqId, 'UnknownProxy', `No ExtHost handler registered for rpcId ${req.rpcId}`);
+      return;
+    }
+
+    const cts = new CancellationTokenSource();
+    if (msgType === MSG.RequestJsonArgsWithCancellation) {
+      inFlightTokens.set(reqId, cts);
+    }
+
+    try {
+      const result = await handler(req.method, req.args || [], cts.token);
+      inFlightTokens.delete(reqId);
+      if (result === undefined || result === null) {
+        sendFrame(MSG.ReplyOkEmpty, reqId, 0, null);
+      } else {
+        const encoded = Buffer.from(JSON.stringify(result), 'utf8');
+        sendFrame(MSG.ReplyOkJson, reqId, 0, encoded);
+      }
+    } catch (err) {
+      inFlightTokens.delete(reqId);
+      sendErrorReply(reqId, (err && err.name) || 'ExtensionError', (err && err.message) || String(err));
+    }
+  }
+}
+
+function sendErrorReply(reqId, name, message) {
+  const body = Buffer.from(JSON.stringify({ name, message, code: null }), 'utf8');
+  sendFrame(MSG.ReplyErrError, reqId, 0, body);
+}
+
+// --- Core VS Code P0 Data Types ---
+class Disposable {
+  constructor(callOnDispose) {
+    this._cb = callOnDispose;
+    this._disposed = false;
+  }
+  dispose() {
+    if (!this._disposed) {
+      this._disposed = true;
+      if (typeof this._cb === 'function') this._cb();
+    }
+  }
+  static from(...items) {
+    return new Disposable(() => {
+      for (const it of items) {
+        if (it && typeof it.dispose === 'function') it.dispose();
+      }
+    });
+  }
+}
+
+class EventEmitter {
+  constructor() {
+    this._listeners = new Set();
+    this.event = (listener, thisArgs, disposables) => {
+      const fn = thisArgs ? listener.bind(thisArgs) : listener;
+      this._listeners.add(fn);
+      const d = new Disposable(() => this._listeners.delete(fn));
+      if (Array.isArray(disposables)) disposables.push(d);
+      return d;
+    };
+  }
+  fire(data) {
+    for (const fn of Array.from(this._listeners)) {
+      try { fn(data); } catch (e) { console.error(e); }
+    }
+  }
+  dispose() { this._listeners.clear(); }
+}
+
+class CancellationTokenSource {
+  constructor() {
+    this._emitter = new EventEmitter();
+    this._cancelled = false;
+    const self = this;
+    this.token = {
+      get isCancellationRequested() { return self._cancelled; },
+      onCancellationRequested: this._emitter.event,
+    };
+  }
+  cancel() {
+    if (!this._cancelled) {
+      this._cancelled = true;
+      this._emitter.fire(undefined);
+    }
+  }
+  dispose() { this._emitter.dispose(); }
+}
+
+class Uri {
+  constructor(scheme, authority, p, query, fragment) {
+    this.scheme = scheme || 'file';
+    this.authority = authority || '';
+    this.path = p || '';
+    this.query = query || '';
+    this.fragment = fragment || '';
+  }
+  get fsPath() {
+    if (this.scheme === 'file' && /^\/[a-zA-Z]:/.test(this.path)) {
+      return process.platform === 'win32'
+        ? this.path.slice(1).replace(/\//g, '\\')
+        : this.path.slice(1);
+    }
+    return this.path;
+  }
+  with(change) {
+    return new Uri(
+      change.scheme !== undefined ? change.scheme : this.scheme,
+      change.authority !== undefined ? change.authority : this.authority,
+      change.path !== undefined ? change.path : this.path,
+      change.query !== undefined ? change.query : this.query,
+      change.fragment !== undefined ? change.fragment : this.fragment
+    );
+  }
+  toString() {
+    let out = `${this.scheme}:`;
+    if (this.authority || this.scheme === 'file') out += `//${this.authority}`;
+    out += this.path;
+    if (this.query) out += `?${this.query}`;
+    if (this.fragment) out += `#${this.fragment}`;
+    return out;
+  }
+  toJSON() {
+    return {
+      $mid: 1,
+      scheme: this.scheme,
+      authority: this.authority,
+      path: this.path,
+      query: this.query,
+      fragment: this.fragment,
+      external: this.toString(),
+    };
+  }
+  static file(fsPath) {
+    let p = String(fsPath).replace(/\\/g, '/');
+    if (/^[A-Za-z]:/.test(p)) p = '/' + p[0].toLowerCase() + p.slice(1);
+    else if (!p.startsWith('/')) p = '/' + p;
+    return new Uri('file', '', p, '', '');
+  }
+  static parse(value) {
+    if (value && typeof value === 'object' && value.scheme) {
+      return new Uri(value.scheme, value.authority, value.path, value.query, value.fragment);
+    }
+    const str = String(value);
+    const idx = str.indexOf(':');
+    if (idx <= 0) return Uri.file(str);
+    const scheme = str.slice(0, idx);
+    let rest = str.slice(idx + 1);
+    let authority = '';
+    if (rest.startsWith('//')) {
+      rest = rest.slice(2);
+      const slash = rest.indexOf('/');
+      if (slash >= 0) { authority = rest.slice(0, slash); rest = rest.slice(slash); }
+      else { authority = rest; rest = ''; }
+    }
+    return new Uri(scheme, authority, rest, '', '');
+  }
+  static joinPath(base, ...segments) {
+    const joined = path.posix.join(base.path, ...segments.map((s) => String(s).replace(/\\/g, '/')));
+    return base.with({ path: joined });
+  }
+}
+
+class Position {
+  constructor(line, character) { this.line = line; this.character = character; }
+  isEqual(other) { return this.line === other.line && this.character === other.character; }
+  isBefore(other) { return this.line < other.line || (this.line === other.line && this.character < other.character); }
+  isAfter(other) { return !this.isBefore(other) && !this.isEqual(other); }
+  translate(lineDelta = 0, charDelta = 0) { return new Position(this.line + lineDelta, this.character + charDelta); }
+  with(line, character) { return new Position(line ?? this.line, character ?? this.character); }
+}
+
+class Range {
+  constructor(start, end, endLine, endChar) {
+    if (typeof start === 'number') {
+      this.start = new Position(start, end);
+      this.end = new Position(endLine, endChar);
+    } else {
+      this.start = start;
+      this.end = end;
+    }
+  }
+  get isEmpty() { return this.start.isEqual(this.end); }
+  get isSingleLine() { return this.start.line === this.end.line; }
+}
+
+class Selection extends Range {
+  constructor(anchor, active, activeLine, activeChar) {
+    const a = typeof anchor === 'number' ? new Position(anchor, active) : anchor;
+    const b = typeof anchor === 'number' ? new Position(activeLine, activeChar) : active;
+    super(a.isBefore(b) ? a : b, a.isBefore(b) ? b : a);
+    this.anchor = a;
+    this.active = b;
+  }
+}
+
+class Location {
+  constructor(uri, rangeOrPos) {
+    this.uri = uri;
+    this.range = rangeOrPos instanceof Range ? rangeOrPos : new Range(rangeOrPos, rangeOrPos);
+  }
+}
+
+class MarkdownString {
+  constructor(value = '', supportThemeIcons = false) {
+    this.value = value;
+    this.isTrusted = false;
+    this.supportThemeIcons = supportThemeIcons;
+  }
+  appendText(v) { this.value += v; return this; }
+  appendMarkdown(v) { this.value += v; return this; }
+  appendCodeblock(code, lang = '') { this.value += `\n\`\`\`${lang}\n${code}\n\`\`\`\n`; return this; }
+}
+
+class Hover {
+  constructor(contents, range) {
+    this.contents = Array.isArray(contents) ? contents : [contents];
+    this.range = range;
+  }
+}
+
+class CompletionItem {
+  constructor(label, kind) {
+    this.label = label;
+    this.kind = kind ?? 0;
+  }
+}
+
+class TextEdit {
+  constructor(range, newText) { this.range = range; this.newText = newText; }
+  static replace(range, newText) { return new TextEdit(range, newText); }
+  static insert(position, newText) { return new TextEdit(new Range(position, position), newText); }
+  static delete(range) { return new TextEdit(range, ''); }
+}
+
+class WorkspaceEdit {
+  constructor() { this._edits = []; }
+  replace(uri, range, newText) { this._edits.push({ uri: uri.toJSON(), range, newText }); }
+  insert(uri, pos, newText) { this.replace(uri, new Range(pos, pos), newText); }
+  delete(uri, range) { this.replace(uri, range, ''); }
+  entries() { return this._edits; }
+}
+
+class Diagnostic {
+  constructor(range, message, severity = 0) {
+    this.range = range;
+    this.message = message;
+    this.severity = severity;
+  }
+}
+
+class ThemeColor { constructor(id) { this.id = id; } }
+class TreeItem {
+  constructor(label, collapsibleState = 0) {
+    this.label = label;
+    this.collapsibleState = collapsibleState;
+  }
+}
+
+// --- Live ExtHost State Stores ---
+const localCommands = new Map();
+const documents = new Map();
+const languageProviders = new Map();
+let nextHandle = 1;
+let configSnapshot = {};
+let workspaceFolders = [];
+const activeExtensions = new Map();
+
+const onDidOpenTextDocument = new EventEmitter();
+const onDidChangeTextDocument = new EventEmitter();
+const onDidSaveTextDocument = new EventEmitter();
+const onDidCloseTextDocument = new EventEmitter();
+const onDidChangeConfiguration = new EventEmitter();
+const onDidChangeActiveTextEditor = new EventEmitter();
+
+function wrapTextDocument(doc) {
+  const lines = () => doc.text.split(/\r?\n/);
+  return {
+    uri: Uri.parse(doc.uri),
+    fileName: Uri.parse(doc.uri).fsPath,
+    languageId: doc.languageId,
+    version: doc.version,
+    isDirty: !!doc.isDirty,
+    isUntitled: Uri.parse(doc.uri).scheme === 'untitled',
+    get lineCount() { return lines().length; },
+    getText(range) {
+      if (!range) return doc.text;
+      const ls = lines();
+      if (range.start.line === range.end.line) {
+        return (ls[range.start.line] || '').slice(range.start.character, range.end.character);
+      }
+      return doc.text;
+    },
+    lineAt(lineOrPos) {
+      const idx = typeof lineOrPos === 'number' ? lineOrPos : lineOrPos.line;
+      const text = lines()[idx] || '';
+      return {
+        lineNumber: idx,
+        text,
+        range: new Range(new Position(idx, 0), new Position(idx, text.length)),
+        isEmptyOrWhitespace: text.trim().length === 0,
+      };
+    },
+  };
+}
+
+// --- P0 vscode API Module Object ---
+const vscodeApi = {
+  version: '1.96.0',
+  Uri,
+  Position,
+  Range,
+  Selection,
+  Location,
+  MarkdownString,
+  Hover,
+  CompletionItem,
+  TextEdit,
+  WorkspaceEdit,
+  Diagnostic,
+  ThemeColor,
+  TreeItem,
+  Disposable,
+  EventEmitter,
+  CancellationTokenSource,
+  DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
+  EndOfLine: { LF: 1, CRLF: 2 },
+  StatusBarAlignment: { Left: 1, Right: 2 },
+  ViewColumn: { Active: -1, Beside: -2, One: 1, Two: 2, Three: 3 },
+  TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+  CompletionItemKind: {
+    Text: 0, Method: 1, Function: 2, Constructor: 3, Field: 4, Variable: 5, Class: 6,
+    Interface: 7, Module: 8, Property: 9, Keyword: 13, Snippet: 14, Struct: 21,
+  },
+
+  commands: {
+    registerCommand(id, callback, thisArg) {
+      const fn = thisArg ? callback.bind(thisArg) : callback;
+      localCommands.set(id, fn);
+      callMain(MAIN_CTX.MainThreadCommands, '$registerCommand', [id]).catch(() => {});
+      return new Disposable(() => {
+        localCommands.delete(id);
+        callMain(MAIN_CTX.MainThreadCommands, '$unregisterCommand', [id]).catch(() => {});
+      });
+    },
+    registerTextEditorCommand(id, callback, thisArg) {
+      return vscodeApi.commands.registerCommand(id, (...args) => {
+        return callback.call(thisArg, vscodeApi.window.activeTextEditor, {}, ...args);
+      });
+    },
+    async executeCommand(id, ...args) {
+      if (localCommands.has(id)) {
+        return await localCommands.get(id)(...args);
+      }
+      return await callMain(MAIN_CTX.MainThreadCommands, '$executeCommand', [id, ...args]);
+    },
+    async getCommands() {
+      const remote = await callMain(MAIN_CTX.MainThreadCommands, '$getCommands', []).catch(() => []);
+      return Array.from(new Set([...localCommands.keys(), ...(Array.isArray(remote) ? remote : [])]));
+    },
+  },
+
+  window: {
+    activeTextEditor: undefined,
+    visibleTextEditors: [],
+    onDidChangeActiveTextEditor: onDidChangeActiveTextEditor.event,
+    showInformationMessage(message, ...items) {
+      return callMain(MAIN_CTX.MainThreadMessageService, '$showMessage', ['info', String(message), items]);
+    },
+    showWarningMessage(message, ...items) {
+      return callMain(MAIN_CTX.MainThreadMessageService, '$showMessage', ['warning', String(message), items]);
+    },
+    showErrorMessage(message, ...items) {
+      return callMain(MAIN_CTX.MainThreadMessageService, '$showMessage', ['error', String(message), items]);
+    },
+    createStatusBarItem(alignmentOrId, priority) {
+      const id = typeof alignmentOrId === 'string' ? alignmentOrId : `oxide.sb.${nextHandle++}`;
+      const alignment = typeof alignmentOrId === 'number' ? alignmentOrId : 1;
+      const item = {
+        id,
+        alignment,
+        priority: priority || 0,
+        text: '',
+        tooltip: '',
+        command: undefined,
+        show() {
+          callMain(MAIN_CTX.MainThreadStatusBar, '$setEntry', [{
+            id: this.id,
+            text: this.text,
+            tooltip: typeof this.tooltip === 'string' ? this.tooltip : (this.tooltip && this.tooltip.value) || '',
+            alignment: this.alignment,
+            priority: this.priority,
+            command: typeof this.command === 'string' ? this.command : (this.command && this.command.command) || null,
+          }]).catch(() => {});
+        },
+        hide() {
+          callMain(MAIN_CTX.MainThreadStatusBar, '$dispose', [this.id]).catch(() => {});
+        },
+        dispose() { this.hide(); },
+      };
+      return item;
+    },
+    createOutputChannel(name) {
+      const channelName = String(name);
+      callMain(MAIN_CTX.MainThreadOutputService, '$register', [channelName]).catch(() => {});
+      return {
+        name: channelName,
+        append(val) { callMain(MAIN_CTX.MainThreadOutputService, '$append', [channelName, String(val)]).catch(() => {}); },
+        appendLine(val) { callMain(MAIN_CTX.MainThreadOutputService, '$append', [channelName, String(val) + '\n']).catch(() => {}); },
+        clear() { callMain(MAIN_CTX.MainThreadOutputService, '$clear', [channelName]).catch(() => {}); },
+        show() { callMain(MAIN_CTX.MainThreadOutputService, '$reveal', [channelName]).catch(() => {}); },
+        hide() {},
+        dispose() {},
+      };
+    },
+    showQuickPick(items) {
+      return callMain(MAIN_CTX.MainThreadQuickOpen, '$show', [Array.isArray(items) ? items : []]);
+    },
+    showInputBox(options = {}) {
+      return callMain(MAIN_CTX.MainThreadQuickOpen, '$input', [options]);
+    },
+    registerTreeDataProvider(viewId) {
+      callMain(MAIN_CTX.MainThreadTreeViews, '$registerTreeViewDataProvider', [viewId]).catch(() => {});
+      return new Disposable(() => {});
+    },
+  },
+
+  workspace: {
+    get workspaceFolders() { return workspaceFolders; },
+    get textDocuments() { return Array.from(documents.values()).map(wrapTextDocument); },
+    onDidOpenTextDocument: onDidOpenTextDocument.event,
+    onDidChangeTextDocument: onDidChangeTextDocument.event,
+    onDidSaveTextDocument: onDidSaveTextDocument.event,
+    onDidCloseTextDocument: onDidCloseTextDocument.event,
+    onDidChangeConfiguration: onDidChangeConfiguration.event,
+    getConfiguration(section) {
+      const prefix = section ? `${section}.` : '';
+      return {
+        get(key, defaultValue) {
+          const full = prefix + key;
+          return Object.prototype.hasOwnProperty.call(configSnapshot, full)
+            ? configSnapshot[full]
+            : defaultValue;
+        },
+        has(key) { return Object.prototype.hasOwnProperty.call(configSnapshot, prefix + key); },
+        update(key, value) {
+          const full = prefix + key;
+          configSnapshot[full] = value;
+          return callMain(MAIN_CTX.MainThreadConfiguration, '$updateConfigurationOption', [full, value]);
+        },
+      };
+    },
+    async applyEdit(edit) {
+      const entries = typeof edit.entries === 'function' ? edit.entries() : [];
+      return await callMain(MAIN_CTX.MainThreadBulkEdits, '$tryApplyWorkspaceEdit', [entries]);
+    },
+    async openTextDocument(uriOrPath) {
+      const u = typeof uriOrPath === 'string' ? Uri.file(uriOrPath) : uriOrPath;
+      const key = u.toString();
+      if (documents.has(key)) return wrapTextDocument(documents.get(key));
+      const res = await callMain(MAIN_CTX.MainThreadDocuments, '$tryOpenDocument', [u.toJSON()]);
+      if (res && res.uri) {
+        documents.set(key, res);
+        return wrapTextDocument(res);
+      }
+      return wrapTextDocument({ uri: u.toJSON(), languageId: 'plaintext', version: 1, text: '' });
+    },
+  },
+
+  languages: {
+    createDiagnosticCollection(name = 'default') {
+      const owner = String(name);
+      const entries = new Map();
+      const flush = () => {
+        const serialized = [];
+        for (const [uriStr, diags] of entries.entries()) {
+          serialized.push([
+            uriStr,
+            diags.map((d) => ({
+              range: d.range,
+              message: d.message,
+              severity: d.severity ?? 0,
+              source: d.source || owner,
+              code: d.code != null ? String(d.code) : null,
+            })),
+          ]);
+        }
+        callMain(MAIN_CTX.MainThreadDiagnostics, '$changeMany', [owner, serialized]).catch(() => {});
+      };
+      return {
+        name: owner,
+        set(uri, diagnostics) {
+          if (Array.isArray(uri)) {
+            for (const [u, ds] of uri) entries.set(u.toString(), ds || []);
+          } else if (diagnostics) {
+            entries.set(uri.toString(), diagnostics);
+          } else {
+            entries.delete(uri.toString());
+          }
+          flush();
+        },
+        delete(uri) { entries.delete(uri.toString()); flush(); },
+        clear() { entries.clear(); callMain(MAIN_CTX.MainThreadDiagnostics, '$clear', [owner]).catch(() => {}); },
+        dispose() { this.clear(); },
+      };
+    },
+    registerHoverProvider(selector, provider) {
+      const handle = nextHandle++;
+      languageProviders.set(handle, { kind: 'hover', selector, provider });
+      callMain(MAIN_CTX.MainThreadLanguageFeatures, '$registerHoverProvider', [handle, selector]).catch(() => {});
+      return new Disposable(() => {
+        languageProviders.delete(handle);
+        callMain(MAIN_CTX.MainThreadLanguageFeatures, '$unregister', [handle]).catch(() => {});
+      });
+    },
+    registerCompletionItemProvider(selector, provider, ...triggerChars) {
+      const handle = nextHandle++;
+      languageProviders.set(handle, { kind: 'completion', selector, provider });
+      callMain(MAIN_CTX.MainThreadLanguageFeatures, '$registerCompletionSupport', [handle, selector, triggerChars]).catch(() => {});
+      return new Disposable(() => {
+        languageProviders.delete(handle);
+        callMain(MAIN_CTX.MainThreadLanguageFeatures, '$unregister', [handle]).catch(() => {});
+      });
+    },
+    registerDefinitionProvider(selector, provider) {
+      const handle = nextHandle++;
+      languageProviders.set(handle, { kind: 'definition', selector, provider });
+      callMain(MAIN_CTX.MainThreadLanguageFeatures, '$registerDefinitionSupport', [handle, selector]).catch(() => {});
+      return new Disposable(() => {
+        languageProviders.delete(handle);
+        callMain(MAIN_CTX.MainThreadLanguageFeatures, '$unregister', [handle]).catch(() => {});
+      });
+    },
+    registerDocumentFormattingEditProvider(selector, provider) {
+      const handle = nextHandle++;
+      languageProviders.set(handle, { kind: 'formatting', selector, provider });
+      callMain(MAIN_CTX.MainThreadLanguageFeatures, '$registerDocumentFormattingSupport', [handle, selector]).catch(() => {});
+      return new Disposable(() => {
+        languageProviders.delete(handle);
+        callMain(MAIN_CTX.MainThreadLanguageFeatures, '$unregister', [handle]).catch(() => {});
+      });
+    },
+  },
+
+  env: {
+    appName: 'OxideCode',
+    appRoot: process.cwd(),
+    language: 'en',
+    clipboard: {
+      readText: async () => '',
+      writeText: async () => {},
+    },
+  },
+
+  extensions: {
+    get all() {
+      return Array.from(activeExtensions.values()).map((e) => ({
+        id: e.id,
+        extensionPath: e.extensionPath,
+        isActive: true,
+        exports: e.exports,
+      }));
+    },
+    getExtension(id) {
+      const e = activeExtensions.get(id);
+      return e ? { id: e.id, extensionPath: e.extensionPath, isActive: true, exports: e.exports } : undefined;
+    },
+  },
+
+  l10n: {
+    t(message, ...args) {
+      return String(message).replace(/\{(\d+)\}/g, (_, i) => (args[Number(i)] !== undefined ? String(args[Number(i)]) : `{${i}}`));
+    },
+  },
+};
+
+// Intercept `require('vscode')` for all loaded CommonJS extensions.
+const origLoad = Module._load;
+Module._load = function oxidePatchedLoad(request, parent, isMain) {
+  if (request === 'vscode') {
+    return vscodeApi;
+  }
+  return origLoad.apply(this, arguments);
+};
+
+// --- ExtHost* RPC Receiver Registration ---
+extHandlers.set(EXT_CTX.ExtHostExtensionService, async (method, args) => {
+  if (method === '$ping') {
+    return { status: 'ok', pid: process.pid };
+  }
+  if (method === '$activateExtension') {
+    const spec = args[0] || {};
+    const extId = spec.extensionId;
+    if (activeExtensions.has(extId)) {
+      return { activated: true, cached: true };
+    }
+    const entryPath = spec.entryPath;
+    const extDir = spec.extensionPath || path.dirname(entryPath);
+    const mod = require(entryPath);
+    const subscriptions = [];
+    const memento = () => {
+      const store = new Map();
+      return {
+        get: (k, d) => (store.has(k) ? store.get(k) : d),
+        update: async (k, v) => { store.set(k, v); },
+        keys: () => Array.from(store.keys()),
+      };
+    };
+    const context = {
+      subscriptions,
+      extensionPath: extDir,
+      extensionUri: Uri.file(extDir),
+      globalState: memento(),
+      workspaceState: memento(),
+      storagePath: path.join(extDir, '.storage'),
+      globalStoragePath: path.join(extDir, '.global-storage'),
+      extensionMode: 1,
+    };
+    let exportsVal = undefined;
+    if (typeof mod.activate === 'function') {
+      exportsVal = await mod.activate(context);
+    } else if (mod && mod.default && typeof mod.default.activate === 'function') {
+      exportsVal = await mod.default.activate(context);
+    }
+    activeExtensions.set(extId, { id: extId, extensionPath: extDir, mod, subscriptions, exports: exportsVal });
+    return { activated: true, cached: false };
+  }
+  if (method === '$deactivateAll') {
+    for (const ext of activeExtensions.values()) {
+      for (const sub of ext.subscriptions) {
+        if (sub && typeof sub.dispose === 'function') sub.dispose();
+      }
+      if (ext.mod && typeof ext.mod.deactivate === 'function') {
+        await ext.mod.deactivate();
+      }
+    }
+    activeExtensions.clear();
+    return { deactivated: true };
+  }
+  throw new Error(`Unsupported ExtHostExtensionService method: ${method}`);
+});
+
+extHandlers.set(EXT_CTX.ExtHostCommands, async (method, args) => {
+  if (method === '$executeContributedCommand') {
+    const [cmdId, cmdArgs] = args;
+    const fn = localCommands.get(cmdId);
+    if (!fn) throw new Error(`Contributed command not found in ExtHost: ${cmdId}`);
+    return await fn(...(Array.isArray(cmdArgs) ? cmdArgs : []));
+  }
+  throw new Error(`Unsupported ExtHostCommands method: ${method}`);
+});
+
+extHandlers.set(EXT_CTX.ExtHostDocuments, async (method, args) => {
+  if (method === '$acceptModelAdded') {
+    const doc = args[0];
+    const key = Uri.parse(doc.uri).toString();
+    documents.set(key, doc);
+    const wrapped = wrapTextDocument(doc);
+    vscodeApi.window.activeTextEditor = { document: wrapped };
+    onDidOpenTextDocument.fire(wrapped);
+    onDidChangeActiveTextEditor.fire(vscodeApi.window.activeTextEditor);
+    return null;
+  }
+  if (method === '$acceptModelChanged') {
+    const [uriObj, version, text] = args;
+    const key = Uri.parse(uriObj).toString();
+    const existing = documents.get(key);
+    if (existing) {
+      existing.version = version;
+      existing.text = text;
+      existing.isDirty = true;
+      onDidChangeTextDocument.fire({ document: wrapTextDocument(existing), contentChanges: [] });
+    }
+    return null;
+  }
+  if (method === '$acceptModelRemoved') {
+    const key = Uri.parse(args[0]).toString();
+    const existing = documents.get(key);
+    if (existing) {
+      documents.delete(key);
+      onDidCloseTextDocument.fire(wrapTextDocument(existing));
+    }
+    return null;
+  }
+  return null;
+});
+
+extHandlers.set(EXT_CTX.ExtHostConfiguration, async (method, args) => {
+  if (method === '$initializeConfiguration' || method === '$acceptConfigurationChanged') {
+    configSnapshot = Object.assign({}, configSnapshot, args[0] || {});
+    onDidChangeConfiguration.fire({ affectsConfiguration: () => true });
+    return null;
+  }
+  return null;
+});
+
+extHandlers.set(EXT_CTX.ExtHostWorkspace, async (method, args) => {
+  if (method === '$initializeWorkspace') {
+    const folders = Array.isArray(args[0]) ? args[0] : [];
+    workspaceFolders = folders.map((f, index) => ({
+      uri: Uri.parse(f.uri),
+      name: f.name || path.basename(Uri.parse(f.uri).fsPath),
+      index,
+    }));
+    return null;
+  }
+  return null;
+});
+
+extHandlers.set(EXT_CTX.ExtHostLanguageFeatures, async (method, args, token) => {
+  const [handle, uriObj, posObj] = args;
+  const entry = languageProviders.get(handle);
+  if (!entry) return null;
+  const key = Uri.parse(uriObj).toString();
+  const doc = documents.has(key)
+    ? wrapTextDocument(documents.get(key))
+    : wrapTextDocument({ uri: uriObj, languageId: 'plaintext', version: 1, text: '' });
+  const pos = posObj ? new Position(posObj.line || 0, posObj.character || 0) : new Position(0, 0);
+
+  if (method === '$provideHover' && typeof entry.provider.provideHover === 'function') {
+    const res = await entry.provider.provideHover(doc, pos, token);
+    if (!res) return null;
+    const contents = (Array.isArray(res.contents) ? res.contents : [res.contents]).map((c) =>
+      typeof c === 'string' ? c : (c && c.value) || String(c)
+    );
+    return { contents, range: res.range || null };
+  }
+  if (method === '$provideCompletionItems' && typeof entry.provider.provideCompletionItems === 'function') {
+    const res = await entry.provider.provideCompletionItems(doc, pos, token, {});
+    const list = Array.isArray(res) ? res : (res && res.items) || [];
+    return list.map((it) => ({
+      label: typeof it.label === 'string' ? it.label : (it.label && it.label.label) || '',
+      kind: it.kind || 0,
+      detail: it.detail || null,
+      insertText: typeof it.insertText === 'string' ? it.insertText : null,
+    }));
+  }
+  if (method === '$provideDefinition' && typeof entry.provider.provideDefinition === 'function') {
+    const res = await entry.provider.provideDefinition(doc, pos, token);
+    const list = Array.isArray(res) ? res : res ? [res] : [];
+    return list.map((loc) => ({
+      uri: loc.uri && typeof loc.uri.toJSON === 'function' ? loc.uri.toJSON() : loc.uri,
+      range: loc.range,
+    }));
+  }
+  if (method === '$provideDocumentFormattingEdits' && typeof entry.provider.provideDocumentFormattingEdits === 'function') {
+    const options = args[2] || { tabSize: 4, insertSpaces: true };
+    const edits = await entry.provider.provideDocumentFormattingEdits(doc, options, token);
+    return Array.isArray(edits) ? edits : [];
+  }
+  return null;
+});
+"##;
