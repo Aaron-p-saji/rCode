@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod diff_view;
+pub mod editor_widgets;
 pub mod explorer_view;
 pub mod extensions_view;
 pub mod find_widget;
@@ -15,6 +16,11 @@ pub use app::{launch_desktop_app, OxideDesktopApp};
 pub use diff_view::{
     build_side_by_side_rows, render_diff_editor, DiffDisplayMode, DiffDocument, DiffLineRow,
     DiffRowKind, DiffStats, DiffViewOutcome,
+};
+pub use editor_widgets::{
+    apply_completion_at, build_suggest_items, compute_folding_starts, compute_gutter_diff_map,
+    delete_line, duplicate_line_down, identifier_prefix_at, line_comment_prefix, move_line_down,
+    move_line_up, toggle_line_comment, GutterDiffKind, SuggestItem, SuggestWidgetState,
 };
 pub use explorer_view::{
     build_git_badge_map, filter_explorer_rows, safe_rename_target, ExplorerOutcome,
