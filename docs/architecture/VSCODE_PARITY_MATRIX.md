@@ -19,13 +19,13 @@
 | `src/vs/platform/contextkey/` | `ContextKeyService` & `when`-clause AST/evaluator | `oxide-platform::context_key` | Phase 0 | **Implemented (Core)** |
 | `src/vs/platform/keybinding/` | Chords, platform overrides, `when`-gated dispatch | `oxide-platform::keybindings` | Phase 0 | **Implemented (Core)** |
 | `src/vs/platform/workspace/common/workspaceTrust.ts` | Workspace Trust gating | `oxide-platform::trust` | Phase 0 | **Implemented (Core)** |
-| `src/vs/platform/files/` | Virtual `FileSystemProvider` dispatch | `oxide-platform::files` | Phase 1 | Planned |
+| `src/vs/platform/files/` | Virtual `FileSystemProvider` dispatch, atomic writes, BOM detection | `oxide-platform::files` | Phase 1 | **Implemented (Phase 1)** |
 | `src/vs/platform/storage/` & `secrets/` | SQLite state KV + OS Keychain SecretStorage | `oxide-platform::storage` | Phase 2 | Planned |
-| `src/vs/editor/common/model/pieceTreeTextBuffer/` | `PieceTreeTextBuffer` + UTF-16 line index | `oxide-editor::piece_tree` | Phase 0–1 | **Implemented (Core)** |
-| `src/vs/editor/common/model/textModel.ts` | `TextModel`, atomic edits, undo/redo, version IDs | `oxide-editor::model` | Phase 0–1 | **Implemented (Core)** |
-| `src/vs/editor/common/core/` | `Position`, `Range`, `Selection`, `EditOperation` | `oxide-editor::position` | Phase 0 | **Implemented (Core)** |
-| `src/vs/editor/common/diff/` | Line & char diff computation | `oxide-editor::diff` | Phase 1 | Planned |
-| `src/vs/editor/common/languages/` | Dual Tree-sitter + TextMate tokenizer, folding, brackets | `oxide-editor::highlight` | Phase 1 | Planned |
+| `src/vs/editor/common/model/pieceTreeTextBuffer/` | Balanced Red-Black `PieceTreeTextBuffer` + `O(log N)` UTF-16 index + streaming builder | `oxide-editor::piece_tree` | Phase 0–1 | **Implemented (Phase 1)** |
+| `src/vs/editor/common/model/textModel.ts` | `TextModel`, atomic edits, undo/redo, version IDs | `oxide-editor::model` | Phase 0–1 | **Implemented (Phase 1)** |
+| `src/vs/editor/common/core/` & `cursor/` | `Position`, `Range`, `Selection`, `MultiCursorState`, `LanguageConfiguration` | `oxide-editor::{position,cursor,lang_config}` | Phase 0–1 | **Implemented (Phase 1)** |
+| `src/vs/editor/common/diff/` & `viewModel/` | `DecorationStore`, `FoldingModel`, soft-wrap `ViewModel`, Myers O(ND) diff | `oxide-editor::{decorations,folding,view_model,diff}` | Phase 1 | **Implemented (Phase 1)** |
+| `src/vs/editor/common/languages/` | Dual Tree-sitter scope map + TextMate `.tmLanguage.json` tokenizer & `ThemeScopeMatcher` | `oxide-editor::highlight` | Phase 1 | **Implemented (Phase 1)** |
 | `src/vs/workbench/api/common/extHost.protocol.ts` | `MainContext` & `ExtHostContext` RPC proxy shapes | `oxide-rpc::protocol` | Phase 0–3 | **Implemented (Core)** |
 | `src/vs/workbench/services/extensions/common/rpcProtocol.ts` | Framed RPC `MessageType`, request/cancel/reply mux | `oxide-rpc::framing` | Phase 0–3 | **Implemented (Core)** |
 | `src/vs/workbench/browser/layout.ts` | Workbench parts (Activity/Sidebars/Editors/Panel/Status) | `oxide-workbench::layout` | Phase 0–2 | **Implemented (State)** |
