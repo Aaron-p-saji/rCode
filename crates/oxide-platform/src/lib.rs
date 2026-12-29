@@ -9,6 +9,7 @@ pub mod context_key;
 pub mod di;
 pub mod files;
 pub mod keybindings;
+pub mod storage;
 pub mod trust;
 
 pub use commands::{CommandError, CommandHandler, CommandRegistry};
@@ -21,4 +22,5 @@ pub use files::{
     LocalFileSystemProvider, TextEncoding,
 };
 pub use keybindings::{KeybindingEntry, KeybindingResolver};
+pub use storage::{StorageError, StorageScope, StorageService};
 pub use trust::{UntrustedWorkspaceSupport, WorkspaceTrustService, WorkspaceTrustState};
