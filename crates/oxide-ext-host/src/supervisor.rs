@@ -77,10 +77,7 @@ impl ExtensionHostSupervisor {
     }
 
     /// Activates all extensions subscribed to `event` (e.g., `onCommand:acme.format` or `*`).
-    pub async fn activate_by_event(
-        &self,
-        event: &str,
-    ) -> Result<Vec<String>, ExtensionHostError> {
+    pub async fn activate_by_event(&self, event: &str) -> Result<Vec<String>, ExtensionHostError> {
         let targets: Vec<String> = {
             let mut ids = Vec::new();
             if let Ok(idx) = self.activation_index.read() {
@@ -115,12 +112,13 @@ impl ExtensionHostSupervisor {
         trigger_event: &str,
     ) -> Result<(), ExtensionHostError> {
         let ext = {
-            let map = self.extensions.read().map_err(|_| {
-                ExtensionHostError::ActivationFailed {
+            let map = self
+                .extensions
+                .read()
+                .map_err(|_| ExtensionHostError::ActivationFailed {
                     id: extension_id.to_string(),
                     reason: "extension registry lock poisoned".into(),
-                }
-            })?;
+                })?;
             map.get(extension_id)
                 .cloned()
                 .ok_or_else(|| ExtensionHostError::NotFound(extension_id.to_string()))?

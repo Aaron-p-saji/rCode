@@ -354,9 +354,7 @@ impl PieceTreeTextBuffer {
         }
 
         let line = self.lf_count_before_byte(target) as u32;
-        let line_start = self
-            .line_start_byte(line)
-            .unwrap_or(0);
+        let line_start = self.line_start_byte(line).unwrap_or(0);
         let prefix = self.slice_bytes(line_start, target);
         let character = utf16_len_of(&prefix) as u32;
         Position::new(line, character)
@@ -1189,7 +1187,10 @@ mod tests {
 
         let start_line1 = buf.position_to_byte_offset(Position::new(1, 0));
         assert_eq!(start_line1, "hi 👋\r\n".len());
-        assert_eq!(buf.byte_offset_to_position(start_line1), Position::new(1, 0));
+        assert_eq!(
+            buf.byte_offset_to_position(start_line1),
+            Position::new(1, 0)
+        );
         assert_eq!(buf.byte_offset_to_utf16_offset(start_line1), 7);
     }
 

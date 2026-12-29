@@ -179,7 +179,9 @@ mod tests {
         let model = TextModel::new(Uri::untitled("fold.rs"), "rust", src);
         let ranges = compute_folding_ranges(&model, 4);
         assert!(ranges.iter().any(|r| r.start_line == 0 && r.end_line == 2));
-        assert!(ranges.iter().any(|r| r.start_line == 4 && r.end_line == 6 && r.kind == FoldingRangeKind::Region));
+        assert!(ranges
+            .iter()
+            .any(|r| r.start_line == 4 && r.end_line == 6 && r.kind == FoldingRangeKind::Region));
 
         let mut folding = FoldingModel::from_ranges(ranges);
         assert!(folding.toggle_fold(4));

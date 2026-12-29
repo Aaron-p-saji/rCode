@@ -112,7 +112,7 @@ impl TextModel {
     /// and pushes a reversible transaction onto the Undo stack.
     pub fn apply_edits(&mut self, mut edits: Vec<TextEdit>) -> TextModelContentChangedEvent {
         // Apply bottom-to-top so earlier ranges are never invalidated by later ones.
-        edits.sort_by(|a, b| b.range.start.cmp(&a.range.start));
+        edits.sort_by_key(|a| std::cmp::Reverse(a.range.start));
 
         let (changes, inverse_edits) = self.apply_edits_internal(&edits);
         self.undo_stack.push(EditTransaction {
@@ -173,7 +173,10 @@ impl TextModel {
         Some(event)
     }
 
-    fn apply_edits_internal(&mut self, edits: &[TextEdit]) -> (Vec<ModelContentChange>, Vec<TextEdit>) {
+    fn apply_edits_internal(
+        &mut self,
+        edits: &[TextEdit],
+    ) -> (Vec<ModelContentChange>, Vec<TextEdit>) {
         let mut changes = Vec::with_capacity(edits.len());
         let mut inverse = Vec::with_capacity(edits.len());
 

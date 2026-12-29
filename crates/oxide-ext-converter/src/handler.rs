@@ -420,7 +420,7 @@ mod tests {
                 }]
             }
         }"#;
-        let theme_json = br#"{"name":"Oxide Dracula","colors":{"editor.background":"#282a36"}}"#;
+        let theme_json = br##"{"name":"Oxide Dracula","colors":{"editor.background":"#282a36"}}"##;
 
         let vsix = build_synthetic_vsix(&[
             ("extension/package.json", pkg),
@@ -428,7 +428,10 @@ mod tests {
         ]);
 
         let converted = handler.convert_vsix_bytes(&vsix, true).expect("convert");
-        assert_eq!(converted.manifest.execution_tier, ExecutionTier::Tier0Declarative);
+        assert_eq!(
+            converted.manifest.execution_tier,
+            ExecutionTier::Tier0Declarative
+        );
         assert_eq!(converted.report.compatibility_score, 100);
         assert!(converted.manifest.shim_wrapper.is_none());
         assert!(converted.rvx_dir.join("rvx.manifest.json").is_file());
@@ -461,11 +464,17 @@ mod tests {
         let vsix = build_synthetic_vsix(&[
             ("extension/package.json", pkg),
             ("extension/dist/extension.js", js),
-            ("extension/node_modules/keytar/build/Release/keytar.node", b"ELF_FAKE"),
+            (
+                "extension/node_modules/keytar/build/Release/keytar.node",
+                b"ELF_FAKE",
+            ),
         ]);
 
         let converted = handler.convert_vsix_bytes(&vsix, true).expect("convert");
-        assert_eq!(converted.manifest.execution_tier, ExecutionTier::Tier3NodeRuntime);
+        assert_eq!(
+            converted.manifest.execution_tier,
+            ExecutionTier::Tier3NodeRuntime
+        );
         assert_eq!(converted.manifest.capabilities.native_replacements.len(), 1);
         assert!(converted
             .manifest

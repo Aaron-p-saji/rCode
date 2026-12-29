@@ -152,11 +152,17 @@ impl ExtensionRegistry for OpenVsxRegistry {
         // Try target-platform specific route first, then fall back to universal/latest.
         let candidates = match version {
             Some(ver) => vec![
-                format!("{}/{}/{}/{}/{}", self.base_url, namespace, name, target_platform, ver),
+                format!(
+                    "{}/{}/{}/{}/{}",
+                    self.base_url, namespace, name, target_platform, ver
+                ),
                 format!("{}/{}/{}/{}", self.base_url, namespace, name, ver),
             ],
             None => vec![
-                format!("{}/{}/{}/{}", self.base_url, namespace, name, target_platform),
+                format!(
+                    "{}/{}/{}/{}",
+                    self.base_url, namespace, name, target_platform
+                ),
                 format!("{}/{}/{}", self.base_url, namespace, name),
             ],
         };

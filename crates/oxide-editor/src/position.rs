@@ -19,7 +19,9 @@ impl EndOfLine {
 }
 
 /// 0-based line and 0-based **UTF-16 code unit** character offset (`vscode.Position` / LSP).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct Position {
     pub line: u32,
     pub character: u32,
