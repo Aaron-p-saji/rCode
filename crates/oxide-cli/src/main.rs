@@ -8,7 +8,10 @@ use clap::{Parser, Subcommand};
 use oxide_base::{CancellationToken, Uri};
 use oxide_ext_converter::{ConverterConfig, ExtensionHandler, PullRequest, DEFAULT_OPEN_VSX_URL};
 use oxide_platform::{SecretStorageService, StorageService, WorkspaceTrustState};
-use oxide_workbench::{bind_main_thread_rpc, FileWatcherService, OxideWorkbench, WatcherConfig};
+use oxide_workbench::{
+    bind_main_thread_rpc, start_remote_server, FileWatcherService, OxideWorkbench,
+    RemoteServerConfig, WatcherConfig,
+};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -52,6 +55,24 @@ enum Commands {
     Ext {
         #[command(subcommand)]
         action: ExtCommands,
+    },
+    /// Headless Remote SSH / WSL / Container Server (`oxide-rpc` over TCP)
+    Remote {
+        #[command(subcommand)]
+        action: RemoteCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RemoteCommands {
+    /// Start an authenticated headless Remote OxideCode RPC server
+    Serve {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:7843")]
+        bind: SocketAddr,
+        #[arg(long, env = "OXIDE_REMOTE_TOKEN", default_value = "oxide-dev-token")]
+        token: String,
     },
 }
 
@@ -319,6 +340,27 @@ async fn main() -> Result<()> {
             }
             ExtCommands::Serve { bind } => {
                 server::serve_handler_api(bind, handler, workbench).await?;
+            }
+        },
+        Commands::Remote { action } => match action {
+            RemoteCommands::Serve { path, bind, token } => {
+                let abs = std::fs::canonicalize(&path).unwrap_or(path);
+                workbench.open_workspace_folder(&abs);
+                let running = start_remote_server(
+                    RemoteServerConfig {
+                        bind_addr: bind,
+                        auth_token: token,
+                    },
+                    Arc::clone(&workbench.rpc_router),
+                )
+                .await?;
+                println!(
+                    "OxideCode Remote Server listening on {} | workspace={} (Ctrl+C to stop)",
+                    running.local_addr(),
+                    abs.display()
+                );
+                tokio::signal::ctrl_c().await?;
+                running.stop();
             }
         },
     }

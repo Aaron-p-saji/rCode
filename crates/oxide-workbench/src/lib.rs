@@ -2,6 +2,7 @@
 //! `oxide-workbench`: Pure-Rust Workbench state machine & subsystem coordinator
 //! mirroring `microsoft/vscode/src/vs/workbench` (ADR-0002).
 
+pub mod a11y;
 pub mod contrib;
 pub mod diagnostics;
 pub mod explorer;
@@ -15,6 +16,10 @@ pub mod themes;
 pub mod ui;
 pub mod workbench;
 
+pub use a11y::{
+    audit_workbench_accessibility, workbench_landmarks, AccessibilityAuditReport,
+    AccessibleLandmark, AriaRole,
+};
 pub use contrib::ai_mcp::{
     AiMcpRegistry, ChatParticipantRecord, ChatTurnRecord, LanguageModelInfo, LanguageModelToolDef,
     McpServerDefinition,
@@ -32,6 +37,10 @@ pub use contrib::lsp::{
 pub use contrib::notebook::{
     NotebookCell, NotebookCellKind, NotebookCellOutput, NotebookControllerRecord, NotebookDocument,
     NotebookError, NotebookService,
+};
+pub use contrib::remote::{
+    connect_remote_server, start_remote_server, RemoteError, RemoteServerConfig,
+    RunningRemoteServer,
 };
 pub use contrib::search::{
     ReplaceSummary, SearchError, SearchMatch, SearchQuery, SearchResponse, WorkspaceSearchService,
