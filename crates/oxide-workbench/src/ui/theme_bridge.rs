@@ -20,6 +20,8 @@ pub struct ResolvedUiPalette {
     pub activity_bar_inactive_fg: Color32,
     pub status_bar_bg: Color32,
     pub status_bar_fg: Color32,
+    pub remote_bg: Color32,
+    pub remote_fg: Color32,
     pub panel_bg: Color32,
     pub tab_active_bg: Color32,
     pub tab_inactive_bg: Color32,
@@ -27,16 +29,28 @@ pub struct ResolvedUiPalette {
     pub border: Color32,
     pub input_border: Color32,
     pub card_bg: Color32,
+    pub widget_bg: Color32,
+    pub quick_input_bg: Color32,
     pub accent: Color32,
     pub link_fg: Color32,
     pub button_bg: Color32,
     pub button_hover_bg: Color32,
     pub input_bg: Color32,
+    pub input_option_active_bg: Color32,
+    pub input_option_active_border: Color32,
     pub hover_bg: Color32,
     pub selection_bg: Color32,
     pub muted_fg: Color32,
     pub badge_bg: Color32,
     pub badge_fg: Color32,
+    pub line_number_fg: Color32,
+    pub line_number_active_fg: Color32,
+    pub find_match_bg: Color32,
+    pub gutter_added: Color32,
+    pub gutter_modified: Color32,
+    pub gutter_deleted: Color32,
+    pub settings_modified_indicator: Color32,
+    pub error_fg: Color32,
 }
 
 impl ResolvedUiPalette {
@@ -74,29 +88,67 @@ impl ResolvedUiPalette {
                 ),
                 status_bar_bg: get("statusBar.background", sidebar_bg),
                 status_bar_fg: get("statusBar.foreground", Color32::from_rgb(0x3B, 0x3B, 0x3B)),
+                remote_bg: get("statusBarItem.remoteBackground", accent),
+                remote_fg: get("statusBarItem.remoteForeground", Color32::WHITE),
                 panel_bg: get("panel.background", sidebar_bg),
                 tab_active_bg: get("tab.activeBackground", editor_bg),
                 tab_inactive_bg: get("tab.inactiveBackground", sidebar_bg),
                 tab_border: get("tab.border", border),
                 border,
                 input_border: get("input.border", Color32::from_rgb(0xCE, 0xCE, 0xCE)),
-                card_bg: Color32::from_rgb(0xF3, 0xF3, 0xF3),
+                card_bg: get(
+                    "welcomePage.tileBackground",
+                    Color32::from_rgb(0xF3, 0xF3, 0xF3),
+                ),
+                widget_bg: get("editorWidget.background", sidebar_bg),
+                quick_input_bg: get("quickInput.background", sidebar_bg),
                 accent,
-                link_fg: get("textLink.foreground", Color32::from_rgb(0x00, 0x6A, 0xB1)),
+                link_fg: get("textLink.foreground", Color32::from_rgb(0x00, 0x5F, 0xB8)),
                 button_bg: get("button.background", Color32::from_rgb(0x00, 0x5F, 0xB8)),
                 button_hover_bg: get(
                     "button.hoverBackground",
                     Color32::from_rgb(0x02, 0x58, 0xA8),
                 ),
                 input_bg: get("input.background", Color32::WHITE),
-                hover_bg: get("list.hoverBackground", Color32::from_rgb(0xE8, 0xE8, 0xE8)),
+                input_option_active_bg: get(
+                    "inputOption.activeBackground",
+                    Color32::from_rgb(0xBE, 0xD6, 0xED),
+                ),
+                input_option_active_border: get("inputOption.activeBorder", accent),
+                hover_bg: get("list.hoverBackground", Color32::from_rgb(0xF2, 0xF2, 0xF2)),
                 selection_bg: get(
                     "list.activeSelectionBackground",
-                    Color32::from_rgb(0xE4, 0xF0, 0xFA),
+                    Color32::from_rgb(0xE8, 0xE8, 0xE8),
                 ),
                 muted_fg: Color32::from_rgb(0x6E, 0x6E, 0x6E),
                 badge_bg: get("activityBarBadge.background", accent),
                 badge_fg: get("activityBarBadge.foreground", Color32::WHITE),
+                line_number_fg: get(
+                    "editorLineNumber.foreground",
+                    Color32::from_rgb(0x6E, 0x76, 0x81),
+                ),
+                line_number_active_fg: get(
+                    "editorLineNumber.activeForeground",
+                    Color32::from_rgb(0x17, 0x11, 0x84),
+                ),
+                find_match_bg: get(
+                    "editor.findMatchBackground",
+                    Color32::from_rgba_unmultiplied(0xEA, 0x5C, 0x00, 0x55),
+                ),
+                gutter_added: get(
+                    "editorGutter.addedBackground",
+                    Color32::from_rgb(0x2E, 0xA0, 0x43),
+                ),
+                gutter_modified: get("editorGutter.modifiedBackground", accent),
+                gutter_deleted: get(
+                    "editorGutter.deletedBackground",
+                    Color32::from_rgb(0xF8, 0x51, 0x49),
+                ),
+                settings_modified_indicator: get(
+                    "settings.modifiedItemIndicator",
+                    Color32::from_rgba_unmultiplied(0xBB, 0x80, 0x09, 0x88),
+                ),
+                error_fg: get("errorForeground", Color32::from_rgb(0xF8, 0x51, 0x49)),
             }
         } else {
             // Official `microsoft/vscode/extensions/theme-defaults/themes/dark_modern.json`
@@ -133,6 +185,8 @@ impl ResolvedUiPalette {
                 ),
                 status_bar_bg: get("statusBar.background", sidebar_bg),
                 status_bar_fg: get("statusBar.foreground", Color32::from_rgb(0xCC, 0xCC, 0xCC)),
+                remote_bg: get("statusBarItem.remoteBackground", accent),
+                remote_fg: get("statusBarItem.remoteForeground", Color32::WHITE),
                 panel_bg: get("panel.background", sidebar_bg),
                 tab_active_bg: get("tab.activeBackground", editor_bg),
                 tab_inactive_bg: get("tab.inactiveBackground", sidebar_bg),
@@ -140,14 +194,27 @@ impl ResolvedUiPalette {
                 border,
                 input_border: get("input.border", Color32::from_rgb(0x3C, 0x3C, 0x3C)),
                 card_bg,
+                widget_bg: get(
+                    "editorWidget.background",
+                    Color32::from_rgb(0x20, 0x20, 0x20),
+                ),
+                quick_input_bg: get("quickInput.background", card_bg),
                 accent,
-                link_fg: get("textLink.foreground", Color32::from_rgb(0x37, 0x94, 0xFF)),
+                link_fg: get("textLink.foreground", Color32::from_rgb(0x4D, 0xAA, 0xFC)),
                 button_bg: get("button.background", Color32::from_rgb(0x00, 0x78, 0xD4)),
                 button_hover_bg: get(
                     "button.hoverBackground",
                     Color32::from_rgb(0x02, 0x6E, 0xC1),
                 ),
-                input_bg: get("input.background", card_bg),
+                input_bg: get("input.background", Color32::from_rgb(0x31, 0x31, 0x31)),
+                input_option_active_bg: get(
+                    "inputOption.activeBackground",
+                    Color32::from_rgba_unmultiplied(0x24, 0x89, 0xDB, 0x82),
+                ),
+                input_option_active_border: get(
+                    "inputOption.activeBorder",
+                    Color32::from_rgb(0x24, 0x88, 0xDB),
+                ),
                 hover_bg: get("list.hoverBackground", Color32::from_rgb(0x2A, 0x2D, 0x2E)),
                 selection_bg: get(
                     "list.activeSelectionBackground",
@@ -156,6 +223,32 @@ impl ResolvedUiPalette {
                 muted_fg: Color32::from_rgb(0x9D, 0x9D, 0x9D),
                 badge_bg: get("activityBarBadge.background", accent),
                 badge_fg: get("activityBarBadge.foreground", Color32::WHITE),
+                line_number_fg: get(
+                    "editorLineNumber.foreground",
+                    Color32::from_rgb(0x6E, 0x76, 0x81),
+                ),
+                line_number_active_fg: get(
+                    "editorLineNumber.activeForeground",
+                    Color32::from_rgb(0xCC, 0xCC, 0xCC),
+                ),
+                find_match_bg: get(
+                    "editor.findMatchBackground",
+                    Color32::from_rgb(0x9E, 0x6A, 0x03),
+                ),
+                gutter_added: get(
+                    "editorGutter.addedBackground",
+                    Color32::from_rgb(0x2E, 0xA0, 0x43),
+                ),
+                gutter_modified: get("editorGutter.modifiedBackground", accent),
+                gutter_deleted: get(
+                    "editorGutter.deletedBackground",
+                    Color32::from_rgb(0xF8, 0x51, 0x49),
+                ),
+                settings_modified_indicator: get(
+                    "settings.modifiedItemIndicator",
+                    Color32::from_rgba_unmultiplied(0xBB, 0x80, 0x09, 0xAA),
+                ),
+                error_fg: get("errorForeground", Color32::from_rgb(0xF8, 0x51, 0x49)),
             }
         }
     }
@@ -251,14 +344,87 @@ pub fn build_highlighted_layout_job(
     tokenizer: Option<&TextMateTokenizer>,
     matcher: &ThemeScopeMatcher,
 ) -> LayoutJob {
+    build_highlighted_layout_job_with_find(
+        text,
+        wrap_width,
+        font_size,
+        palette,
+        tokenizer,
+        matcher,
+        &[],
+        None,
+    )
+}
+
+/// Builds a syntax-highlighted [`LayoutJob`] that also overlays VS Code `editor.findMatchBackground`
+/// highlights onto every active Find & Replace match span.
+#[allow(clippy::too_many_arguments)]
+pub fn build_highlighted_layout_job_with_find(
+    text: &str,
+    wrap_width: f32,
+    font_size: f32,
+    palette: &ResolvedUiPalette,
+    tokenizer: Option<&TextMateTokenizer>,
+    matcher: &ThemeScopeMatcher,
+    find_matches: &[crate::ui::find_widget::FindMatch],
+    active_find_index: Option<usize>,
+) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap_width;
     let font_id = FontId::monospace(font_size);
 
+    let append_with_find =
+        |job: &mut LayoutJob, slice: &str, slice_doc_start: usize, base_fmt: TextFormat| {
+            if find_matches.is_empty() || slice.is_empty() {
+                job.append(slice, 0.0, base_fmt);
+                return;
+            }
+            let slice_doc_end = slice_doc_start + slice.len();
+            let mut cursor = slice_doc_start;
+            let start_idx = find_matches.partition_point(|m| m.end <= slice_doc_start);
+            for (offset, m) in find_matches[start_idx..].iter().enumerate() {
+                if m.start >= slice_doc_end {
+                    break;
+                }
+                let match_idx = start_idx + offset;
+                let ov_start = m.start.max(cursor);
+                let ov_end = m.end.min(slice_doc_end);
+                if ov_start > cursor {
+                    let rel_s = cursor - slice_doc_start;
+                    let rel_e = ov_start - slice_doc_start;
+                    if slice.is_char_boundary(rel_s) && slice.is_char_boundary(rel_e) {
+                        job.append(&slice[rel_s..rel_e], 0.0, base_fmt.clone());
+                    }
+                }
+                if ov_end > ov_start {
+                    let rel_s = ov_start - slice_doc_start;
+                    let rel_e = ov_end - slice_doc_start;
+                    if slice.is_char_boundary(rel_s) && slice.is_char_boundary(rel_e) {
+                        let mut hi_fmt = base_fmt.clone();
+                        let is_current = active_find_index == Some(match_idx);
+                        hi_fmt.background = if is_current {
+                            palette.find_match_bg
+                        } else {
+                            palette.find_match_bg.gamma_multiply(0.55)
+                        };
+                        job.append(&slice[rel_s..rel_e], 0.0, hi_fmt);
+                    }
+                }
+                cursor = ov_end;
+            }
+            if cursor < slice_doc_end {
+                let rel_s = cursor - slice_doc_start;
+                if slice.is_char_boundary(rel_s) {
+                    job.append(&slice[rel_s..], 0.0, base_fmt);
+                }
+            }
+        };
+
     let Some(tok) = tokenizer else {
-        job.append(
+        append_with_find(
+            &mut job,
             text,
-            0.0,
+            0,
             TextFormat {
                 font_id,
                 color: palette.editor_fg,
@@ -270,15 +436,17 @@ pub fn build_highlighted_layout_job(
 
     let mut state = RuleStack::default();
     let lines: Vec<&str> = text.split('\n').collect();
+    let mut doc_offset = 0usize;
     for (idx, raw_line) in lines.iter().enumerate() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let (tokens, next_state) = tok.tokenize_line(idx as u32, line, &state);
         state = next_state;
 
         if tokens.spans.is_empty() {
-            job.append(
+            append_with_find(
+                &mut job,
                 line,
-                0.0,
+                doc_offset,
                 TextFormat {
                     font_id: font_id.clone(),
                     color: palette.editor_fg,
@@ -292,9 +460,10 @@ pub fn build_highlighted_layout_job(
                 let end_b = utf16_col_to_byte(line, span.end_col_utf16);
                 if span.start_col_utf16 > cursor_u16 {
                     let gap_s = utf16_col_to_byte(line, cursor_u16);
-                    job.append(
+                    append_with_find(
+                        &mut job,
                         &line[gap_s..start_b],
-                        0.0,
+                        doc_offset + gap_s,
                         TextFormat {
                             font_id: font_id.clone(),
                             color: palette.editor_fg,
@@ -309,9 +478,10 @@ pub fn build_highlighted_layout_job(
                     .and_then(parse_hex_color)
                     .unwrap_or_else(|| default_scope_color(&span.scopes, palette));
 
-                job.append(
+                append_with_find(
+                    &mut job,
                     &line[start_b..end_b],
-                    0.0,
+                    doc_offset + start_b,
                     TextFormat {
                         font_id: font_id.clone(),
                         color,
@@ -328,9 +498,10 @@ pub fn build_highlighted_layout_job(
             }
             let tail_b = utf16_col_to_byte(line, cursor_u16);
             if tail_b < line.len() {
-                job.append(
+                append_with_find(
+                    &mut job,
                     &line[tail_b..],
-                    0.0,
+                    doc_offset + tail_b,
                     TextFormat {
                         font_id: font_id.clone(),
                         color: palette.editor_fg,
@@ -340,6 +511,7 @@ pub fn build_highlighted_layout_job(
             }
         }
 
+        doc_offset += raw_line.len();
         if idx + 1 < lines.len() {
             job.append(
                 "\n",
@@ -350,6 +522,7 @@ pub fn build_highlighted_layout_job(
                     ..Default::default()
                 },
             );
+            doc_offset += 1;
         }
     }
 
@@ -406,6 +579,9 @@ mod tests {
         assert_eq!(p.status_bar_bg, Color32::from_rgb(0x18, 0x18, 0x18));
         assert_eq!(p.editor_bg, Color32::from_rgb(0x1F, 0x1F, 0x1F));
         assert_eq!(p.border, Color32::from_rgb(0x2B, 0x2B, 0x2B));
+        assert_eq!(p.remote_bg, Color32::from_rgb(0x00, 0x78, 0xD4));
+        assert_eq!(p.gutter_added, Color32::from_rgb(0x2E, 0xA0, 0x43));
+        assert_eq!(p.find_match_bg, Color32::from_rgb(0x9E, 0x6A, 0x03));
 
         // Third-party theme that only sets editor.background derives harmonious darker chrome
         let custom = ColorTheme {
