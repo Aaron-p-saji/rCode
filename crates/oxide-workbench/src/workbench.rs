@@ -1,10 +1,11 @@
 //! Top-level [`OxideWorkbench`] coordinator wiring Platform, Editor, RPC, Converter, and Host.
 
 use crate::{
-    ColorTheme, CommentThreadStore, DebugManager, DiagnosticStore, ExplorerTreeModel,
-    GitScmService, LanguageFeatureRegistry, LspManager, NotificationCenter, OutputChannelStore,
-    PtyHostService, QuickPickModel, ScmProviderStore, StatusBarStore, TaskService,
-    TestControllerStore, ThemeRegistry, WorkbenchLayout,
+    AiMcpRegistry, ColorTheme, CommentThreadStore, DebugManager, DiagnosticStore,
+    ExplorerTreeModel, GitScmService, LanguageFeatureRegistry, LspManager, NotebookService,
+    NotificationCenter, OutputChannelStore, PtyHostService, QuickPickModel, ScmProviderStore,
+    StatusBarStore, TaskService, TestControllerStore, ThemeRegistry, WebviewPanelStore,
+    WorkbenchLayout,
 };
 use oxide_base::Uri;
 use oxide_editor::{
@@ -75,6 +76,9 @@ pub struct OxideWorkbench {
     pub scm_providers: RwLock<ScmProviderStore>,
     pub testing: RwLock<TestControllerStore>,
     pub comments: RwLock<CommentThreadStore>,
+    pub webviews: RwLock<WebviewPanelStore>,
+    pub notebooks: RwLock<NotebookService>,
+    pub ai_mcp: RwLock<AiMcpRegistry>,
     models: RwLock<HashMap<Uri, TextModel>>,
 }
 
@@ -162,6 +166,9 @@ impl OxideWorkbench {
             scm_providers: RwLock::new(ScmProviderStore::default()),
             testing: RwLock::new(TestControllerStore::default()),
             comments: RwLock::new(CommentThreadStore::default()),
+            webviews: RwLock::new(WebviewPanelStore::default()),
+            notebooks: RwLock::new(NotebookService::default()),
+            ai_mcp: RwLock::new(AiMcpRegistry::default()),
             models: RwLock::new(HashMap::new()),
         }
     }

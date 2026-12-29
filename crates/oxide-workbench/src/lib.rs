@@ -15,6 +15,10 @@ pub mod themes;
 pub mod ui;
 pub mod workbench;
 
+pub use contrib::ai_mcp::{
+    AiMcpRegistry, ChatParticipantRecord, ChatTurnRecord, LanguageModelInfo, LanguageModelToolDef,
+    McpServerDefinition,
+};
 pub use contrib::dap::{
     read_dap_message, write_dap_message, DapClient, DapError, DebugAdapterSpec, DebugManager,
     DebugSessionSnapshot, DebugSessionStatus, DebugThread, DebugVariable, LaunchConfiguration,
@@ -24,6 +28,10 @@ pub use contrib::git::{GitChangeEntry, GitError, GitFileStatus, GitRepoStatus, G
 pub use contrib::lsp::{
     read_lsp_message, write_lsp_message, LspClient, LspCompletionItem, LspError, LspHover,
     LspLocation, LspManager, LspServerSpec,
+};
+pub use contrib::notebook::{
+    NotebookCell, NotebookCellKind, NotebookCellOutput, NotebookControllerRecord, NotebookDocument,
+    NotebookError, NotebookService,
 };
 pub use contrib::search::{
     ReplaceSummary, SearchError, SearchMatch, SearchQuery, SearchResponse, WorkspaceSearchService,
@@ -38,6 +46,11 @@ pub use contrib::testing::{
 };
 pub use contrib::watcher::{
     FileWatcherService, WatchEvent, WatchEventKind, WatcherConfig, WatcherError,
+};
+pub use contrib::webview::{
+    build_vscode_theme_css, CustomEditorRegistration, WebviewPanelOptions, WebviewPanelRecord,
+    WebviewPanelStore, WebviewResourcePolicy, WebviewSecurityError, ACQUIRE_VSCODE_API_JS,
+    WEBVIEW_RESOURCE_SCHEME,
 };
 pub use diagnostics::{DiagnosticStore, WorkspaceDiagnostic};
 pub use explorer::{ExplorerNode, ExplorerTreeModel};

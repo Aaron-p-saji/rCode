@@ -38,7 +38,7 @@
 | `src/vs/platform/files/node/watcher/` | Debounced workspace `FileWatcherService` (`notify`) | `oxide-workbench::contrib::watcher` | Phase 2 | **Implemented (Phase 2)** |
 | `src/vs/workbench/contrib/debug/` | Native DAP 1.65 `DapClient` + `DebugManager`, Breakpoints, Call Stack, Variables, Run & Debug UI & Debug Console | `oxide-workbench::contrib::dap` | Phase 4 | **Implemented (Phase 4)** |
 | `src/vs/workbench/contrib/{tasks,testing,comments,scm}/` | Native `TaskService`, `ScmProviderStore`, `TestControllerStore`, `CommentThreadStore` & `MainThread*` RPC | `oxide-workbench::contrib::{tasks,testing}` | Phase 4 | **Implemented (Phase 4)** |
-| `src/vs/workbench/contrib/webview/` & `notebook/` | `wry` WebView host, Custom Editors, Notebooks | `oxide-webview` / `oxide-workbench` | Phase 5 | Planned |
+| `src/vs/workbench/contrib/webview/` & `notebook/` | Tier 5 WebView CSP/`localResourceRoots` sandbox, `--vscode-*` CSS bridge, `acquireVsCodeApi()`, Custom Editors, `.ipynb` Notebooks & AI/MCP (`lm`, `chat`, `mcp`) | `oxide-workbench::contrib::{webview,notebook,ai_mcp}` | Phase 5 | **Implemented (Phase 5)** |
 | `src/vs/server/` | Remote SSH / Container headless server | `oxide-server` | Phase 6 | Planned |
 
 ---

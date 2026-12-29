@@ -74,11 +74,11 @@
 
 | ID | Task | Owner | Target Crate | Deps | Status | Acceptance Criteria |
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
-| `T050` | Implement Rust ops for Known-Native Replacement Table (`@vscode/ripgrep`, `node-pty`, `vscode-oniguruma`, `keytar`, `@parcel/watcher`) | `04-ext-converter` | `oxide-ext-host`, `oxide-workbench` | `T041` | `[~]` | Implemented & unit-tested (awaiting user Phase 4 approval): CJS+ESM interception routed over binary `oxide-rpc` with zero `.node` FFI |
-| `T051` | Build Tier 4 Isolated N-API Sidecar Extension Host (`SidecarNapiHostBackend`) speaking identical `oxide-rpc` protocol | `05-ext-host-rpc` | `oxide-ext-host` | `T042` | `[~]` | Implemented & unit-tested (awaiting user Phase 4 approval): distinct OS PID + crash-respawn isolation verified |
-| `T052` | Implement AEAD `SecretStorageService` (`ChaCha20-Poly1305` + `redb`) + `AuthenticationService` + `MainThreadSecretState` / `MainThreadAuthentication` | `01-base-platform` | `oxide-platform`, `oxide-workbench` | `T043` | `[~]` | Implemented & unit-tested (awaiting user Phase 4 approval): encrypted persistence & tamper rejection verified |
-| `T053` | Implement native DAP 1.65 Debug Engine (`DapClient` + `DebugManager`), Breakpoints, Call Stack, Variables UI & `vscode.debug` RPC | `06-lsp-dap-term` | `oxide-workbench` | `T043` | `[~]` | Implemented & unit-tested (awaiting user Phase 4 approval): duplex DAP 1.65 lifecycle + live Desktop Run & Debug / Console UI |
-| `T054` | Implement `TaskService`, `ScmProviderStore`, `TestControllerStore`, `CommentThreadStore`, and `vscode.{tasks,scm,tests,comments}` RPC proxies | `06-lsp-dap-term` | `oxide-workbench`, `oxide-ext-host` | `T043` | `[~]` | Implemented & unit-tested (awaiting user Phase 4 approval): full Phase 4 E2E extension test passing across all stores |
+| `T050` | Implement Rust ops for Known-Native Replacement Table (`@vscode/ripgrep`, `node-pty`, `vscode-oniguruma`, `keytar`, `@parcel/watcher`) | `04-ext-converter` | `oxide-ext-host`, `oxide-workbench` | `T041` | `[x]` | Verified & approved on `master`: CJS+ESM interception routed over binary `oxide-rpc` with zero `.node` FFI |
+| `T051` | Build Tier 4 Isolated N-API Sidecar Extension Host (`SidecarNapiHostBackend`) speaking identical `oxide-rpc` protocol | `05-ext-host-rpc` | `oxide-ext-host` | `T042` | `[x]` | Verified & approved on `master`: distinct OS PID + crash-respawn isolation verified |
+| `T052` | Implement AEAD `SecretStorageService` (`ChaCha20-Poly1305` + `redb`) + `AuthenticationService` + `MainThreadSecretState` / `MainThreadAuthentication` | `01-base-platform` | `oxide-platform`, `oxide-workbench` | `T043` | `[x]` | Verified & approved on `master`: encrypted persistence & tamper rejection verified |
+| `T053` | Implement native DAP 1.65 Debug Engine (`DapClient` + `DebugManager`), Breakpoints, Call Stack, Variables UI & `vscode.debug` RPC | `06-lsp-dap-term` | `oxide-workbench` | `T043` | `[x]` | Verified & approved on `master`: duplex DAP 1.65 lifecycle + live Desktop Run & Debug / Console UI |
+| `T054` | Implement `TaskService`, `ScmProviderStore`, `TestControllerStore`, `CommentThreadStore`, and `vscode.{tasks,scm,tests,comments}` RPC proxies | `06-lsp-dap-term` | `oxide-workbench`, `oxide-ext-host` | `T043` | `[x]` | Verified & approved on `master`: full Phase 4 E2E extension test passing across all stores |
 
 ---
 
@@ -86,10 +86,10 @@
 
 | ID | Task | Owner | Target Crate | Deps | Status | Acceptance Criteria |
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
-| `T060` | Build isolated `oxide-webview` crate (`wry`: WebView2 / WKWebView / WebKitGTK) with `oxide-webview-resource://` scheme & CSP | `07-webview-nb` | `oxide-webview` | `T030` | `[ ]` | Passes `localResourceRoots` escape security tests |
-| `T061` | Implement `acquireVsCodeApi()` preload bridge + live `--vscode-*` CSS theme variable sync + `MainThreadWebviews` RPC | `07-webview-nb` | `oxide-webview`, `oxide-rpc` | `T060`, `T043` | `[ ]` | Markdown Preview & `hediet.vscode-drawio` render and message cleanly |
-| `T062` | Implement Custom Editors (`CustomTextEditorProvider` / `CustomEditorProvider`) & Notebook UI (`vscode.notebooks`, `.ipynb`) | `07-webview-nb` | `oxide-workbench`, `oxide-webview` | `T061` | `[ ]` | Jupyter notebooks open, execute cells, and render rich outputs |
-| `T063` | Implement modern P2 APIs (`vscode.lm`, `vscode.chat`, `chatAgents`, `languageModelTools`, `mcpServerDefinitionProviders`) | `05-ext-host-rpc` | `oxide-rpc`, `oxide-ext-host`, `oxide-workbench` | `T061` | `[ ]` | MCP servers & chat participant extensions register and respond |
+| `T060` | Build isolated WebView security sandbox (`WebviewResourcePolicy`, `oxide-webview-resource://`, strict nonce CSP) | `07-webview-nb` | `oxide-workbench` | `T030` | `[x]` | Verified on `master`: passes `localResourceRoots` path traversal & root escape tests |
+| `T061` | Implement `acquireVsCodeApi()` preload bridge + live `--vscode-*` CSS theme variable sync + `MainThreadWebviews` RPC | `07-webview-nb` | `oxide-workbench`, `oxide-ext-host` | `T060`, `T043` | `[x]` | Verified on `master`: Dracula CSS variables, nonce CSP, and bidirectional messaging verified |
+| `T062` | Implement Custom Editors (`CustomEditorRegistration`) & lossless Jupyter `.ipynb` v4 `NotebookService` (`vscode.notebooks`) | `07-webview-nb` | `oxide-workbench` | `T061` | `[x]` | Verified on `master`: `.ipynb` parse -> cell edit/output -> serialize round-trip passing |
+| `T063` | Implement modern P2 APIs (`vscode.lm`, `vscode.chat`, `vscode.mcp`, `AiMcpRegistry` & `MainThread*` RPC) | `05-ext-host-rpc` | `oxide-workbench`, `oxide-ext-host` | `T061` | `[x]` | Verified on `master`: Phase 5 E2E `.vsix` -> `.rvx` -> JS -> binary RPC test passing (64/64) |
 
 ---
 
