@@ -46,6 +46,16 @@ const MAIN_CTX = {
   MainThreadTreeViews: 12,
   MainThreadFileSystem: 13,
   MainThreadWorkspace: 14,
+  MainThreadTerminalService: 15,
+  MainThreadDebugService: 16,
+  MainThreadScm: 17,
+  MainThreadWebviews: 18,
+  MainThreadSecretState: 19,
+  MainThreadAuthentication: 20,
+  MainThreadTask: 25,
+  MainThreadTesting: 26,
+  MainThreadComments: 27,
+  MainThreadNativeOps: 28,
 };
 
 const EXT_CTX = {
@@ -56,6 +66,13 @@ const EXT_CTX = {
   ExtHostDocuments: 105,
   ExtHostLanguageFeatures: 106,
   ExtHostWorkspace: 110,
+  ExtHostTerminalService: 111,
+  ExtHostDebugService: 112,
+  ExtHostSecretState: 114,
+  ExtHostAuthentication: 115,
+  ExtHostTask: 116,
+  ExtHostScm: 117,
+  ExtHostTesting: 118,
 };
 
 // --- 13-byte big-endian oxide-rpc wire client/server ---
@@ -1081,14 +1098,396 @@ const vscodeApi = {
       return String(message).replace(/\{(\d+)\}/g, (_, i) => (args[Number(i)] !== undefined ? String(args[Number(i)]) : `{${i}}`));
     },
   },
+
+  // --- Phase 4 P1 Classes & Enums ---
+  SourceBreakpoint: class SourceBreakpoint {
+    constructor(location, enabled = true, condition, hitCondition, logMessage) {
+      this.id = `bp.${nextHandle++}`;
+      this.location = location;
+      this.enabled = enabled;
+      this.condition = condition;
+      this.hitCondition = hitCondition;
+      this.logMessage = logMessage;
+    }
+  },
+  FunctionBreakpoint: class FunctionBreakpoint {
+    constructor(functionName, enabled = true, condition, hitCondition, logMessage) {
+      this.id = `fbp.${nextHandle++}`;
+      this.functionName = functionName;
+      this.enabled = enabled;
+      this.condition = condition;
+      this.hitCondition = hitCondition;
+      this.logMessage = logMessage;
+    }
+  },
+  TaskScope: { Global: 1, Workspace: 2 },
+  TaskGroup: { Clean: { id: 'clean' }, Build: { id: 'build' }, Rebuild: { id: 'rebuild' }, Test: { id: 'test' } },
+  ShellExecution: class ShellExecution {
+    constructor(commandLine, options) {
+      this.commandLine = commandLine;
+      this.options = options || {};
+    }
+  },
+  ProcessExecution: class ProcessExecution {
+    constructor(processPath, args, options) {
+      this.process = processPath;
+      this.args = Array.isArray(args) ? args : [];
+      this.options = options || {};
+    }
+  },
+  Task: class Task {
+    constructor(definition, scope, name, source, execution, problemMatchers) {
+      this.definition = definition;
+      this.scope = scope;
+      this.name = name;
+      this.source = source;
+      this.execution = execution;
+      this.problemMatchers = problemMatchers || [];
+    }
+  },
+  TestRunProfileKind: { Run: 1, Debug: 2, Coverage: 3 },
+  TestMessage: class TestMessage {
+    constructor(message) { this.message = message; }
+    static diff(message, expected, actual) {
+      const m = new vscodeApi.TestMessage(message);
+      m.expectedOutput = expected;
+      m.actualOutput = actual;
+      return m;
+    }
+  },
+  CommentMode: { Editing: 0, Preview: 1 },
+  CommentThreadCollapsibleState: { Collapsed: 0, Expanded: 1 },
+
+  // --- Phase 4 P1 Namespaces ---
+  authentication: {
+    onDidChangeSessions: new EventEmitter().event,
+    async getSession(providerId, scopes, options = {}) {
+      return await callMain(MAIN_CTX.MainThreadAuthentication, '$getSession', [
+        String(providerId),
+        Array.isArray(scopes) ? scopes : [],
+        options,
+      ]);
+    },
+    registerAuthenticationProvider(id, label, provider, options = {}) {
+      callMain(MAIN_CTX.MainThreadAuthentication, '$registerAuthenticationProvider', [
+        String(id),
+        String(label),
+        !!options.supportsMultipleAccounts,
+      ]).catch(() => {});
+      return new Disposable(() => {
+        callMain(MAIN_CTX.MainThreadAuthentication, '$unregisterAuthenticationProvider', [String(id)]).catch(() => {});
+      });
+    },
+  },
+
+  debug: {
+    activeDebugSession: undefined,
+    breakpoints: [],
+    onDidChangeActiveDebugSession: new EventEmitter().event,
+    onDidStartDebugSession: new EventEmitter().event,
+    onDidTerminateDebugSession: new EventEmitter().event,
+    onDidChangeBreakpoints: new EventEmitter().event,
+    async startDebugging(folder, nameOrConfig) {
+      const cfg = typeof nameOrConfig === 'string' ? { name: nameOrConfig } : (nameOrConfig || {});
+      return await callMain(MAIN_CTX.MainThreadDebugService, '$startDebugging', [
+        folder ? folder.uri.toString() : null,
+        cfg,
+      ]);
+    },
+    async stopDebugging(session) {
+      return await callMain(MAIN_CTX.MainThreadDebugService, '$stopDebugging', [session ? session.id : null]);
+    },
+    addBreakpoints(bps) {
+      const list = Array.isArray(bps) ? bps : [];
+      vscodeApi.debug.breakpoints.push(...list);
+      const serialized = list.map((b) => ({
+        id: b.id || `bp.${nextHandle++}`,
+        uri: b.location && b.location.uri ? b.location.uri.toString() : null,
+        line: b.location && b.location.range ? b.location.range.start.line : 0,
+        enabled: b.enabled !== false,
+        condition: b.condition || null,
+      }));
+      callMain(MAIN_CTX.MainThreadDebugService, '$addBreakpoints', [serialized]).catch(() => {});
+    },
+    removeBreakpoints(bps) {
+      const ids = new Set((Array.isArray(bps) ? bps : []).map((b) => b.id));
+      vscodeApi.debug.breakpoints = vscodeApi.debug.breakpoints.filter((b) => !ids.has(b.id));
+      callMain(MAIN_CTX.MainThreadDebugService, '$removeBreakpoints', [Array.from(ids)]).catch(() => {});
+    },
+    registerDebugAdapterDescriptorFactory(debugType, _factory) {
+      callMain(MAIN_CTX.MainThreadDebugService, '$registerDebugType', [String(debugType)]).catch(() => {});
+      return new Disposable(() => {});
+    },
+    registerDebugConfigurationProvider(debugType, _provider) {
+      callMain(MAIN_CTX.MainThreadDebugService, '$registerDebugType', [String(debugType)]).catch(() => {});
+      return new Disposable(() => {});
+    },
+  },
+
+  tasks: {
+    onDidStartTask: new EventEmitter().event,
+    onDidEndTask: new EventEmitter().event,
+    registerTaskProvider(type, provider) {
+      const handle = nextHandle++;
+      callMain(MAIN_CTX.MainThreadTask, '$registerTaskProvider', [handle, String(type)]).catch(() => {});
+      return new Disposable(() => {
+        callMain(MAIN_CTX.MainThreadTask, '$unregisterTaskProvider', [handle]).catch(() => {});
+      });
+    },
+    async executeTask(task) {
+      const cmd = task && task.execution
+        ? (task.execution.commandLine || [task.execution.process, ...(task.execution.args || [])].join(' '))
+        : '';
+      const execId = await callMain(MAIN_CTX.MainThreadTask, '$executeTask', [{
+        name: (task && task.name) || 'Extension Task',
+        source: (task && task.source) || 'extension',
+        taskType: (task && task.definition && task.definition.type) || 'shell',
+        command: cmd,
+      }]);
+      return { task, terminate() { callMain(MAIN_CTX.MainThreadTask, '$terminateTask', [execId]).catch(() => {}); } };
+    },
+    async fetchTasks(filter = {}) {
+      return await callMain(MAIN_CTX.MainThreadTask, '$fetchTasks', [filter]).catch(() => []);
+    },
+  },
+
+  scm: {
+    createSourceControl(id, label, rootUri) {
+      const scId = String(id);
+      callMain(MAIN_CTX.MainThreadScm, '$registerSourceControl', [
+        scId,
+        String(label),
+        rootUri ? rootUri.toString() : null,
+      ]).catch(() => {});
+      return {
+        id: scId,
+        label: String(label),
+        rootUri,
+        inputBox: { value: '', placeholder: '' },
+        createResourceGroup(groupId, groupLabel) {
+          let _states = [];
+          callMain(MAIN_CTX.MainThreadScm, '$registerResourceGroup', [scId, String(groupId), String(groupLabel)]).catch(() => {});
+          return {
+            id: String(groupId),
+            label: String(groupLabel),
+            get resourceStates() { return _states; },
+            set resourceStates(v) {
+              _states = Array.isArray(v) ? v : [];
+              const mapped = _states.map((s) => ({
+                uri: s.resourceUri ? s.resourceUri.toString() : '',
+                decorations: s.decorations || null,
+              }));
+              callMain(MAIN_CTX.MainThreadScm, '$updateResourceStates', [scId, String(groupId), mapped]).catch(() => {});
+            },
+            dispose() {},
+          };
+        },
+        dispose() {
+          callMain(MAIN_CTX.MainThreadScm, '$unregisterSourceControl', [scId]).catch(() => {});
+        },
+      };
+    },
+  },
+
+  tests: {
+    createTestController(id, label) {
+      const ctrlId = String(id);
+      const itemsMap = new Map();
+      callMain(MAIN_CTX.MainThreadTesting, '$registerTestController', [ctrlId, String(label)]).catch(() => {});
+      const syncItems = () => {
+        const list = Array.from(itemsMap.values()).map((it) => ({
+          id: it.id,
+          label: it.label,
+          uri: it.uri ? it.uri.toString() : null,
+        }));
+        callMain(MAIN_CTX.MainThreadTesting, '$syncTestItems', [ctrlId, list]).catch(() => {});
+      };
+      return {
+        id: ctrlId,
+        label: String(label),
+        items: {
+          add(item) { itemsMap.set(item.id, item); syncItems(); },
+          delete(itemId) { itemsMap.delete(itemId); syncItems(); },
+          get(itemId) { return itemsMap.get(itemId); },
+          replace(list) { itemsMap.clear(); for (const it of list) itemsMap.set(it.id, it); syncItems(); },
+          forEach(cb) { itemsMap.forEach(cb); },
+          get size() { return itemsMap.size; },
+        },
+        createTestItem(itemId, itemLabel, uri) {
+          return { id: String(itemId), label: String(itemLabel), uri, children: { add() {}, delete() {} } };
+        },
+        createRunProfile(profileLabel, kind, runHandler) {
+          return { label: profileLabel, kind, runHandler, dispose() {} };
+        },
+        createTestRun(request) {
+          return {
+            name: (request && request.name) || ctrlId,
+            enqueued(item) { callMain(MAIN_CTX.MainThreadTesting, '$reportTestState', [ctrlId, item.id, 'running', null]).catch(() => {}); },
+            started(item) { callMain(MAIN_CTX.MainThreadTesting, '$reportTestState', [ctrlId, item.id, 'running', null]).catch(() => {}); },
+            passed(item) { callMain(MAIN_CTX.MainThreadTesting, '$reportTestState', [ctrlId, item.id, 'passed', null]).catch(() => {}); },
+            failed(item, msg) {
+              const txt = msg && msg.message ? String(msg.message) : String(msg || 'failed');
+              callMain(MAIN_CTX.MainThreadTesting, '$reportTestState', [ctrlId, item.id, 'failed', txt]).catch(() => {});
+            },
+            skipped(item) { callMain(MAIN_CTX.MainThreadTesting, '$reportTestState', [ctrlId, item.id, 'skipped', null]).catch(() => {}); },
+            end() {},
+          };
+        },
+        dispose() {
+          callMain(MAIN_CTX.MainThreadTesting, '$unregisterTestController', [ctrlId]).catch(() => {});
+        },
+      };
+    },
+  },
+
+  comments: {
+    createCommentController(id, label) {
+      const ctrlId = String(id);
+      callMain(MAIN_CTX.MainThreadComments, '$registerCommentController', [ctrlId, String(label)]).catch(() => {});
+      return {
+        id: ctrlId,
+        label: String(label),
+        createCommentThread(uri, range, comments) {
+          const threadId = `ct.${nextHandle++}`;
+          const mapped = (Array.isArray(comments) ? comments : []).map((c) => ({
+            author: (c.author && c.author.name) || 'Extension',
+            body: typeof c.body === 'string' ? c.body : (c.body && c.body.value) || '',
+          }));
+          callMain(MAIN_CTX.MainThreadComments, '$createCommentThread', [
+            ctrlId,
+            threadId,
+            uri ? uri.toString() : '',
+            range ? range.start.line : 0,
+            mapped,
+          ]).catch(() => {});
+          return {
+            uri,
+            range,
+            comments,
+            collapsibleState: 1,
+            dispose() {
+              callMain(MAIN_CTX.MainThreadComments, '$disposeCommentThread', [threadId]).catch(() => {});
+            },
+          };
+        },
+        dispose() {},
+      };
+    },
+  },
 };
 
-// Intercept `require('vscode')` (CommonJS) AND `import ... from 'vscode'` (ESM, e.g. Prettier 12+).
+// --- T050: Known-Native Replacement Table routed directly to pure-Rust OxideCode ops ---
+const nativeKeytar = {
+  getPassword: (service, account) =>
+    callMain(MAIN_CTX.MainThreadSecretState, '$getPassword', [String(service), String(account)]),
+  setPassword: (service, account, password) =>
+    callMain(MAIN_CTX.MainThreadSecretState, '$setPassword', [String(service), String(account), String(password)]),
+  deletePassword: (service, account) =>
+    callMain(MAIN_CTX.MainThreadSecretState, '$deletePassword', [String(service), String(account)]),
+  findCredentials: (service) =>
+    callMain(MAIN_CTX.MainThreadSecretState, '$findCredentials', [String(service)]),
+};
+
+const nativeRipgrep = {
+  rgPath: 'oxide-native-ripgrep',
+  search: (root, pattern, opts = {}) =>
+    callMain(MAIN_CTX.MainThreadNativeOps, '$ripgrepSearch', [String(root), String(pattern), opts]),
+};
+
+const nativeNodePty = {
+  spawn(file, args = [], options = {}) {
+    const dataEmitter = new EventEmitter();
+    const exitEmitter = new EventEmitter();
+    const idPromise = callMain(MAIN_CTX.MainThreadNativeOps, '$ptySpawn', [
+      String(file || ''),
+      Array.isArray(args) ? args : [],
+      options || {},
+    ]).catch(() => 0);
+    return {
+      pid: process.pid,
+      cols: (options && options.cols) || 80,
+      rows: (options && options.rows) || 24,
+      onData: dataEmitter.event,
+      onExit: exitEmitter.event,
+      write(data) {
+        idPromise.then((id) => callMain(MAIN_CTX.MainThreadNativeOps, '$ptyWrite', [id, String(data)]).catch(() => {}));
+      },
+      resize(cols, rows) {
+        this.cols = cols;
+        this.rows = rows;
+        idPromise.then((id) => callMain(MAIN_CTX.MainThreadNativeOps, '$ptyResize', [id, rows, cols]).catch(() => {}));
+      },
+      kill() {
+        idPromise.then((id) => callMain(MAIN_CTX.MainThreadNativeOps, '$ptyKill', [id]).catch(() => {}));
+      },
+      snapshot: () => idPromise.then((id) => callMain(MAIN_CTX.MainThreadNativeOps, '$ptySnapshot', [id])),
+    };
+  },
+};
+
+const nativeOniguruma = {
+  loadWASM: async () => undefined,
+  OnigString: class OnigString {
+    constructor(content) { this.content = String(content); }
+    dispose() {}
+  },
+  OnigScanner: class OnigScanner {
+    constructor(patterns) {
+      this._regexes = (Array.isArray(patterns) ? patterns : []).map((p) => {
+        try { return new RegExp(String(p), 'gd'); } catch (_) { return new RegExp(String(p), 'g'); }
+      });
+    }
+    findNextMatchSync(strOrOnig, startPosition = 0) {
+      const text = typeof strOrOnig === 'string' ? strOrOnig : (strOrOnig && strOrOnig.content) || '';
+      let best = null;
+      for (let idx = 0; idx < this._regexes.length; idx++) {
+        const re = this._regexes[idx];
+        re.lastIndex = startPosition;
+        const m = re.exec(text);
+        if (!m) continue;
+        if (!best || m.index < best.start) {
+          const indices = m.indices
+            ? m.indices.map((pair, i) => ({ index: i, start: pair ? pair[0] : -1, end: pair ? pair[1] : -1, length: pair ? pair[1] - pair[0] : 0 }))
+            : [{ index: 0, start: m.index, end: m.index + m[0].length, length: m[0].length }];
+          best = { index: idx, start: m.index, captureIndices: indices };
+        }
+      }
+      return best ? { index: best.index, captureIndices: best.captureIndices } : null;
+    }
+    dispose() {}
+  },
+};
+
+const nativeParcelWatcher = {
+  async subscribe(dir, _cb, opts = {}) {
+    const id = await callMain(MAIN_CTX.MainThreadNativeOps, '$watcherSubscribe', [String(dir), opts]).catch(() => 0);
+    return {
+      async unsubscribe() {
+        await callMain(MAIN_CTX.MainThreadNativeOps, '$watcherUnsubscribe', [id]).catch(() => {});
+      },
+    };
+  },
+};
+
+const NATIVE_REPLACEMENTS = {
+  'keytar': nativeKeytar,
+  '@vscode/ripgrep': nativeRipgrep,
+  'vscode-ripgrep': nativeRipgrep,
+  'node-pty': nativeNodePty,
+  'vscode-oniguruma': nativeOniguruma,
+  '@parcel/watcher': nativeParcelWatcher,
+};
+
+// Intercept `require('vscode')` & Known-Native Replacements (CJS + ESM).
 globalThis.__OXIDE_VSCODE_API__ = vscodeApi;
+globalThis.__OXIDE_NATIVE_REPLACEMENTS__ = NATIVE_REPLACEMENTS;
 const origLoad = Module._load;
 Module._load = function oxidePatchedLoad(request, parent, isMain) {
   if (request === 'vscode') {
     return vscodeApi;
+  }
+  if (Object.prototype.hasOwnProperty.call(NATIVE_REPLACEMENTS, request)) {
+    return NATIVE_REPLACEMENTS[request];
   }
   return origLoad.apply(this, arguments);
 };
@@ -1100,17 +1499,35 @@ const vscodeEsmSource =
     .join('\n') +
   '\n';
 
+function buildNativeEsmSource(pkg) {
+  const obj = NATIVE_REPLACEMENTS[pkg];
+  return (
+    `const __m = globalThis.__OXIDE_NATIVE_REPLACEMENTS__[${JSON.stringify(pkg)}];\nexport default __m;\n` +
+    Object.keys(obj)
+      .map((k) => `export const ${k} = __m[${JSON.stringify(k)}];`)
+      .join('\n') +
+    '\n'
+  );
+}
+
 if (typeof Module.registerHooks === 'function') {
   Module.registerHooks({
     resolve(specifier, context, nextResolve) {
       if (specifier === 'vscode') {
         return { url: 'oxide-builtin:vscode', shortCircuit: true };
       }
+      if (Object.prototype.hasOwnProperty.call(NATIVE_REPLACEMENTS, specifier)) {
+        return { url: `oxide-native:${encodeURIComponent(specifier)}`, shortCircuit: true };
+      }
       return nextResolve(specifier, context);
     },
     load(url, context, nextLoad) {
       if (url === 'oxide-builtin:vscode') {
         return { format: 'module', source: vscodeEsmSource, shortCircuit: true };
+      }
+      if (url.startsWith('oxide-native:')) {
+        const pkg = decodeURIComponent(url.slice('oxide-native:'.length));
+        return { format: 'module', source: buildNativeEsmSource(pkg), shortCircuit: true };
       }
       return nextLoad(url, context);
     },
@@ -1197,9 +1614,23 @@ extHandlers.set(EXT_CTX.ExtHostExtensionService, async (method, args) => {
       extensionMode: 1,
       secrets: {
         onDidChange: secretEmitter.event,
-        get: async (k) => secretStore.get(k),
-        store: async (k, v) => { secretStore.set(k, v); secretEmitter.fire({ key: k }); },
-        delete: async (k) => { secretStore.delete(k); secretEmitter.fire({ key: k }); },
+        get: async (k) => {
+          try {
+            const remote = await callMain(MAIN_CTX.MainThreadSecretState, '$getPassword', [extId, String(k)]);
+            if (remote !== null && remote !== undefined) return String(remote);
+          } catch (_) {}
+          return secretStore.get(k);
+        },
+        store: async (k, v) => {
+          secretStore.set(k, String(v));
+          await callMain(MAIN_CTX.MainThreadSecretState, '$setPassword', [extId, String(k), String(v)]).catch(() => {});
+          secretEmitter.fire({ key: k });
+        },
+        delete: async (k) => {
+          secretStore.delete(k);
+          await callMain(MAIN_CTX.MainThreadSecretState, '$deletePassword', [extId, String(k)]).catch(() => {});
+          secretEmitter.fire({ key: k });
+        },
       },
       extension: {
         id: extId,
