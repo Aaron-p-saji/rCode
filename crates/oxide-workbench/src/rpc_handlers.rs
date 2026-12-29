@@ -548,4 +548,54 @@ mod tests {
 
         wb.ext_host.js_host().shutdown().await;
     }
+
+    #[tokio::test]
+    async fn real_installed_store_extensions_activate_cleanly_when_present() {
+        let store = std::path::PathBuf::from("../../.oxide-store/extensions");
+        if !store.is_dir()
+            || std::process::Command::new("node")
+                .arg("--version")
+                .output()
+                .is_err()
+        {
+            return;
+        }
+        let handler = ExtensionHandler::new(ConverterConfig {
+            store_dir: store,
+            ..ConverterConfig::default()
+        })
+        .expect("handler");
+        let wb = Arc::new(OxideWorkbench::new(WorkspaceTrustState::Trusted));
+        bind_main_thread_rpc(&wb);
+
+        let installed = handler.list_installed().expect("list");
+        for ext in &installed {
+            wb.mount_converted_extension(ext).expect("mount");
+        }
+        for ext in &installed {
+            let id = &ext.manifest.extension_id;
+            wb.ext_host
+                .activate_extension(id, "*")
+                .await
+                .unwrap_or_else(|e| panic!("Real extension '{id}' failed to activate: {e}"));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let cmds: Vec<String> = wb
+            .ext_commands
+            .read()
+            .expect("cmds")
+            .iter()
+            .cloned()
+            .collect();
+        let sb = wb.status_bar.read().expect("sb").list();
+        let out = wb.output_channels.read().expect("out").channel_names();
+        eprintln!(
+            "Activated {} real extensions | commands={} | statusBar={} | outputChannels={:?}",
+            installed.len(),
+            cmds.len(),
+            sb.len(),
+            out
+        );
+        wb.ext_host.js_host().shutdown().await;
+    }
 }
