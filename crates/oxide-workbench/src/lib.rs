@@ -15,6 +15,10 @@ pub mod themes;
 pub mod ui;
 pub mod workbench;
 
+pub use contrib::ai_mcp::{
+    AiMcpRegistry, ChatParticipantRecord, ChatTurnRecord, LanguageModelInfo, LanguageModelToolDef,
+    McpServerDefinition,
+};
 pub use contrib::dap::{
     read_dap_message, write_dap_message, DapClient, DapError, DebugAdapterSpec, DebugManager,
     DebugSessionSnapshot, DebugSessionStatus, DebugThread, DebugVariable, LaunchConfiguration,

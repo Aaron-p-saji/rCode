@@ -52,6 +52,10 @@ const MAIN_CTX = {
   MainThreadWebviews: 18,
   MainThreadSecretState: 19,
   MainThreadAuthentication: 20,
+  MainThreadNotebooks: 21,
+  MainThreadLanguageModels: 22,
+  MainThreadChatAgents: 23,
+  MainThreadMcp: 24,
   MainThreadTask: 25,
   MainThreadTesting: 26,
   MainThreadComments: 27,
@@ -726,6 +730,67 @@ const vscodeApi = {
       callMain(MAIN_CTX.MainThreadTreeViews, '$registerTreeViewDataProvider', [viewId]).catch(() => {});
       return new Disposable(() => {});
     },
+    createWebviewPanel(viewType, title, _showOptions, options = {}) {
+      const handle = `wv.${nextHandle++}`;
+      const onMsg = new EventEmitter();
+      const onDispose = new EventEmitter();
+      const roots = Array.isArray(options.localResourceRoots)
+        ? options.localResourceRoots.map((u) => (u && u.fsPath) || String(u))
+        : [];
+      callMain(MAIN_CTX.MainThreadWebviews, '$createWebviewPanel', [
+        handle,
+        String(viewType),
+        String(title),
+        {
+          enableScripts: !!options.enableScripts,
+          retainContextWhenHidden: !!options.retainContextWhenHidden,
+          localResourceRoots: roots,
+        },
+      ]).catch(() => {});
+      let _html = '';
+      let _title = String(title);
+      return {
+        viewType: String(viewType),
+        get title() { return _title; },
+        set title(v) {
+          _title = String(v);
+          callMain(MAIN_CTX.MainThreadWebviews, '$setTitle', [handle, _title]).catch(() => {});
+        },
+        webview: {
+          options,
+          get html() { return _html; },
+          set html(v) {
+            _html = String(v);
+            callMain(MAIN_CTX.MainThreadWebviews, '$setHtml', [handle, _html]).catch(() => {});
+          },
+          onDidReceiveMessage: onMsg.event,
+          async postMessage(msg) {
+            await callMain(MAIN_CTX.MainThreadWebviews, '$postMessage', [handle, msg]).catch(() => {});
+            return true;
+          },
+          asWebviewUri(localUri) {
+            const p = (localUri && localUri.fsPath) || String(localUri);
+            return Uri.parse(`oxide-webview-resource://${p.replace(/\\/g, '/')}`);
+          },
+          cspSource: 'oxide-webview-resource:',
+        },
+        onDidDispose: onDispose.event,
+        reveal() {},
+        dispose() {
+          callMain(MAIN_CTX.MainThreadWebviews, '$disposeWebview', [handle]).catch(() => {});
+          onDispose.fire(undefined);
+        },
+      };
+    },
+    registerCustomEditorProvider(viewType, _provider, options = {}) {
+      callMain(MAIN_CTX.MainThreadWebviews, '$registerCustomEditor', [
+        String(viewType),
+        String(viewType),
+        [],
+        !!options.supportsMultipleEditorsPerDocument,
+      ]).catch(() => {});
+      return new Disposable(() => {});
+    },
   },
 
   workspace: {
@@ -1372,6 +1437,88 @@ const vscodeApi = {
         },
         dispose() {},
       };
+    },
+  },
+
+  // --- Phase 5 P2 Namespaces (Notebooks, LM, Chat, MCP) ---
+  notebooks: {
+    createNotebookController(id, notebookType, label, _handler) {
+      const cid = String(id);
+      const ctrl = {
+        id: cid,
+        notebookType: String(notebookType),
+        label: String(label),
+        supportedLanguages: [],
+        dispose() {
+          callMain(MAIN_CTX.MainThreadNotebooks, '$unregisterController', [cid]).catch(() => {});
+        },
+      };
+      callMain(MAIN_CTX.MainThreadNotebooks, '$registerController', [
+        cid,
+        String(notebookType),
+        String(label),
+        [],
+      ]).catch(() => {});
+      return ctrl;
+    },
+  },
+
+  lm: {
+    async selectChatModels(selector = {}) {
+      return await callMain(MAIN_CTX.MainThreadLanguageModels, '$selectModels', [
+        selector.vendor || null,
+        selector.family || null,
+      ]).catch(() => []);
+    },
+    registerTool(name, tool) {
+      callMain(MAIN_CTX.MainThreadLanguageModels, '$registerTool', [
+        String(name),
+        (tool && tool.displayName) || String(name),
+        (tool && tool.description) || '',
+        (tool && tool.inputSchema) || {},
+      ]).catch(() => {});
+      return new Disposable(() => {
+        callMain(MAIN_CTX.MainThreadLanguageModels, '$unregisterTool', [String(name)]).catch(() => {});
+      });
+    },
+  },
+
+  chat: {
+    createChatParticipant(id, _handler) {
+      const pid = String(id);
+      callMain(MAIN_CTX.MainThreadChatAgents, '$registerParticipant', [pid, pid, '', []]).catch(() => {});
+      return {
+        id: pid,
+        iconPath: undefined,
+        dispose() {
+          callMain(MAIN_CTX.MainThreadChatAgents, '$unregisterParticipant', [pid]).catch(() => {});
+        },
+      };
+    },
+  },
+
+  mcp: {
+    registerMcpServerDefinitionProvider(id, provider) {
+      const pid = String(id);
+      const list = provider && typeof provider.provideMcpServerDefinitions === 'function'
+        ? Promise.resolve(provider.provideMcpServerDefinitions()).catch(() => [])
+        : Promise.resolve([]);
+      list.then((defs) => {
+        if (Array.isArray(defs)) {
+          for (const d of defs) {
+            callMain(MAIN_CTX.MainThreadMcp, '$registerServer', [{
+              id: d.id || `${pid}:${d.label || 'server'}`,
+              label: d.label || pid,
+              transport: d.uri ? 'http' : 'stdio',
+              commandOrUrl: d.uri ? String(d.uri) : String(d.command || ''),
+              args: Array.isArray(d.args) ? d.args.map(String) : [],
+            }]).catch(() => {});
+          }
+        }
+      });
+      return new Disposable(() => {
+        callMain(MAIN_CTX.MainThreadMcp, '$unregisterServer', [pid]).catch(() => {});
+      });
     },
   },
 };
