@@ -217,6 +217,7 @@ impl ExtensionHandler {
         let duration_ms = started.elapsed().as_millis() as u64;
         let (manifest, report) = emit_rvx_bundle(
             &staging_dir,
+            &unpack.extension_root,
             &pkg,
             vsix_meta.as_ref(),
             &scan,
