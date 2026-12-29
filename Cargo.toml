@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/oxide-base",
+    "crates/oxide-platform",
+    "crates/oxide-editor",
+    "crates/oxide-rpc",
+    "crates/oxide-ext-converter",
+    "crates/oxide-ext-host",
+    "crates/oxide-workbench",
+    "crates/oxide-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT OR Apache-2.0"
+authors = ["OxideCode Contributors"]
+repository = "https://github.com/oxidecode/oxidecode"
+
+[workspace.dependencies]
+# Internal workspace crates (strict DAG per ADR-0001 / Rule 02)
+oxide-base = { path = "crates/oxide-base" }
+oxide-platform = { path = "crates/oxide-platform" }
+oxide-editor = { path = "crates/oxide-editor" }
+oxide-rpc = { path = "crates/oxide-rpc" }
+oxide-ext-converter = { path = "crates/oxide-ext-converter" }
+oxide-ext-host = { path = "crates/oxide-ext-host" }
+oxide-workbench = { path = "crates/oxide-workbench" }
+
+# Shared external dependencies (pure-Rust friendly on Windows/macOS/Linux)
+anyhow = "1"
+async-trait = "0.1"
+axum = "0.7"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+roxmltree = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
