@@ -161,7 +161,8 @@ mod tests {
     async fn remote_server_authenticates_and_multiplexes_binary_rpc_over_tcp() {
         let wb = Arc::new(OxideWorkbench::new(WorkspaceTrustState::Trusted));
         bind_main_thread_rpc(&wb);
-        wb.commands
+        let _reg = wb
+            .commands
             .register("remote.ping", |_| Ok(json!("PONG_FROM_REMOTE")));
 
         let server = start_remote_server(
