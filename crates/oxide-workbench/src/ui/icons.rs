@@ -1,26 +1,58 @@
-//! Zero-Asset Vector Codicons, File-Type Badges & Painted Code Minimap (T080 / ADR-0018).
+//! Zero-Tofu Pure-Vector VS Code Codicon Library, File Icons & Code Minimap (Phase 8).
 //!
-//! Renders razor-sharp Visual Studio Code iconography directly via `egui::Painter`
-//! geometric primitives at any DPI without bundling icon fonts or image assets.
+//! Renders EVERY workbench icon (Title Bar, Activity Bar, Explorer chevrons/folders/files,
+//! Welcome Start/Walkthrough icons, Panel toolbars, Status Bar indicators, Window controls)
+//! directly via crisp anti-aliased `egui::Painter` geometry — zero missing Unicode `□` boxes!
 
 use crate::ui::theme_bridge::ResolvedUiPalette;
 use egui::{pos2, vec2, Color32, CornerRadius, FontId, Painter, Rect, Response, Sense, Stroke, Ui};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codicon {
+    OxideLogo,
     Explorer,
     Search,
     SourceControl,
     RunAndDebug,
     Extensions,
+    Account,
     Settings,
-    SidebarToggle,
-    PanelToggle,
+    ArrowLeft,
+    ArrowRight,
+    LayoutCustomize,
+    SidebarLeftToggle,
+    PanelBottomToggle,
+    SidebarRightToggle,
     MinimapToggle,
+    WindowMinimize,
+    WindowMaximize,
+    WindowClose,
+    ChevronRight,
+    ChevronDown,
+    FolderClosed,
+    FolderOpen,
+    NewFile,
+    NewFolder,
+    Refresh,
+    CollapseAll,
+    OpenFile,
+    RemoteArrows,
+    ErrorCircle,
+    WarningTriangle,
+    Bell,
+    TerminalBox,
+    Plus,
+    SplitRight,
+    MoreDots,
+    Star,
+    Lightbulb,
+    Sparkle,
+    SendArrow,
+    Check,
+    CloseX,
 }
 
-/// Renders an interactive 48x46 VS Code Activity Bar button with 2px left active indicator
-/// and optional circular notification/count badge.
+/// Interactive 48x46 VS Code Activity Bar button with 2px left active indicator & badge.
 pub fn activity_bar_icon_button(
     ui: &mut Ui,
     icon: Codicon,
@@ -29,13 +61,13 @@ pub fn activity_bar_icon_button(
     badge_count: usize,
     palette: &ResolvedUiPalette,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(48.0, 44.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(48.0, 46.0), Sense::click());
     let hovered = resp.hovered();
     let painter = ui.painter();
 
     if selected {
-        let bar = Rect::from_min_max(rect.min, pos2(rect.min.x + 2.5, rect.max.y));
-        painter.rect_filled(bar, 0.0, palette.accent);
+        let bar = Rect::from_min_max(rect.min, pos2(rect.min.x + 2.0, rect.max.y));
+        painter.rect_filled(bar, 0.0, palette.activity_bar_fg);
     }
 
     let color = if selected || hovered {
@@ -43,7 +75,7 @@ pub fn activity_bar_icon_button(
     } else {
         palette.activity_bar_inactive_fg
     };
-    let icon_rect = Rect::from_center_size(rect.center(), vec2(20.0, 20.0));
+    let icon_rect = Rect::from_center_size(rect.center(), vec2(22.0, 22.0));
     paint_codicon(painter, icon_rect, icon, color);
 
     if badge_count > 0 {
@@ -52,7 +84,7 @@ pub fn activity_bar_icon_button(
         } else {
             badge_count.to_string()
         };
-        let badge_center = pos2(rect.max.x - 12.0, rect.max.y - 12.0);
+        let badge_center = pos2(rect.max.x - 13.0, rect.max.y - 13.0);
         let badge_radius = if badge_text.len() > 1 { 8.5 } else { 7.5 };
         painter.circle_filled(badge_center, badge_radius, palette.badge_bg);
         painter.text(
@@ -67,47 +99,90 @@ pub fn activity_bar_icon_button(
     resp.on_hover_text(tooltip)
 }
 
-/// Renders a compact 24x22 Title Bar layout toggle icon button (Sidebar / Panel / Minimap).
-pub fn title_bar_toggle_button(
+/// Compact flat vector icon button (Title Bar toggles, Explorer actions, Panel toolbar).
+pub fn icon_button(
     ui: &mut Ui,
     icon: Codicon,
+    size: f32,
+    icon_px: f32,
     tooltip: &str,
-    active: bool,
     fg: Color32,
     hover_bg: Color32,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     let painter = ui.painter();
     if resp.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(3), hover_bg);
+        painter.rect_filled(rect, CornerRadius::same(4), hover_bg);
     }
-    let color = if active { fg } else { fg.gamma_multiply(0.55) };
-    let icon_rect = Rect::from_center_size(rect.center(), vec2(14.0, 14.0));
-    paint_codicon(painter, icon_rect, icon, color);
-    resp.on_hover_text(tooltip)
+    let icon_rect = Rect::from_center_size(rect.center(), vec2(icon_px, icon_px));
+    paint_codicon(painter, icon_rect, icon, fg);
+    if tooltip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tooltip)
+    }
 }
 
-/// Draws a crisp geometric VS Code Codicon inside `r`.
+/// Inline non-interactive vector icon (`12..18px`) placed right inside horizontal rows.
+pub fn inline_icon(ui: &mut Ui, icon: Codicon, px: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(px, px), Sense::hover());
+    paint_codicon(ui.painter(), rect, icon, color);
+}
+
+/// Native Windows-style frameless titlebar button (`Minimize`, `Maximize`, `Close`).
+pub fn window_control_button(
+    ui: &mut Ui,
+    icon: Codicon,
+    fg: Color32,
+    hover_bg: Color32,
+    hover_fg: Color32,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(44.0, 34.0), Sense::click());
+    let painter = ui.painter();
+    let color = if resp.hovered() {
+        painter.rect_filled(rect, 0.0, hover_bg);
+        hover_fg
+    } else {
+        fg
+    };
+    let icon_rect = Rect::from_center_size(rect.center(), vec2(11.0, 11.0));
+    paint_codicon(painter, icon_rect, icon, color);
+    resp
+}
+
+/// Paints any VS Code Codicon purely with crisp vector primitives.
 pub fn paint_codicon(painter: &Painter, r: Rect, icon: Codicon, color: Color32) {
-    let stroke = Stroke::new(1.5_f32, color);
-    let thin = Stroke::new(1.25_f32, color);
+    let stroke = Stroke::new(1.35_f32, color);
+    let thin = Stroke::new(1.15_f32, color);
+    let bold = Stroke::new(1.6_f32, color);
     let w = r.width();
     let h = r.height();
     let x = r.min.x;
     let y = r.min.y;
+    let c = r.center();
 
     match icon {
+        Codicon::OxideLogo => {
+            // Crisp VS Code-inspired ribbon chevron
+            let pts = vec![
+                pos2(x + w * 0.14, y + h * 0.30),
+                pos2(x + w * 0.72, y + h * 0.86),
+                pos2(x + w * 0.90, y + h * 0.76),
+                pos2(x + w * 0.90, y + h * 0.24),
+                pos2(x + w * 0.72, y + h * 0.14),
+                pos2(x + w * 0.14, y + h * 0.70),
+            ];
+            painter.add(egui::Shape::line(pts, Stroke::new(2.0_f32, color)));
+        }
         Codicon::Explorer => {
-            // Back page
             let back = Rect::from_min_max(
-                pos2(x + w * 0.28, y + h * 0.08),
+                pos2(x + w * 0.30, y + h * 0.08),
                 pos2(x + w * 0.88, y + h * 0.74),
             );
             painter.rect_stroke(back, CornerRadius::same(1), thin, egui::StrokeKind::Inside);
-            // Front page
             let front = Rect::from_min_max(
                 pos2(x + w * 0.12, y + h * 0.26),
-                pos2(x + w * 0.72, y + h * 0.92),
+                pos2(x + w * 0.70, y + h * 0.92),
             );
             painter.rect_stroke(
                 front,
@@ -115,140 +190,522 @@ pub fn paint_codicon(painter: &Painter, r: Rect, icon: Codicon, color: Color32) 
                 stroke,
                 egui::StrokeKind::Inside,
             );
-            // Folded corner hint
             painter.line_segment(
                 [
                     pos2(x + w * 0.24, y + h * 0.48),
-                    pos2(x + w * 0.58, y + h * 0.48),
+                    pos2(x + w * 0.56, y + h * 0.48),
                 ],
                 thin,
             );
             painter.line_segment(
                 [
                     pos2(x + w * 0.24, y + h * 0.66),
-                    pos2(x + w * 0.52, y + h * 0.66),
+                    pos2(x + w * 0.50, y + h * 0.66),
                 ],
                 thin,
             );
         }
         Codicon::Search => {
             let center = pos2(x + w * 0.43, y + h * 0.43);
-            let rad = w * 0.30;
+            let rad = w * 0.28;
             painter.circle_stroke(center, rad, stroke);
             painter.line_segment(
                 [
                     pos2(center.x + rad * 0.72, center.y + rad * 0.72),
                     pos2(x + w * 0.88, y + h * 0.88),
                 ],
-                Stroke::new(1.8_f32, color),
+                bold,
             );
         }
         Codicon::SourceControl => {
             let top_l = pos2(x + w * 0.28, y + h * 0.22);
             let bot_l = pos2(x + w * 0.28, y + h * 0.78);
-            let top_r = pos2(x + w * 0.74, y + h * 0.32);
-            let r_node = w * 0.12;
-            painter.circle_stroke(top_l, r_node, stroke);
-            painter.circle_stroke(bot_l, r_node, stroke);
-            painter.circle_stroke(top_r, r_node, stroke);
+            let top_r = pos2(x + w * 0.74, y + h * 0.30);
+            let rn = w * 0.11;
+            painter.circle_stroke(top_l, rn, stroke);
+            painter.circle_stroke(bot_l, rn, stroke);
+            painter.circle_stroke(top_r, rn, stroke);
             painter.line_segment(
-                [
-                    pos2(top_l.x, top_l.y + r_node),
-                    pos2(bot_l.x, bot_l.y - r_node),
-                ],
+                [pos2(top_l.x, top_l.y + rn), pos2(bot_l.x, bot_l.y - rn)],
                 stroke,
             );
             painter.line_segment(
-                [pos2(top_r.x, top_r.y + r_node), pos2(top_r.x, y + h * 0.58)],
+                [pos2(top_r.x, top_r.y + rn), pos2(top_r.x, y + h * 0.56)],
                 stroke,
             );
             painter.line_segment(
                 [
-                    pos2(top_r.x, y + h * 0.58),
-                    pos2(bot_l.x + r_node, bot_l.y - r_node * 0.5),
+                    pos2(top_r.x, y + h * 0.56),
+                    pos2(bot_l.x + rn, bot_l.y - rn * 0.4),
                 ],
                 stroke,
             );
         }
         Codicon::RunAndDebug => {
-            // Crisp play triangle + small side bug dots
             let pts = vec![
-                pos2(x + w * 0.24, y + h * 0.16),
+                pos2(x + w * 0.26, y + h * 0.16),
                 pos2(x + w * 0.84, y + h * 0.50),
-                pos2(x + w * 0.24, y + h * 0.84),
+                pos2(x + w * 0.26, y + h * 0.84),
             ];
             painter.add(egui::Shape::closed_line(pts, stroke));
-            painter.circle_filled(pos2(x + w * 0.16, y + h * 0.32), 1.4, color);
-            painter.circle_filled(pos2(x + w * 0.16, y + h * 0.68), 1.4, color);
+            painter.circle_filled(pos2(x + w * 0.16, y + h * 0.34), 1.3, color);
+            painter.circle_filled(pos2(x + w * 0.16, y + h * 0.66), 1.3, color);
         }
         Codicon::Extensions => {
-            // Iconic VS Code 4-squares with top-right detached square
             let s = w * 0.36;
-            let tl = Rect::from_min_size(pos2(x + w * 0.10, y + h * 0.14), vec2(s, s));
-            let bl = Rect::from_min_size(pos2(x + w * 0.10, y + h * 0.54), vec2(s, s));
-            let br = Rect::from_min_size(pos2(x + w * 0.50, y + h * 0.54), vec2(s, s));
-            let tr = Rect::from_min_size(pos2(x + w * 0.56, y + h * 0.08), vec2(s, s));
-            for sq in [tl, bl, br, tr] {
+            for sq in [
+                Rect::from_min_size(pos2(x + w * 0.10, y + h * 0.16), vec2(s, s)),
+                Rect::from_min_size(pos2(x + w * 0.10, y + h * 0.54), vec2(s, s)),
+                Rect::from_min_size(pos2(x + w * 0.48, y + h * 0.54), vec2(s, s)),
+                Rect::from_min_size(pos2(x + w * 0.56, y + h * 0.08), vec2(s, s)),
+            ] {
                 painter.rect_stroke(sq, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
             }
         }
+        Codicon::Account => {
+            painter.circle_stroke(c, w * 0.42, thin);
+            painter.circle_stroke(pos2(c.x, y + h * 0.38), w * 0.15, thin);
+            painter.line_segment(
+                [
+                    pos2(x + w * 0.26, y + h * 0.74),
+                    pos2(x + w * 0.74, y + h * 0.74),
+                ],
+                thin,
+            );
+        }
         Codicon::Settings => {
-            let c = r.center();
-            painter.circle_stroke(c, w * 0.30, stroke);
-            painter.circle_stroke(c, w * 0.12, thin);
+            painter.circle_stroke(c, w * 0.28, stroke);
+            painter.circle_stroke(c, w * 0.11, thin);
             for i in 0..8 {
                 let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
-                let p1 = pos2(c.x + ang.cos() * w * 0.30, c.y + ang.sin() * h * 0.30);
-                let p2 = pos2(c.x + ang.cos() * w * 0.44, c.y + ang.sin() * h * 0.44);
-                painter.line_segment([p1, p2], stroke);
+                painter.line_segment(
+                    [
+                        pos2(c.x + ang.cos() * w * 0.28, c.y + ang.sin() * h * 0.28),
+                        pos2(c.x + ang.cos() * w * 0.43, c.y + ang.sin() * h * 0.43),
+                    ],
+                    stroke,
+                );
             }
         }
-        Codicon::SidebarToggle => {
-            painter.rect_stroke(r, CornerRadius::same(1), thin, egui::StrokeKind::Inside);
-            let split = x + w * 0.34;
+        Codicon::ArrowLeft => {
+            painter.line_segment([pos2(x + w * 0.85, c.y), pos2(x + w * 0.18, c.y)], thin);
+            painter.line_segment(
+                [pos2(x + w * 0.46, y + h * 0.22), pos2(x + w * 0.18, c.y)],
+                thin,
+            );
+            painter.line_segment(
+                [pos2(x + w * 0.46, y + h * 0.78), pos2(x + w * 0.18, c.y)],
+                thin,
+            );
+        }
+        Codicon::ArrowRight => {
+            painter.line_segment([pos2(x + w * 0.15, c.y), pos2(x + w * 0.82, c.y)], thin);
+            painter.line_segment(
+                [pos2(x + w * 0.54, y + h * 0.22), pos2(x + w * 0.82, c.y)],
+                thin,
+            );
+            painter.line_segment(
+                [pos2(x + w * 0.54, y + h * 0.78), pos2(x + w * 0.82, c.y)],
+                thin,
+            );
+        }
+        Codicon::LayoutCustomize => {
+            let s = w * 0.40;
+            painter.rect_stroke(
+                Rect::from_min_size(pos2(x + w * 0.08, y + h * 0.08), vec2(s, s)),
+                CornerRadius::same(1),
+                thin,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                Rect::from_min_size(pos2(x + w * 0.52, y + h * 0.08), vec2(s, s)),
+                CornerRadius::same(1),
+                thin,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                Rect::from_min_size(pos2(x + w * 0.08, y + h * 0.52), vec2(s, s)),
+                CornerRadius::same(1),
+                thin,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                Rect::from_min_size(pos2(x + w * 0.52, y + h * 0.52), vec2(s, s)),
+                CornerRadius::same(1),
+                thin,
+                egui::StrokeKind::Inside,
+            );
+        }
+        Codicon::SidebarLeftToggle => {
+            painter.rect_stroke(r, CornerRadius::same(2), thin, egui::StrokeKind::Inside);
+            let split = x + w * 0.36;
             painter.rect_filled(
                 Rect::from_min_max(r.min, pos2(split, r.max.y)),
                 CornerRadius::same(1),
-                color.gamma_multiply(0.45),
+                color,
             );
-            painter.line_segment([pos2(split, y), pos2(split, y + h)], thin);
         }
-        Codicon::PanelToggle => {
-            painter.rect_stroke(r, CornerRadius::same(1), thin, egui::StrokeKind::Inside);
-            let split = y + h * 0.64;
+        Codicon::PanelBottomToggle => {
+            painter.rect_stroke(r, CornerRadius::same(2), thin, egui::StrokeKind::Inside);
+            let split = y + h * 0.62;
             painter.rect_filled(
                 Rect::from_min_max(pos2(x, split), r.max),
                 CornerRadius::same(1),
-                color.gamma_multiply(0.45),
+                color,
             );
-            painter.line_segment([pos2(x, split), pos2(x + w, split)], thin);
+        }
+        Codicon::SidebarRightToggle => {
+            painter.rect_stroke(r, CornerRadius::same(2), thin, egui::StrokeKind::Inside);
+            let split = x + w * 0.64;
+            painter.rect_filled(
+                Rect::from_min_max(pos2(split, y), r.max),
+                CornerRadius::same(1),
+                color,
+            );
         }
         Codicon::MinimapToggle => {
-            painter.rect_stroke(r, CornerRadius::same(1), thin, egui::StrokeKind::Inside);
+            painter.rect_stroke(r, CornerRadius::same(2), thin, egui::StrokeKind::Inside);
             let split = x + w * 0.68;
             painter.line_segment([pos2(split, y), pos2(split, y + h)], thin);
-            for i in 0..3 {
-                let ly = y + h * (0.28 + (i as f32) * 0.22);
-                painter.line_segment([pos2(split + 2.0, ly), pos2(x + w - 2.0, ly)], thin);
+        }
+        Codicon::WindowMinimize => {
+            painter.line_segment([pos2(x, c.y), pos2(x + w, c.y)], thin);
+        }
+        Codicon::WindowMaximize => {
+            painter.rect_stroke(r, CornerRadius::ZERO, thin, egui::StrokeKind::Inside);
+        }
+        Codicon::WindowClose | Codicon::CloseX => {
+            painter.line_segment(
+                [
+                    pos2(x + w * 0.15, y + h * 0.15),
+                    pos2(x + w * 0.85, y + h * 0.85),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    pos2(x + w * 0.85, y + h * 0.15),
+                    pos2(x + w * 0.15, y + h * 0.85),
+                ],
+                thin,
+            );
+        }
+        Codicon::ChevronRight => {
+            painter.line_segment(
+                [pos2(x + w * 0.34, y + h * 0.20), pos2(x + w * 0.68, c.y)],
+                thin,
+            );
+            painter.line_segment(
+                [pos2(x + w * 0.68, c.y), pos2(x + w * 0.34, y + h * 0.80)],
+                thin,
+            );
+        }
+        Codicon::ChevronDown => {
+            painter.line_segment(
+                [pos2(x + w * 0.20, y + h * 0.36), pos2(c.x, y + h * 0.68)],
+                thin,
+            );
+            painter.line_segment(
+                [pos2(c.x, y + h * 0.68), pos2(x + w * 0.80, y + h * 0.36)],
+                thin,
+            );
+        }
+        Codicon::FolderClosed => {
+            let pts = vec![
+                pos2(x + w * 0.08, y + h * 0.22),
+                pos2(x + w * 0.42, y + h * 0.22),
+                pos2(x + w * 0.52, y + h * 0.34),
+                pos2(x + w * 0.92, y + h * 0.34),
+                pos2(x + w * 0.92, y + h * 0.84),
+                pos2(x + w * 0.08, y + h * 0.84),
+            ];
+            painter.add(egui::Shape::closed_line(pts, thin));
+        }
+        Codicon::FolderOpen => {
+            let pts = vec![
+                pos2(x + w * 0.08, y + h * 0.22),
+                pos2(x + w * 0.42, y + h * 0.22),
+                pos2(x + w * 0.52, y + h * 0.34),
+                pos2(x + w * 0.88, y + h * 0.34),
+                pos2(x + w * 0.94, y + h * 0.84),
+                pos2(x + w * 0.08, y + h * 0.84),
+            ];
+            painter.add(egui::Shape::closed_line(pts, thin));
+            painter.line_segment(
+                [
+                    pos2(x + w * 0.14, y + h * 0.48),
+                    pos2(x + w * 0.90, y + h * 0.48),
+                ],
+                thin,
+            );
+        }
+        Codicon::NewFile | Codicon::OpenFile => {
+            let doc = Rect::from_min_max(
+                pos2(x + w * 0.18, y + h * 0.10),
+                pos2(x + w * 0.82, y + h * 0.90),
+            );
+            painter.rect_stroke(doc, CornerRadius::same(1), thin, egui::StrokeKind::Inside);
+            if matches!(icon, Codicon::NewFile) {
+                painter.line_segment([pos2(c.x, y + h * 0.36), pos2(c.x, y + h * 0.68)], thin);
+                painter.line_segment(
+                    [
+                        pos2(x + w * 0.34, y + h * 0.52),
+                        pos2(x + w * 0.66, y + h * 0.52),
+                    ],
+                    thin,
+                );
+            } else {
+                painter.line_segment(
+                    [
+                        pos2(x + w * 0.30, y + h * 0.42),
+                        pos2(x + w * 0.70, y + h * 0.42),
+                    ],
+                    thin,
+                );
+                painter.line_segment(
+                    [
+                        pos2(x + w * 0.30, y + h * 0.62),
+                        pos2(x + w * 0.60, y + h * 0.62),
+                    ],
+                    thin,
+                );
             }
+        }
+        Codicon::NewFolder => {
+            paint_codicon(painter, r, Codicon::FolderClosed, color);
+            painter.line_segment([pos2(c.x, y + h * 0.46), pos2(c.x, y + h * 0.74)], thin);
+            painter.line_segment(
+                [
+                    pos2(x + w * 0.36, y + h * 0.60),
+                    pos2(x + w * 0.64, y + h * 0.60),
+                ],
+                thin,
+            );
+        }
+        Codicon::Refresh => {
+            painter.circle_stroke(c, w * 0.32, thin);
+            painter.line_segment(
+                [
+                    pos2(x + w * 0.72, y + h * 0.16),
+                    pos2(x + w * 0.84, y + h * 0.34),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    pos2(x + w * 0.64, y + h * 0.34),
+                    pos2(x + w * 0.84, y + h * 0.34),
+                ],
+                thin,
+            );
+        }
+        Codicon::CollapseAll => {
+            let top = Rect::from_min_max(
+                pos2(x + w * 0.14, y + h * 0.24),
+                pos2(x + w * 0.74, y + h * 0.84),
+            );
+            painter.rect_stroke(top, CornerRadius::same(1), thin, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    pos2(x + w * 0.28, y + h * 0.54),
+                    pos2(x + w * 0.60, y + h * 0.54),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    pos2(x + w * 0.30, y + h * 0.14),
+                    pos2(x + w * 0.86, y + h * 0.14),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    pos2(x + w * 0.86, y + h * 0.14),
+                    pos2(x + w * 0.86, y + h * 0.70),
+                ],
+                thin,
+            );
+        }
+        Codicon::RemoteArrows => {
+            // Iconic `><` remote chevrons
+            painter.line_segment(
+                [pos2(x + w * 0.12, y + h * 0.20), pos2(x + w * 0.44, c.y)],
+                thin,
+            );
+            painter.line_segment(
+                [pos2(x + w * 0.44, c.y), pos2(x + w * 0.12, y + h * 0.80)],
+                thin,
+            );
+            painter.line_segment(
+                [pos2(x + w * 0.88, y + h * 0.20), pos2(x + w * 0.56, c.y)],
+                thin,
+            );
+            painter.line_segment(
+                [pos2(x + w * 0.56, c.y), pos2(x + w * 0.88, y + h * 0.80)],
+                thin,
+            );
+        }
+        Codicon::ErrorCircle => {
+            painter.circle_stroke(c, w * 0.40, thin);
+            painter.line_segment(
+                [
+                    pos2(x + w * 0.34, y + h * 0.34),
+                    pos2(x + w * 0.66, y + h * 0.66),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    pos2(x + w * 0.66, y + h * 0.34),
+                    pos2(x + w * 0.34, y + h * 0.66),
+                ],
+                thin,
+            );
+        }
+        Codicon::WarningTriangle => {
+            let pts = vec![
+                pos2(c.x, y + h * 0.12),
+                pos2(x + w * 0.90, y + h * 0.86),
+                pos2(x + w * 0.10, y + h * 0.86),
+            ];
+            painter.add(egui::Shape::closed_line(pts, thin));
+            painter.line_segment([pos2(c.x, y + h * 0.38), pos2(c.x, y + h * 0.64)], thin);
+            painter.circle_filled(pos2(c.x, y + h * 0.74), 0.9, color);
+        }
+        Codicon::Bell => {
+            let pts = vec![
+                pos2(x + w * 0.20, y + h * 0.74),
+                pos2(x + w * 0.30, y + h * 0.34),
+                pos2(c.x, y + h * 0.18),
+                pos2(x + w * 0.70, y + h * 0.34),
+                pos2(x + w * 0.80, y + h * 0.74),
+            ];
+            painter.add(egui::Shape::closed_line(pts, thin));
+            painter.circle_filled(pos2(c.x, y + h * 0.84), 1.3, color);
+        }
+        Codicon::TerminalBox => {
+            painter.rect_stroke(r, CornerRadius::same(1), thin, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [pos2(x + w * 0.22, y + h * 0.32), pos2(x + w * 0.44, c.y)],
+                thin,
+            );
+            painter.line_segment(
+                [pos2(x + w * 0.44, c.y), pos2(x + w * 0.22, y + h * 0.68)],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    pos2(x + w * 0.52, y + h * 0.68),
+                    pos2(x + w * 0.78, y + h * 0.68),
+                ],
+                thin,
+            );
+        }
+        Codicon::Plus => {
+            painter.line_segment([pos2(c.x, y + h * 0.18), pos2(c.x, y + h * 0.82)], thin);
+            painter.line_segment([pos2(x + w * 0.18, c.y), pos2(x + w * 0.82, c.y)], thin);
+        }
+        Codicon::SplitRight => {
+            painter.rect_stroke(r, CornerRadius::same(1), thin, egui::StrokeKind::Inside);
+            painter.line_segment([pos2(c.x, y), pos2(c.x, y + h)], thin);
+        }
+        Codicon::MoreDots => {
+            painter.circle_filled(pos2(x + w * 0.22, c.y), 1.2, color);
+            painter.circle_filled(pos2(c.x, c.y), 1.2, color);
+            painter.circle_filled(pos2(x + w * 0.78, c.y), 1.2, color);
+        }
+        Codicon::Star => {
+            let mut pts = Vec::with_capacity(10);
+            for i in 0..10 {
+                let rad = if i % 2 == 0 { w * 0.44 } else { w * 0.20 };
+                let ang = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::PI / 5.0;
+                pts.push(pos2(c.x + ang.cos() * rad, c.y + ang.sin() * rad));
+            }
+            painter.add(egui::Shape::convex_polygon(
+                vec![pts[0], pts[2], pts[4], pts[6], pts[8]],
+                color.gamma_multiply(0.25),
+                Stroke::NONE,
+            ));
+            painter.add(egui::Shape::closed_line(pts, thin));
+        }
+        Codicon::Lightbulb => {
+            painter.circle_stroke(pos2(c.x, y + h * 0.38), w * 0.26, thin);
+            painter.line_segment(
+                [
+                    pos2(x + w * 0.38, y + h * 0.72),
+                    pos2(x + w * 0.62, y + h * 0.72),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    pos2(x + w * 0.42, y + h * 0.84),
+                    pos2(x + w * 0.58, y + h * 0.84),
+                ],
+                thin,
+            );
+        }
+        Codicon::Sparkle => {
+            let pts = vec![
+                pos2(c.x, y + h * 0.08),
+                pos2(x + w * 0.62, y + h * 0.38),
+                pos2(x + w * 0.92, c.y),
+                pos2(x + w * 0.62, y + h * 0.62),
+                pos2(c.x, y + h * 0.92),
+                pos2(x + w * 0.38, y + h * 0.62),
+                pos2(x + w * 0.08, c.y),
+                pos2(x + w * 0.38, y + h * 0.38),
+            ];
+            painter.add(egui::Shape::closed_line(pts, thin));
+        }
+        Codicon::SendArrow => {
+            painter.line_segment([pos2(x + w * 0.16, c.y), pos2(x + w * 0.84, c.y)], stroke);
+            painter.line_segment(
+                [pos2(x + w * 0.56, y + h * 0.22), pos2(x + w * 0.84, c.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(x + w * 0.56, y + h * 0.78), pos2(x + w * 0.84, c.y)],
+                stroke,
+            );
+        }
+        Codicon::Check => {
+            painter.line_segment(
+                [
+                    pos2(x + w * 0.16, y + h * 0.54),
+                    pos2(x + w * 0.40, y + h * 0.78),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(x + w * 0.40, y + h * 0.78),
+                    pos2(x + w * 0.84, y + h * 0.24),
+                ],
+                stroke,
+            );
         }
     }
 }
 
-/// Returns a compact colored language badge (`("RS", Color32)`) for Explorer rows & Editor tabs.
+/// Returns a compact colored ASCII language badge (`("RS", Color32)`) for Explorer rows & Editor tabs.
 pub fn file_type_badge(filename: &str) -> (&'static str, Color32) {
-    let ext = filename
-        .rsplit('.')
-        .next()
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    match ext.as_str() {
+    let lower = filename.to_ascii_lowercase();
+    if lower == "cargo.toml" || lower == "cargo.lock" {
+        return ("CG", Color32::from_rgb(0xDE, 0xA5, 0x84));
+    }
+    if lower == ".gitignore" {
+        return ("GI", Color32::from_rgb(0xF1, 0x4E, 0x32));
+    }
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    match ext {
         "rs" => ("RS", Color32::from_rgb(0xDE, 0xA5, 0x84)),
         "ts" | "tsx" => ("TS", Color32::from_rgb(0x31, 0x78, 0xC6)),
         "js" | "jsx" | "mjs" | "cjs" => ("JS", Color32::from_rgb(0xF1, 0xE0, 0x5A)),
         "json" | "jsonc" => ("{}", Color32::from_rgb(0xCB, 0xCB, 0x41)),
-        "toml" => ("TM", Color32::from_rgb(0xC6, 0x78, 0xDD)),
-        "md" | "markdown" => ("MD", Color32::from_rgb(0x51, 0x9A, 0xBA)),
+        "toml" => ("TM", Color32::from_rgb(0x9C, 0x9C, 0x9C)),
+        "md" | "markdown" => ("M", Color32::from_rgb(0x51, 0x9A, 0xBA)),
         "py" => ("PY", Color32::from_rgb(0x35, 0x72, 0xA5)),
         "go" => ("GO", Color32::from_rgb(0x00, 0xAD, 0xD8)),
         "ipynb" => ("NB", Color32::from_rgb(0xF3, 0x76, 0x26)),
@@ -257,7 +714,7 @@ pub fn file_type_badge(filename: &str) -> (&'static str, Color32) {
         "yml" | "yaml" => ("YM", Color32::from_rgb(0xCB, 0x17, 0x1E)),
         "ps1" | "sh" | "bash" => (">_", Color32::from_rgb(0x89, 0xE0, 0x51)),
         "c" | "h" | "cpp" | "hpp" => ("C+", Color32::from_rgb(0x55, 0x99, 0xEE)),
-        _ => ("·", Color32::from_rgb(0x8A, 0x8A, 0x8A)),
+        _ => ("--", Color32::from_rgb(0x8A, 0x8A, 0x8A)),
     }
 }
 
@@ -320,7 +777,6 @@ pub fn paint_code_minimap(
         y += 3.0;
     }
 
-    // Subtle viewport slider band at top
     let slider_h = (avail_h * 0.22).clamp(28.0, 96.0);
     let slider = Rect::from_min_max(
         pos2(rect.min.x + 1.0, rect.min.y),
@@ -339,5 +795,6 @@ mod tests {
         assert_eq!(file_type_badge("index.tsx").0, "TS");
         assert_eq!(file_type_badge("package.json").0, "{}");
         assert_eq!(file_type_badge("demo.ipynb").0, "NB");
+        assert_eq!(file_type_badge("Cargo.toml").0, "CG");
     }
 }

@@ -116,3 +116,11 @@
 | `T084` | Upgrade Editor Tabs (top active accent border, file-type badges, dirty dot), Breadcrumbs, Clickable Breakpoint Gutter, Code Minimap & Welcome Screen | `03-workbench-ui` | `oxide-workbench` | `T081` | `[x]` | Verified on `master`: 35px tabs + 22px breadcrumbs + painted 72px Minimap + clickable gutter breakpoints + Welcome |
 | `T085` | Build Interactive Settings UI Tab (`Ctrl+,`) & Authentic 22px Status Bar (`><` Remote pill, Git, `E/W`, Lines/UTF-8/Lang/Theme/Bell) | `03-workbench-ui` | `oxide-workbench` | `T084` | `[x]` | Verified on `master`: live font size, minimap, word-wrap, tab size, theme & notifications controls |
 | `T086` | Wire complete VS Code keyboard shortcuts (`Ctrl+Shift+E/F/G/D/X`, `Ctrl+,`, `Ctrl+W`, `Ctrl+J`), UI unit tests & verify release build | `03-workbench-ui` | `oxide-workbench` | `T085` | `[x]` | Verified on `master`: 71/71 tests passing, 0 Clippy warnings, `--no-default-features` & stripped release binary verified |
+
+## Phase 8 — Pixel-Authentic `microsoft/vscode` Dark Modern UI Redesign (`phase-8/vscode-pixel-ui-redesign`)
+
+| Task ID | Description | Owner | Crate(s) | Deps | Status | Verification Evidence |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `T090` | Build 40+ pure-vector `Codicon` painter icons (zero tofu boxes) & exact `dark_modern.json` / `light_modern.json` theme registry + harmonious third-party fallback | `03-workbench-ui` | `oxide-workbench` | `T086` | `[x]` | 73/73 tests passing (`dark_modern_default_and_legacy_alias_resolve`, `dark_modern_exact_chrome_and_third_party_harmony`) |
+| `T091` | Implement frameless 35px Dark Title Bar (3-zone true-centered Command Center, 4 layout toggles, native min/max/close, drag strips & 8-way edge resize handles) | `03-workbench-ui` | `oxide-workbench` | `T090` | `[x]` | Verified via `clippy --all-features -- -D warnings` & `cargo test` |
+| `T092` | Match `microsoft/vscode` Workbench Grid 1:1 (Explorer 4-icon bar + bottom Outline/Timeline, Secondary Sidebar Oxide Assistant, center-contained 6-tab Bottom Panel + terminal switcher, Welcome tab cards) | `03-workbench-ui` | `oxide-workbench` | `T091` | `[x]` | Verified on `master`: 73/73 tests passing, 0 Clippy warnings, headless `--no-default-features` green |
