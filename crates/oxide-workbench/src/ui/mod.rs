@@ -8,7 +8,7 @@ pub mod theme_bridge;
 pub use app::{launch_desktop_app, OxideDesktopApp};
 pub use extensions_view::{format_downloads, ExtensionsMarketplaceState};
 pub use icons::{
-    activity_bar_icon_button, file_type_badge, paint_code_minimap, paint_codicon,
-    title_bar_toggle_button, Codicon,
+    activity_bar_icon_button, file_type_badge, icon_button, inline_icon, paint_code_minimap,
+    paint_codicon, window_control_button, Codicon,
 };
 pub use theme_bridge::{parse_hex_color, ResolvedUiPalette};
