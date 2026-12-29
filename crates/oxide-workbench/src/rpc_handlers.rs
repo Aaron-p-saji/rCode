@@ -4,9 +4,10 @@
 //! directly into live [`OxideWorkbench`] state using `Weak<OxideWorkbench>` (zero Arc cycles).
 
 use crate::{
-    CommentThreadRecord, LanguageFeatureKind, LaunchConfiguration, NotificationSeverity,
-    OxideWorkbench, ReviewComment, SearchQuery, StatusBarEntry, TestRunState, WorkspaceDiagnostic,
-    WorkspaceSearchService,
+    ChatParticipantRecord, CommentThreadRecord, CustomEditorRegistration, LanguageFeatureKind,
+    LanguageModelToolDef, LaunchConfiguration, McpServerDefinition, NotebookControllerRecord,
+    NotificationSeverity, OxideWorkbench, ReviewComment, SearchQuery, StatusBarEntry, TestRunState,
+    WebviewPanelOptions, WorkspaceDiagnostic, WorkspaceSearchService,
 };
 use oxide_base::Uri;
 use oxide_editor::{DiagnosticSeverity, Position, Range, TextEdit};
@@ -950,6 +951,326 @@ pub fn bind_main_thread_rpc(workbench: &Arc<OxideWorkbench>) {
             }),
         );
     }
+
+    // 18. MainThreadWebviews -> WebviewPanelStore & CustomEditorRegistration (T060-T061)
+    {
+        let wb = Weak::clone(&weak);
+        router.register_proxy(
+            MainContextId::MainThreadWebviews as u16,
+            Arc::new(move |method, args, _tok| {
+                let wb = Weak::clone(&wb);
+                Box::pin(async move {
+                    let Some(wb) = wb.upgrade() else {
+                        return Ok(Value::Null);
+                    };
+                    if let Ok(mut wv) = wb.webviews.write() {
+                        match method.as_str() {
+                            "$createWebviewPanel" => {
+                                let handle = args
+                                    .first()
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let view_type = args
+                                    .get(1)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let title = args
+                                    .get(2)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Webview")
+                                    .to_string();
+                                let opts = args
+                                    .get(3)
+                                    .and_then(|v| {
+                                        serde_json::from_value::<WebviewPanelOptions>(v.clone())
+                                            .ok()
+                                    })
+                                    .unwrap_or_default();
+                                wv.create_panel(handle, view_type, title, opts);
+                            }
+                            "$setHtml" => {
+                                let h = args.first().and_then(Value::as_str).unwrap_or("");
+                                let html = args
+                                    .get(1)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                wv.set_html(h, html);
+                            }
+                            "$setTitle" => {
+                                let h = args.first().and_then(Value::as_str).unwrap_or("");
+                                let t = args
+                                    .get(1)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                wv.set_title(h, t);
+                            }
+                            "$postMessage" => {
+                                let h = args.first().and_then(Value::as_str).unwrap_or("");
+                                let msg = args.get(1).cloned().unwrap_or(Value::Null);
+                                wv.post_message_to_webview(h, msg);
+                            }
+                            "$disposeWebview" => {
+                                if let Some(h) = args.first().and_then(Value::as_str) {
+                                    wv.dispose_panel(h);
+                                }
+                            }
+                            "$registerCustomEditor" => {
+                                let view_type = args
+                                    .first()
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let display_name = args
+                                    .get(1)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(&view_type)
+                                    .to_string();
+                                let patterns = args
+                                    .get(2)
+                                    .and_then(Value::as_array)
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(Value::as_str)
+                                            .map(str::to_string)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let multi = args.get(3).and_then(Value::as_bool).unwrap_or(false);
+                                wv.register_custom_editor(CustomEditorRegistration {
+                                    view_type,
+                                    display_name,
+                                    filename_patterns: patterns,
+                                    supports_multiple_editors: multi,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(Value::Null)
+                })
+            }),
+        );
+    }
+
+    // 19. MainThreadNotebooks -> NotebookService (T062)
+    {
+        let wb = Weak::clone(&weak);
+        router.register_proxy(
+            MainContextId::MainThreadNotebooks as u16,
+            Arc::new(move |method, args, _tok| {
+                let wb = Weak::clone(&wb);
+                Box::pin(async move {
+                    let Some(wb) = wb.upgrade() else {
+                        return Ok(Value::Null);
+                    };
+                    if let Ok(mut nb) = wb.notebooks.write() {
+                        match method.as_str() {
+                            "$registerController" => {
+                                let id = args
+                                    .first()
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let notebook_type = args
+                                    .get(1)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("jupyter-notebook")
+                                    .to_string();
+                                let label = args
+                                    .get(2)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(&id)
+                                    .to_string();
+                                let langs = args
+                                    .get(3)
+                                    .and_then(Value::as_array)
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(Value::as_str)
+                                            .map(str::to_string)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                nb.register_controller(NotebookControllerRecord {
+                                    id,
+                                    notebook_type,
+                                    label,
+                                    supported_languages: langs,
+                                });
+                            }
+                            "$unregisterController" => {
+                                if let Some(id) = args.first().and_then(Value::as_str) {
+                                    nb.unregister_controller(id);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(Value::Null)
+                })
+            }),
+        );
+    }
+
+    // 20. MainThreadLanguageModels, MainThreadChatAgents & MainThreadMcp -> AiMcpRegistry (T063)
+    {
+        let wb = Weak::clone(&weak);
+        router.register_proxy(
+            MainContextId::MainThreadLanguageModels as u16,
+            Arc::new(move |method, args, _tok| {
+                let wb = Weak::clone(&wb);
+                Box::pin(async move {
+                    let Some(wb) = wb.upgrade() else {
+                        return Ok(Value::Null);
+                    };
+                    match method.as_str() {
+                        "$selectModels" => {
+                            let vendor = args.first().and_then(Value::as_str);
+                            let family = args.get(1).and_then(Value::as_str);
+                            let list = wb
+                                .ai_mcp
+                                .read()
+                                .map(|r| r.select_models(vendor, family))
+                                .unwrap_or_default();
+                            Ok(serde_json::to_value(list).unwrap_or(json!([])))
+                        }
+                        "$registerTool" => {
+                            let name = args
+                                .first()
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let display_name = args
+                                .get(1)
+                                .and_then(Value::as_str)
+                                .unwrap_or(&name)
+                                .to_string();
+                            let description = args
+                                .get(2)
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let input_schema = args.get(3).cloned().unwrap_or(json!({}));
+                            if let Ok(mut reg) = wb.ai_mcp.write() {
+                                reg.register_tool(LanguageModelToolDef {
+                                    name,
+                                    display_name,
+                                    description,
+                                    input_schema,
+                                });
+                            }
+                            Ok(Value::Null)
+                        }
+                        "$unregisterTool" => {
+                            if let Some(name) = args.first().and_then(Value::as_str) {
+                                if let Ok(mut reg) = wb.ai_mcp.write() {
+                                    reg.unregister_tool(name);
+                                }
+                            }
+                            Ok(Value::Null)
+                        }
+                        _ => Ok(Value::Null),
+                    }
+                })
+            }),
+        );
+    }
+    {
+        let wb = Weak::clone(&weak);
+        router.register_proxy(
+            MainContextId::MainThreadChatAgents as u16,
+            Arc::new(move |method, args, _tok| {
+                let wb = Weak::clone(&wb);
+                Box::pin(async move {
+                    let Some(wb) = wb.upgrade() else {
+                        return Ok(Value::Null);
+                    };
+                    if let Ok(mut reg) = wb.ai_mcp.write() {
+                        match method.as_str() {
+                            "$registerParticipant" => {
+                                let id = args
+                                    .first()
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let name = args
+                                    .get(1)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(&id)
+                                    .to_string();
+                                let description = args
+                                    .get(2)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let commands = args
+                                    .get(3)
+                                    .and_then(Value::as_array)
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(Value::as_str)
+                                            .map(str::to_string)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                reg.register_chat_participant(ChatParticipantRecord {
+                                    id,
+                                    name,
+                                    description,
+                                    commands,
+                                });
+                            }
+                            "$unregisterParticipant" => {
+                                if let Some(id) = args.first().and_then(Value::as_str) {
+                                    reg.unregister_chat_participant(id);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(Value::Null)
+                })
+            }),
+        );
+    }
+    {
+        let wb = Weak::clone(&weak);
+        router.register_proxy(
+            MainContextId::MainThreadMcp as u16,
+            Arc::new(move |method, args, _tok| {
+                let wb = Weak::clone(&wb);
+                Box::pin(async move {
+                    let Some(wb) = wb.upgrade() else {
+                        return Ok(Value::Null);
+                    };
+                    if let Ok(mut reg) = wb.ai_mcp.write() {
+                        match method.as_str() {
+                            "$registerServer" => {
+                                if let Some(val) = args.first() {
+                                    if let Ok(def) =
+                                        serde_json::from_value::<McpServerDefinition>(val.clone())
+                                    {
+                                        reg.register_mcp_server(def);
+                                    }
+                                }
+                            }
+                            "$unregisterServer" => {
+                                if let Some(id) = args.first().and_then(Value::as_str) {
+                                    reg.unregister_mcp_server(id);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(Value::Null)
+                })
+            }),
+        );
+    }
 }
 
 fn secret_rpc_err(err: oxide_platform::SecretError) -> RpcErrorBody {
@@ -1324,6 +1645,98 @@ mod tests {
             1
         );
         assert!(!wb.tasks.list_runs().is_empty());
+
+        wb.ext_host.js_host().shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn phase5_webviews_notebooks_and_ai_mcp_drive_live_workbench_e2e() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let handler = ExtensionHandler::new(ConverterConfig {
+            store_dir: tmp.path().join("store"),
+            ..ConverterConfig::default()
+        })
+        .expect("handler");
+
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("extension/package.json", opts).expect("pkg");
+            zip.write_all(
+                br#"{
+                "name": "p5-suite",
+                "publisher": "qa",
+                "version": "1.0.0",
+                "main": "./extension.js",
+                "contributes": {
+                    "commands": [{ "command": "qa.runPhase5", "title": "QA: Phase 5" }]
+                }
+            }"#,
+            )
+            .expect("write pkg");
+            zip.start_file("extension/extension.js", opts).expect("js");
+            zip.write_all(
+                br##"
+                const vscode = require('vscode');
+                exports.activate = (ctx) => {
+                    ctx.subscriptions.push(
+                        vscode.commands.registerCommand('qa.runPhase5', async () => {
+                            const panel = vscode.window.createWebviewPanel('oxide.diagram', 'DrawIO', 1, { enableScripts: true });
+                            panel.webview.html = '<div id="canvas">Diagram</div>';
+                            await panel.webview.postMessage({ action: 'render' });
+                            vscode.window.registerCustomEditorProvider('oxide.drawio', {});
+                            vscode.notebooks.createNotebookController('py-kernel', 'jupyter-notebook', 'Python 3');
+                            vscode.lm.registerTool('repo_grep', { displayName: 'Repo Grep', description: 'Search code' });
+                            vscode.chat.createChatParticipant('oxide.assistant', () => {});
+                            vscode.mcp.registerMcpServerDefinitionProvider('local-mcp', {
+                                provideMcpServerDefinitions: () => [{ id: 'mcp.docs', label: 'Docs MCP', command: 'mcp-docs', args: ['--stdio'] }]
+                            });
+                            return 'PHASE5_OK';
+                        })
+                    );
+                };
+                "##,
+            )
+            .expect("write js");
+            zip.finish().expect("finish");
+        }
+
+        let converted = handler
+            .convert_vsix_bytes(&cursor.into_inner(), true)
+            .expect("convert");
+        let wb = Arc::new(OxideWorkbench::new(WorkspaceTrustState::Trusted));
+        bind_main_thread_rpc(&wb);
+        wb.mount_converted_extension(&converted).expect("mount");
+
+        let res = wb
+            .ext_host
+            .execute_extension_command("qa.runPhase5", vec![], CancellationToken::none())
+            .await
+            .expect("exec p5");
+        assert_eq!(res, json!("PHASE5_OK"));
+
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        {
+            let wv = wb.webviews.read().expect("wv");
+            assert_eq!(wv.list_panels().len(), 1);
+            assert!(wv.list_panels()[0].html.contains("Diagram"));
+            assert_eq!(wv.list_custom_editors().len(), 1);
+            assert_eq!(wb.notebooks.read().expect("nb").list_controllers().len(), 1);
+            let ai = wb.ai_mcp.read().expect("ai");
+            assert_eq!(ai.list_tools().len(), 1);
+            assert_eq!(ai.list_chat_participants().len(), 1);
+            assert_eq!(ai.list_mcp_servers().len(), 1);
+        }
 
         wb.ext_host.js_host().shutdown().await;
     }
