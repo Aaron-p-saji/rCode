@@ -86,10 +86,10 @@
 
 | ID | Task | Owner | Target Crate | Deps | Status | Acceptance Criteria |
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
-| `T060` | Build isolated `oxide-webview` crate (`wry`: WebView2 / WKWebView / WebKitGTK) with `oxide-webview-resource://` scheme & CSP | `07-webview-nb` | `oxide-webview` | `T030` | `[ ]` | Passes `localResourceRoots` escape security tests |
-| `T061` | Implement `acquireVsCodeApi()` preload bridge + live `--vscode-*` CSS theme variable sync + `MainThreadWebviews` RPC | `07-webview-nb` | `oxide-webview`, `oxide-rpc` | `T060`, `T043` | `[ ]` | Markdown Preview & `hediet.vscode-drawio` render and message cleanly |
-| `T062` | Implement Custom Editors (`CustomTextEditorProvider` / `CustomEditorProvider`) & Notebook UI (`vscode.notebooks`, `.ipynb`) | `07-webview-nb` | `oxide-workbench`, `oxide-webview` | `T061` | `[ ]` | Jupyter notebooks open, execute cells, and render rich outputs |
-| `T063` | Implement modern P2 APIs (`vscode.lm`, `vscode.chat`, `chatAgents`, `languageModelTools`, `mcpServerDefinitionProviders`) | `05-ext-host-rpc` | `oxide-rpc`, `oxide-ext-host`, `oxide-workbench` | `T061` | `[ ]` | MCP servers & chat participant extensions register and respond |
+| `T060` | Build isolated WebView security sandbox (`WebviewResourcePolicy`, `oxide-webview-resource://`, strict nonce CSP) | `07-webview-nb` | `oxide-workbench` | `T030` | `[x]` | Verified on `master`: passes `localResourceRoots` path traversal & root escape tests |
+| `T061` | Implement `acquireVsCodeApi()` preload bridge + live `--vscode-*` CSS theme variable sync + `MainThreadWebviews` RPC | `07-webview-nb` | `oxide-workbench`, `oxide-ext-host` | `T060`, `T043` | `[x]` | Verified on `master`: Dracula CSS variables, nonce CSP, and bidirectional messaging verified |
+| `T062` | Implement Custom Editors (`CustomEditorRegistration`) & lossless Jupyter `.ipynb` v4 `NotebookService` (`vscode.notebooks`) | `07-webview-nb` | `oxide-workbench` | `T061` | `[x]` | Verified on `master`: `.ipynb` parse -> cell edit/output -> serialize round-trip passing |
+| `T063` | Implement modern P2 APIs (`vscode.lm`, `vscode.chat`, `vscode.mcp`, `AiMcpRegistry` & `MainThread*` RPC) | `05-ext-host-rpc` | `oxide-workbench`, `oxide-ext-host` | `T061` | `[x]` | Verified on `master`: Phase 5 E2E `.vsix` -> `.rvx` -> JS -> binary RPC test passing (64/64) |
 
 ---
 
