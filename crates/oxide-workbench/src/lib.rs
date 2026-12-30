@@ -35,7 +35,7 @@ pub use contrib::git::{
 pub use contrib::git_pro::{
     BlameLineInfo, CommitDetail, CommitFileStat, CommitGraphRow, ContributorStat, FileBlameMap,
     GitGraphData, GitProService, GitRefBadge, GitRefKind, GitRemoteInfo, GitTagInfo,
-    GitWorktreeInfo, GraphEdge, RefComparison, StashEntry,
+    GitWorktreeInfo, GraphEdge, RefComparison, StashEntry, SwimlaneNode,
 };
 pub use contrib::lsp::{
     read_lsp_message, write_lsp_message, LspClient, LspCompletionItem, LspError, LspHover,

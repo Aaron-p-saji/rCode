@@ -329,13 +329,13 @@ impl OxideDesktopApp {
         }
         if let Some(sub_tab) = outcome.open_gitlens_sidebar {
             self.git_pro.active_sub_tab = sub_tab;
-            self.switch_activity(ActivityView::GitLens);
+            self.switch_activity(ActivityView::GitGraph);
         }
         if outcome.toggle_inline_blame {
             self.prefs.gitlens_current_line_blame = !self.prefs.gitlens_current_line_blame;
             self.settings_store.set_key(
                 SettingsScope::User,
-                "gitlens.currentLine.enabled",
+                "oxideGit.currentLineBlame.enabled",
                 serde_json::Value::Bool(self.prefs.gitlens_current_line_blame),
                 &self.workbench,
             );
@@ -344,7 +344,7 @@ impl OxideDesktopApp {
             self.prefs.gitlens_heatmap_gutter = !self.prefs.gitlens_heatmap_gutter;
             self.settings_store.set_key(
                 SettingsScope::User,
-                "gitlens.heatmap.enabled",
+                "oxideGit.blameHeatmap.enabled",
                 serde_json::Value::Bool(self.prefs.gitlens_heatmap_gutter),
                 &self.workbench,
             );
@@ -1101,32 +1101,32 @@ impl OxideDesktopApp {
                 category: QuickPickCategory::Command,
             },
             QuickPickItem {
-                id: "gitlens.openGraph".into(),
-                label: "GitLens: Open Commit Graph (Pro · Built-In Free)".into(),
+                id: "gitgraph.openGraph".into(),
+                label: "Git Graph: Open Commit Graph".into(),
                 description: Some("Multi-lane DAG + Inspector".into()),
                 category: QuickPickCategory::Command,
             },
             QuickPickItem {
-                id: "gitlens.toggleBlame".into(),
-                label: "GitLens: Toggle Current Line Blame".into(),
-                description: Some("Inline Ghost & Status Bar".into()),
+                id: "gitgraph.toggleBlame".into(),
+                label: "Git Graph: Toggle Current Line Blame".into(),
+                description: Some("Inline Annotation & Status Bar".into()),
                 category: QuickPickCategory::Command,
             },
             QuickPickItem {
-                id: "gitlens.toggleHeatmap".into(),
-                label: "GitLens: Toggle File Blame Heatmap Gutter".into(),
+                id: "gitgraph.toggleHeatmap".into(),
+                label: "Git Graph: Toggle File Blame Heatmap Gutter".into(),
                 description: Some("Age Heatmap + Author Gutter".into()),
                 category: QuickPickCategory::Command,
             },
             QuickPickItem {
-                id: "gitlens.openSidebar".into(),
-                label: "GitLens: Focus GitLens Pro Sidebar".into(),
-                description: Some("History, Stashes, Worktrees, Insights".into()),
+                id: "gitgraph.openSidebar".into(),
+                label: "Git Graph: Focus Git Graph Sidebar".into(),
+                description: Some("History, Stashes, Worktrees, Contributors".into()),
                 category: QuickPickCategory::Command,
             },
             QuickPickItem {
-                id: "gitlens.compareRefs".into(),
-                label: "GitLens: Search & Compare References...".into(),
+                id: "gitgraph.compareRefs".into(),
+                label: "Git Graph: Search & Compare References...".into(),
                 description: Some("Diff branches, tags & commits".into()),
                 category: QuickPickCategory::Command,
             },
@@ -1333,37 +1333,37 @@ impl OxideDesktopApp {
                 "view.toggleMinimap" => self.prefs.minimap_enabled = !self.prefs.minimap_enabled,
                 "lsp.startActive" => self.start_lsp_for_active_file(),
                 "git.refresh" => self.refresh_git_status(),
-                "gitlens.openGraph" => {
+                "gitgraph.openGraph" => {
                     self.commit_graph_tab_open = true;
                     self.center_mode = ActiveCenterTab::CommitGraph;
                     if let Some(root) = self.git_repo_root() {
                         self.git_pro.refresh_graph(&root);
                     }
                 }
-                "gitlens.toggleBlame" => {
+                "gitgraph.toggleBlame" => {
                     self.prefs.gitlens_current_line_blame = !self.prefs.gitlens_current_line_blame;
                     self.settings_store.set_key(
                         SettingsScope::User,
-                        "gitlens.currentLine.enabled",
+                        "oxideGit.currentLineBlame.enabled",
                         serde_json::Value::Bool(self.prefs.gitlens_current_line_blame),
                         &self.workbench,
                     );
                 }
-                "gitlens.toggleHeatmap" => {
+                "gitgraph.toggleHeatmap" => {
                     self.prefs.gitlens_heatmap_gutter = !self.prefs.gitlens_heatmap_gutter;
                     self.settings_store.set_key(
                         SettingsScope::User,
-                        "gitlens.heatmap.enabled",
+                        "oxideGit.blameHeatmap.enabled",
                         serde_json::Value::Bool(self.prefs.gitlens_heatmap_gutter),
                         &self.workbench,
                     );
                 }
-                "gitlens.openSidebar" => {
-                    self.switch_activity(ActivityView::GitLens);
+                "gitgraph.openSidebar" => {
+                    self.switch_activity(ActivityView::GitGraph);
                 }
-                "gitlens.compareRefs" => {
+                "gitgraph.compareRefs" => {
                     self.git_pro.active_sub_tab = GitProSubTab::Compare;
-                    self.switch_activity(ActivityView::GitLens);
+                    self.switch_activity(ActivityView::GitGraph);
                 }
                 _ => {}
             }
@@ -2407,9 +2407,9 @@ impl OxideDesktopApp {
                         ext_count,
                     ),
                     (
-                        Codicon::Graph,
-                        "GitLens Pro (Built-In Free — Commit Graph, Blame, Stashes, Worktrees & Insights)",
-                        ActivityView::GitLens,
+                        Codicon::GitGraphIcon,
+                        "Git Graph & History (Commits, Blame, Stashes, Worktrees & Compare)",
+                        ActivityView::GitGraph,
                         0,
                     ),
                 ];
@@ -2426,11 +2426,11 @@ impl OxideDesktopApp {
                                 l.primary_sidebar_visible = true;
                             }
                         }
-                        if view == ActivityView::SourceControl || view == ActivityView::GitLens {
+                        if view == ActivityView::SourceControl || view == ActivityView::GitGraph {
                             self.refresh_git_status();
                             if let Some(root) = self.git_repo_root() {
                                 self.git_pro.refresh_graph(&root);
-                                if view == ActivityView::GitLens {
+                                if view == ActivityView::GitGraph {
                                     self.git_pro.refresh_pro_views(&root);
                                 }
                             }
@@ -2567,7 +2567,7 @@ impl OxideDesktopApp {
                             );
                         }
                     }
-                    ActivityView::GitLens => {
+                    ActivityView::GitGraph => {
                         let repo_root = self.git_repo_root();
                         let active_rel = self.active_file_repo_rel_path();
                         let sidebar_ctx = crate::ui::git_pro_view::GitLensSidebarCtx {
@@ -4073,7 +4073,7 @@ impl OxideDesktopApp {
                                 {
                                     let sb_txt = format_status_bar_blame(&binfo);
                                     let sb_tip = format!(
-                                        "GitLens Pro (Built-In Free)\n{}\nClick to inspect commit in Commit Graph",
+                                        "Git Blame\n{}\nClick to inspect commit in Commit Graph",
                                         format_inline_blame_ghost(&binfo)
                                     );
                                     if status_bar_pill(
@@ -4087,8 +4087,10 @@ impl OxideDesktopApp {
                                     {
                                         if let Some(root) = self.git_repo_root() {
                                             if !binfo.is_uncommitted {
-                                                self.git_pro
-                                                    .request_inspect_commit(&root, binfo.sha.clone());
+                                                self.git_pro.request_inspect_commit(
+                                                    &root,
+                                                    binfo.sha.clone(),
+                                                );
                                             }
                                             self.commit_graph_tab_open = true;
                                             self.center_mode = ActiveCenterTab::CommitGraph;
@@ -5263,7 +5265,7 @@ impl OxideDesktopApp {
                                 );
                             }
 
-                            // GitLens Pro Commit Graph Tab (`Commit Graph ×`)
+                            // Commit Graph Tab (`Commit Graph ×`)
                             if self.commit_graph_tab_open {
                                 let is_active = self.center_mode == ActiveCenterTab::CommitGraph;
                                 let fill = if is_active {
@@ -5279,7 +5281,7 @@ impl OxideDesktopApp {
                                             ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
                                             inline_icon(
                                                 ui,
-                                                Codicon::Graph,
+                                                Codicon::GitGraphIcon,
                                                 12.0,
                                                 palette.link_fg,
                                             );
@@ -5363,10 +5365,10 @@ impl OxideDesktopApp {
                                 }
                                 if icon_button(
                                     ui,
-                                    Codicon::Graph,
+                                    Codicon::GitGraphIcon,
                                     22.0,
                                     13.0,
-                                    "Open GitLens Pro Commit Graph (Built-In Free)",
+                                    "Open Commit Graph",
                                     if self.center_mode == ActiveCenterTab::CommitGraph {
                                         palette.link_fg
                                     } else {
@@ -5387,7 +5389,7 @@ impl OxideDesktopApp {
                                     Codicon::Flame,
                                     22.0,
                                     13.0,
-                                    "Toggle GitLens Pro Blame Heatmap Gutter",
+                                    "Toggle Blame Heatmap Gutter",
                                     if self.prefs.gitlens_heatmap_gutter {
                                         Color32::from_rgb(0xF9, 0x73, 0x16)
                                     } else {
@@ -5401,7 +5403,7 @@ impl OxideDesktopApp {
                                         !self.prefs.gitlens_heatmap_gutter;
                                     self.settings_store.set_key(
                                         SettingsScope::User,
-                                        "gitlens.heatmap.enabled",
+                                        "oxideGit.blameHeatmap.enabled",
                                         serde_json::Value::Bool(self.prefs.gitlens_heatmap_gutter),
                                         &self.workbench,
                                     );
@@ -5411,7 +5413,7 @@ impl OxideDesktopApp {
                                     Codicon::GitCommit,
                                     22.0,
                                     13.0,
-                                    "Toggle GitLens Pro Current-Line Blame",
+                                    "Toggle Current-Line Blame",
                                     if self.prefs.gitlens_current_line_blame {
                                         palette.link_fg
                                     } else {
@@ -5425,7 +5427,7 @@ impl OxideDesktopApp {
                                         !self.prefs.gitlens_current_line_blame;
                                     self.settings_store.set_key(
                                         SettingsScope::User,
-                                        "gitlens.currentLine.enabled",
+                                        "oxideGit.currentLineBlame.enabled",
                                         serde_json::Value::Bool(
                                             self.prefs.gitlens_current_line_blame,
                                         ),
@@ -5791,7 +5793,7 @@ impl OxideDesktopApp {
                                                             .size(11.0)
                                                             .color(palette.link_fg),
                                                     )
-                                                    .on_hover_text("Inspect commit in GitLens Pro Commit Graph")
+                                                    .on_hover_text("Inspect commit in Commit Graph")
                                                     .clicked()
                                                 {
                                                     inspect_blame_sha = Some(cur_blame.sha.clone());
@@ -6119,7 +6121,7 @@ impl OxideDesktopApp {
                                                         let hover_msg = if let Some(bi) = blame_info
                                                         {
                                                             format!(
-                                                                "GitLens Blame: {}\nClick heatmap to inspect commit (right side toggles breakpoint)",
+                                                                "Git Blame: {}\nClick heatmap to inspect commit (right side toggles breakpoint)",
                                                                 format_inline_blame_ghost(bi)
                                                             )
                                                         } else if let Some((_, msg)) =

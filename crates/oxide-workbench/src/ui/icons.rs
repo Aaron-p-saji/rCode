@@ -16,6 +16,8 @@ use egui::{
 pub enum Codicon {
     /// Custom OxideCode blue chevron-ribbon brand mark for the Title Bar & Welcome tab.
     OxideLogo,
+    /// Crisp circular branch-graph vector icon for the native Git Graph Activity Bar & tab.
+    GitGraphIcon,
     // Activity Bar & Navigation
     Explorer,
     Search,
@@ -132,7 +134,7 @@ impl Codicon {
     /// Returns the exact Unicode Private Use Area codepoint in `@vscode/codicons` (`codicon.ttf`).
     pub fn glyph(self) -> Option<char> {
         let cp: u32 = match self {
-            Self::OxideLogo => return None,
+            Self::OxideLogo | Self::GitGraphIcon => return None,
             Self::Explorer => 0xEAF0,           // files
             Self::Search => 0xEA6D,             // search
             Self::SourceControl => 0xEA68,      // source-control
@@ -253,6 +255,32 @@ pub fn paint_codicon(painter: &Painter, rect: Rect, icon: Codicon, color: Color3
             FontId::new(size, codicon_family()),
             color,
         );
+        return;
+    }
+
+    if icon == Codicon::GitGraphIcon {
+        // Crisp circular Git Graph branch icon (outer circle + vertical trunk + curved side branch)
+        let c = rect.center();
+        let r = rect.width().min(rect.height()) * 0.43;
+        let sw = (r * 0.16).clamp(1.2, 1.8);
+        painter.circle_stroke(c, r, Stroke::new(sw, color));
+        let lx = c.x - r * 0.22;
+        let rx = c.x + r * 0.30;
+        let ty = c.y - r * 0.46;
+        let by = c.y + r * 0.46;
+        let my = c.y - r * 0.04;
+        painter.line_segment(
+            [pos2(lx, ty + r * 0.14), pos2(lx, by - r * 0.14)],
+            Stroke::new(sw, color),
+        );
+        painter.line_segment(
+            [pos2(lx, by - r * 0.18), pos2(rx, my + r * 0.14)],
+            Stroke::new(sw, color),
+        );
+        let dot_r = (r * 0.17).clamp(1.4, 2.2);
+        painter.circle_filled(pos2(lx, ty), dot_r, color);
+        painter.circle_filled(pos2(lx, by), dot_r, color);
+        painter.circle_filled(pos2(rx, my), dot_r, color);
         return;
     }
 

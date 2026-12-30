@@ -111,10 +111,12 @@ impl EditorPreferences {
                 (self.terminal_font_size - d.terminal_font_size).abs() > 0.01
             }
             "extensions.autoUpdate" => self.auto_update_extensions != d.auto_update_extensions,
-            "gitlens.currentLine.enabled" => {
+            "oxideGit.currentLineBlame.enabled" | "gitlens.currentLine.enabled" => {
                 self.gitlens_current_line_blame != d.gitlens_current_line_blame
             }
-            "gitlens.heatmap.enabled" => self.gitlens_heatmap_gutter != d.gitlens_heatmap_gutter,
+            "oxideGit.blameHeatmap.enabled" | "gitlens.heatmap.enabled" => {
+                self.gitlens_heatmap_gutter != d.gitlens_heatmap_gutter
+            }
             _ => false,
         }
     }
@@ -148,10 +150,12 @@ impl EditorPreferences {
             "workbench.iconTheme" => self.icon_theme = d.icon_theme,
             "terminal.integrated.fontSize" => self.terminal_font_size = d.terminal_font_size,
             "extensions.autoUpdate" => self.auto_update_extensions = d.auto_update_extensions,
-            "gitlens.currentLine.enabled" => {
+            "oxideGit.currentLineBlame.enabled" | "gitlens.currentLine.enabled" => {
                 self.gitlens_current_line_blame = d.gitlens_current_line_blame
             }
-            "gitlens.heatmap.enabled" => self.gitlens_heatmap_gutter = d.gitlens_heatmap_gutter,
+            "oxideGit.blameHeatmap.enabled" | "gitlens.heatmap.enabled" => {
+                self.gitlens_heatmap_gutter = d.gitlens_heatmap_gutter
+            }
             _ => {}
         }
     }
@@ -182,8 +186,8 @@ impl EditorPreferences {
             "files.insertFinalNewline": self.insert_final_newline,
             "terminal.integrated.fontSize": self.terminal_font_size,
             "extensions.autoUpdate": self.auto_update_extensions,
-            "gitlens.currentLine.enabled": self.gitlens_current_line_blame,
-            "gitlens.heatmap.enabled": self.gitlens_heatmap_gutter,
+            "oxideGit.currentLineBlame.enabled": self.gitlens_current_line_blame,
+            "oxideGit.blameHeatmap.enabled": self.gitlens_heatmap_gutter,
         });
         serde_json::to_string_pretty(&obj).unwrap_or_else(|_| "{}".into())
     }
@@ -277,12 +281,17 @@ impl EditorPreferences {
             self.auto_update_extensions = au;
         }
         if let Some(gl) = map
-            .get("gitlens.currentLine.enabled")
+            .get("oxideGit.currentLineBlame.enabled")
+            .or_else(|| map.get("gitlens.currentLine.enabled"))
             .and_then(|x| x.as_bool())
         {
             self.gitlens_current_line_blame = gl;
         }
-        if let Some(gh) = map.get("gitlens.heatmap.enabled").and_then(|x| x.as_bool()) {
+        if let Some(gh) = map
+            .get("oxideGit.blameHeatmap.enabled")
+            .or_else(|| map.get("gitlens.heatmap.enabled"))
+            .and_then(|x| x.as_bool())
+        {
             self.gitlens_heatmap_gutter = gh;
         }
         let new_theme = map
@@ -1466,11 +1475,12 @@ impl SettingsViewState {
                                 }
                             }
 
-                            let gl_blame_mod = prefs.is_modified("gitlens.currentLine.enabled");
+                            let gl_blame_mod =
+                                prefs.is_modified("oxideGit.currentLineBlame.enabled");
                             if in_cat(SettingsCategory::Features)
                                 && setting_matches_query(
-                                    "gitlens.currentLine.enabled",
-                                    "GitLens: Current Line Blame",
+                                    "oxideGit.currentLineBlame.enabled",
+                                    "Git: Current Line Blame",
                                     "Show inline Git blame annotation on the active editor line and status bar.",
                                     &self.search_query,
                                     gl_blame_mod,
@@ -1479,7 +1489,7 @@ impl SettingsViewState {
                                 let mut reset = false;
                                 render_setting_card(
                                     ui,
-                                    "GitLens (Built-In Pro):",
+                                    "Git Graph:",
                                     "Current Line Blame",
                                     "Shows author, relative age, and commit summary inline for the active line and in the Status Bar.",
                                     gl_blame_mod,
@@ -1488,20 +1498,20 @@ impl SettingsViewState {
                                     |ui| {
                                         ui.checkbox(
                                             &mut prefs.gitlens_current_line_blame,
-                                            "Enable inline GitLens blame annotation",
+                                            "Enable inline current-line blame annotation",
                                         );
                                     },
                                 );
                                 if reset {
-                                    prefs.reset_key("gitlens.currentLine.enabled");
+                                    prefs.reset_key("oxideGit.currentLineBlame.enabled");
                                 }
                             }
 
-                            let gl_heat_mod = prefs.is_modified("gitlens.heatmap.enabled");
+                            let gl_heat_mod = prefs.is_modified("oxideGit.blameHeatmap.enabled");
                             if in_cat(SettingsCategory::Features)
                                 && setting_matches_query(
-                                    "gitlens.heatmap.enabled",
-                                    "GitLens: Blame Heatmap Gutter",
+                                    "oxideGit.blameHeatmap.enabled",
+                                    "Git: Blame Heatmap Gutter",
                                     "Show per-line commit age heatmap bars and author annotations in the editor gutter.",
                                     &self.search_query,
                                     gl_heat_mod,
@@ -1510,7 +1520,7 @@ impl SettingsViewState {
                                 let mut reset = false;
                                 render_setting_card(
                                     ui,
-                                    "GitLens (Built-In Pro):",
+                                    "Git Graph:",
                                     "Blame Heatmap Gutter",
                                     "Displays a color-coded commit age heatmap bar and compact blame column alongside editor line numbers.",
                                     gl_heat_mod,
@@ -1519,12 +1529,12 @@ impl SettingsViewState {
                                     |ui| {
                                         ui.checkbox(
                                             &mut prefs.gitlens_heatmap_gutter,
-                                            "Show GitLens Pro blame heatmap gutter",
+                                            "Show commit-age blame heatmap gutter",
                                         );
                                     },
                                 );
                                 if reset {
-                                    prefs.reset_key("gitlens.heatmap.enabled");
+                                    prefs.reset_key("oxideGit.blameHeatmap.enabled");
                                 }
                             }
 
