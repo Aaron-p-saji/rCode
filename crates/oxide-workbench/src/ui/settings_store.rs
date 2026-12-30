@@ -381,13 +381,15 @@ impl SettingsStore {
             prefs.auto_update_extensions = au;
         }
         if let Some(gl) = self
-            .get_effective("gitlens.currentLine.enabled")
+            .get_effective("oxideGit.currentLineBlame.enabled")
+            .or_else(|| self.get_effective("gitlens.currentLine.enabled"))
             .and_then(|v| v.as_bool())
         {
             prefs.gitlens_current_line_blame = gl;
         }
         if let Some(gh) = self
-            .get_effective("gitlens.heatmap.enabled")
+            .get_effective("oxideGit.blameHeatmap.enabled")
+            .or_else(|| self.get_effective("gitlens.heatmap.enabled"))
             .and_then(|v| v.as_bool())
         {
             prefs.gitlens_heatmap_gutter = gh;
@@ -494,11 +496,11 @@ impl SettingsStore {
             Value::Bool(prefs.auto_update_extensions),
         );
         map.insert(
-            "gitlens.currentLine.enabled".into(),
+            "oxideGit.currentLineBlame.enabled".into(),
             Value::Bool(prefs.gitlens_current_line_blame),
         );
         map.insert(
-            "gitlens.heatmap.enabled".into(),
+            "oxideGit.blameHeatmap.enabled".into(),
             Value::Bool(prefs.gitlens_heatmap_gutter),
         );
 

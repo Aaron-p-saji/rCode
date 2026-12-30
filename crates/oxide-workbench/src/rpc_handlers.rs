@@ -11,7 +11,7 @@ use crate::{
 };
 use oxide_base::Uri;
 use oxide_editor::{DiagnosticSeverity, Position, Range, TextEdit};
-use oxide_platform::{AuthenticationProviderInfo, ConfigScope};
+use oxide_platform::{AuthenticationProviderInfo, ConfigScope, ContextValue};
 use oxide_rpc::{MainContextId, RpcErrorBody};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -53,6 +53,32 @@ pub fn bind_main_thread_rpc(workbench: &Arc<OxideWorkbench>) {
                         "$executeCommand" => {
                             let cmd_id = args.first().and_then(Value::as_str).unwrap_or("");
                             let rest = if args.len() > 1 { &args[1..] } else { &[] };
+                            if cmd_id == "setContext" {
+                                if let Some(key) = rest.first().and_then(Value::as_str) {
+                                    match rest.get(1) {
+                                        Some(Value::Bool(b)) => {
+                                            wb.context_keys.set(key, ContextValue::Bool(*b));
+                                        }
+                                        Some(Value::Number(n)) => {
+                                            wb.context_keys.set(
+                                                key,
+                                                ContextValue::Number(n.as_f64().unwrap_or(0.0)),
+                                            );
+                                        }
+                                        Some(Value::String(s)) => {
+                                            wb.context_keys.set(key, ContextValue::Text(s.clone()));
+                                        }
+                                        Some(Value::Null) | None => {
+                                            wb.context_keys.remove(key);
+                                        }
+                                        Some(other) => {
+                                            wb.context_keys
+                                                .set(key, ContextValue::Text(other.to_string()));
+                                        }
+                                    }
+                                }
+                                return Ok(Value::Null);
+                            }
                             wb.commands.execute(cmd_id, rest).map_err(|e| RpcErrorBody {
                                 name: "CommandError".into(),
                                 message: e.to_string(),
@@ -61,6 +87,9 @@ pub fn bind_main_thread_rpc(workbench: &Arc<OxideWorkbench>) {
                         }
                         "$getCommands" => {
                             let mut list = wb.commands.list_ids();
+                            if !list.iter().any(|c| c == "setContext") {
+                                list.push("setContext".to_string());
+                            }
                             if let Ok(ext_cmds) = wb.ext_commands.read() {
                                 for c in ext_cmds.iter() {
                                     if !list.contains(c) {
