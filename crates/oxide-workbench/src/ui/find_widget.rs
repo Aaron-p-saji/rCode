@@ -1,7 +1,7 @@
 //! Floating In-Editor Find & Replace Widget modeled on
 //! `microsoft/vscode/src/vs/editor/contrib/find/browser/findWidget.ts`.
 
-use crate::ui::icons::{icon_button, Codicon};
+use crate::ui::icons::{icon_button, paint_codicon, Codicon};
 use crate::ui::theme_bridge::ResolvedUiPalette;
 use egui::{
     pos2, vec2, Align, Color32, CornerRadius, Key, Layout, Margin, Order, Pos2, RichText, Sense,
@@ -332,30 +332,30 @@ impl FindReplaceWidget {
                                                     }
                                                 }
 
-                                                if option_toggle_pill(
+                                                if option_toggle_icon(
                                                     ui,
-                                                    "Aa",
-                                                    "Match Case",
+                                                    Codicon::CaseSensitive,
+                                                    "Match Case (Alt+C)",
                                                     self.case_sensitive,
                                                     palette,
                                                 ) {
                                                     self.case_sensitive = !self.case_sensitive;
                                                     changed = true;
                                                 }
-                                                if option_toggle_pill(
+                                                if option_toggle_icon(
                                                     ui,
-                                                    "ab",
-                                                    "Match Whole Word",
+                                                    Codicon::WholeWord,
+                                                    "Match Whole Word (Alt+W)",
                                                     self.whole_word,
                                                     palette,
                                                 ) {
                                                     self.whole_word = !self.whole_word;
                                                     changed = true;
                                                 }
-                                                if option_toggle_pill(
+                                                if option_toggle_icon(
                                                     ui,
-                                                    ".*",
-                                                    "Use Regular Expression",
+                                                    Codicon::Regex,
+                                                    "Use Regular Expression (Alt+R)",
                                                     self.use_regex,
                                                     palette,
                                                 ) {
@@ -399,12 +399,12 @@ impl FindReplaceWidget {
                                         ),
                                     );
 
-                                    // Prev / Next / Close controls
+                                    // Prev / Next / Close controls using official VS Code Codicons
                                     if icon_button(
                                         ui,
-                                        Codicon::ArrowLeft,
+                                        Codicon::ArrowUp,
                                         20.0,
-                                        11.0,
+                                        14.0,
                                         "Previous Match (Shift+Enter / Shift+F3)",
                                         palette.editor_fg,
                                         palette.hover_bg,
@@ -415,9 +415,9 @@ impl FindReplaceWidget {
                                     }
                                     if icon_button(
                                         ui,
-                                        Codicon::ArrowRight,
+                                        Codicon::ArrowDown,
                                         20.0,
-                                        11.0,
+                                        14.0,
                                         "Next Match (Enter / F3)",
                                         palette.editor_fg,
                                         palette.hover_bg,
@@ -430,7 +430,7 @@ impl FindReplaceWidget {
                                         ui,
                                         Codicon::CloseX,
                                         20.0,
-                                        10.0,
+                                        14.0,
                                         "Close (Escape)",
                                         palette.muted_fg,
                                         palette.hover_bg,
@@ -478,10 +478,16 @@ impl FindReplaceWidget {
                                                 }
                                             });
 
-                                        if (ui
-                                            .small_button("Replace")
-                                            .on_hover_text("Replace Current Match (Enter)")
-                                            .clicked()
+                                        if (icon_button(
+                                            ui,
+                                            Codicon::Replace,
+                                            22.0,
+                                            15.0,
+                                            "Replace (Enter)",
+                                            palette.editor_fg,
+                                            palette.hover_bg,
+                                        )
+                                        .clicked()
                                             || enter_replace)
                                             && self.replace_current(text)
                                         {
@@ -491,10 +497,16 @@ impl FindReplaceWidget {
                                                 .get(self.current_index)
                                                 .map(|m| m.line);
                                         }
-                                        if ui
-                                            .small_button("All")
-                                            .on_hover_text("Replace All Matches")
-                                            .clicked()
+                                        if icon_button(
+                                            ui,
+                                            Codicon::ReplaceAll,
+                                            22.0,
+                                            15.0,
+                                            "Replace All (Ctrl+Alt+Enter)",
+                                            palette.editor_fg,
+                                            palette.hover_bg,
+                                        )
+                                        .clicked()
                                             && self.replace_all(text) > 0
                                         {
                                             outcome.text_modified = true;
@@ -510,31 +522,30 @@ impl FindReplaceWidget {
     }
 }
 
-fn option_toggle_pill(
+fn option_toggle_icon(
     ui: &mut egui::Ui,
-    label: &str,
+    icon: Codicon,
     tooltip: &str,
     active: bool,
     palette: &ResolvedUiPalette,
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(20.0, 18.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
     if active {
         ui.painter().rect(
             rect,
-            CornerRadius::same(2),
+            CornerRadius::same(3),
             palette.input_option_active_bg,
             Stroke::new(1.0_f32, palette.input_option_active_border),
             egui::StrokeKind::Inside,
         );
     } else if resp.hovered() {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(2), palette.hover_bg);
+            .rect_filled(rect, CornerRadius::same(3), palette.hover_bg);
     }
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        egui::FontId::monospace(10.0),
+    paint_codicon(
+        ui.painter(),
+        egui::Rect::from_center_size(rect.center(), vec2(15.0, 15.0)),
+        icon,
         if active {
             Color32::WHITE
         } else {
