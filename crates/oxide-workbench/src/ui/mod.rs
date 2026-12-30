@@ -6,6 +6,7 @@ pub mod editor_widgets;
 pub mod explorer_view;
 pub mod extensions_view;
 pub mod find_widget;
+pub mod fonts;
 pub mod icons;
 pub mod notifications_center;
 pub mod quick_access;
@@ -28,9 +29,11 @@ pub use explorer_view::{
 };
 pub use extensions_view::{format_downloads, ExtensionsMarketplaceState};
 pub use find_widget::{FindMatch, FindReplaceWidget, FindWidgetOutcome};
+pub use fonts::{codicon_family, install_vscode_fonts, seti_family};
 pub use icons::{
-    activity_bar_icon_button, file_type_badge, icon_button, inline_icon, paint_code_minimap,
-    paint_codicon, window_control_button, Codicon,
+    activity_bar_icon_button, file_type_badge, icon_button, inline_icon, inline_seti_file_icon,
+    paint_code_minimap, paint_codicon, paint_seti_file_icon, seti_file_icon, window_control_button,
+    Codicon,
 };
 pub use notifications_center::{
     convert_eol, detect_eol_label, NotificationCenterState, SUPPORTED_LANGUAGE_MODES,

@@ -3,7 +3,7 @@
 //! and `fileActions.ts`: filter-on-type, right-click context menus, inline rename (`F2`),
 //! delete confirmation modal, Git status badges, Reveal in OS Explorer, and clickable Outline.
 
-use crate::ui::icons::{file_type_badge, icon_button, inline_icon, paint_codicon, Codicon};
+use crate::ui::icons::{icon_button, inline_icon, paint_codicon, paint_seti_file_icon, Codicon};
 use crate::ui::quick_access::extract_document_symbols;
 use crate::ui::theme_bridge::ResolvedUiPalette;
 use crate::{ExplorerNode, GitRepoStatus, OxideWorkbench};
@@ -425,16 +425,9 @@ impl ExplorerViewState {
                         );
                         x += 18.0;
                     } else {
-                        x += 10.0;
-                        let (badge, bcol) = file_type_badge(&node.name);
-                        painter.text(
-                            pos2(x + 8.0, cy),
-                            egui::Align2::CENTER_CENTER,
-                            badge,
-                            FontId::monospace(9.5),
-                            bcol,
-                        );
-                        x += 20.0;
+                        x += 12.0;
+                        paint_seti_file_icon(painter, pos2(x + 6.0, cy), &node.name, 19.0);
+                        x += 18.0;
                     }
 
                     let name_col = if is_active || is_selected {
