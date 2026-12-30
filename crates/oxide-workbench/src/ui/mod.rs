@@ -11,6 +11,7 @@ pub mod icons;
 pub mod notifications_center;
 pub mod quick_access;
 pub mod quick_pick_popups;
+pub mod search_view;
 pub mod settings_view;
 pub mod theme_bridge;
 
@@ -44,6 +45,9 @@ pub use quick_access::{
     NavigationHistory, NavigationLocation, OutlineSymbol, QuickAccessMode,
 };
 pub use quick_pick_popups::{StatusQuickPick, StatusQuickPickAction, StatusQuickPickState};
+pub use search_view::{
+    group_search_matches, matches_include_exclude_filters, SearchViewOutcome, SearchViewState,
+};
 pub use settings_view::{
     filter_keybindings, setting_matches_query, EditorPreferences, KeybindingRow, SettingsCategory,
     SettingsScope, SettingsViewState, BUILTIN_KEYBINDINGS,
