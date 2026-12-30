@@ -35,7 +35,8 @@ use crate::ui::quick_access::{
 };
 use crate::ui::quick_pick_popups::{StatusQuickPick, StatusQuickPickAction, StatusQuickPickState};
 use crate::ui::search_view::SearchViewState;
-use crate::ui::settings_view::{EditorPreferences, SettingsViewState};
+use crate::ui::settings_store::SettingsStore;
+use crate::ui::settings_view::{EditorPreferences, SettingsScope, SettingsViewState};
 use crate::ui::theme_bridge::{build_highlighted_layout_job_with_find, ResolvedUiPalette};
 use crate::{
     audit_workbench_accessibility, ActivityView, DebugSessionStatus, GitRepoStatus,
@@ -89,8 +90,9 @@ pub struct OxideDesktopApp {
     keybindings_tab_open: bool,
     is_maximized: bool,
 
-    // Editor & Workspace UI preferences (VS Code Settings Editor 2)
+    // Editor & Workspace UI preferences (VS Code Settings Editor 2 + Dedicated settings.json Store)
     prefs: EditorPreferences,
+    settings_store: SettingsStore,
     settings_view: SettingsViewState,
     find_widget: FindReplaceWidget,
     suggest_widget: SuggestWidgetState,
@@ -163,6 +165,27 @@ impl OxideDesktopApp {
             ActiveCenterTab::Welcome
         };
 
+        let workspace_root = workbench
+            .workspace_root
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let settings_store = SettingsStore::load(&workspace_root);
+        settings_store.sync_to_workbench(&workbench);
+        let mut initial_prefs = EditorPreferences::default();
+        settings_store.hydrate_preferences(&mut initial_prefs);
+        if let Some(saved_theme) = settings_store.configured_color_theme() {
+            workbench.set_active_theme(&saved_theme);
+        }
+        let initial_icon_theme = initial_prefs.icon_theme.clone();
+        let initial_compact = initial_prefs.compact_density;
+        let initial_encoding = if initial_prefs.encoding.eq_ignore_ascii_case("utf16le") {
+            "UTF-16 LE".to_string()
+        } else {
+            "UTF-8".to_string()
+        };
+
         let mut app = Self {
             workbench,
             handler,
@@ -180,7 +203,8 @@ impl OxideDesktopApp {
             settings_tab_open: false,
             keybindings_tab_open: false,
             is_maximized: false,
-            prefs: EditorPreferences::default(),
+            prefs: initial_prefs,
+            settings_store,
             settings_view: SettingsViewState::default(),
             find_widget: FindReplaceWidget::default(),
             suggest_widget: SuggestWidgetState::default(),
@@ -198,11 +222,11 @@ impl OxideDesktopApp {
             manage_menu_open: false,
             manage_submenu: ManageSubmenu::None,
             manage_opened_frame: 0,
-            compact_density: false,
-            active_icon_theme: "vs-seti".to_string(),
+            compact_density: initial_compact,
+            active_icon_theme: initial_icon_theme,
             primary_sidebar_width: 255.0,
             secondary_sidebar_width: 340.0,
-            active_encoding: "UTF-8".to_string(),
+            active_encoding: initial_encoding,
             notifications_center: NotificationCenterState::default(),
             language_overrides: std::collections::HashMap::new(),
             explorer_view: ExplorerViewState::default(),
@@ -718,14 +742,31 @@ impl OxideDesktopApp {
                     }
                 }
                 StatusQuickPickAction::PreviewTheme(id)
-                | StatusQuickPickAction::ApplyTheme(id)
                 | StatusQuickPickAction::RevertTheme(id) => {
                     self.workbench.set_active_theme(&id);
                 }
+                StatusQuickPickAction::ApplyTheme(id) => {
+                    self.workbench.set_active_theme(&id);
+                    self.settings_store.set_key(
+                        SettingsScope::User,
+                        "workbench.colorTheme",
+                        serde_json::Value::String(id),
+                        &self.workbench,
+                    );
+                }
                 StatusQuickPickAction::SetIconTheme(id) => {
                     self.active_icon_theme = id.clone();
+                    self.prefs.icon_theme = id.clone();
+                    self.settings_store.set_key(
+                        SettingsScope::User,
+                        "workbench.iconTheme",
+                        serde_json::Value::String(id.clone()),
+                        &self.workbench,
+                    );
                     if let Ok(mut n) = self.workbench.notifications.write() {
-                        n.info(format!("File Icon Theme set to '{id}'."));
+                        n.info(format!(
+                            "File Icon Theme set to '{id}' (saved to settings.json)."
+                        ));
                     }
                 }
                 StatusQuickPickAction::SetLanguage(lang) => {
@@ -861,6 +902,18 @@ impl OxideDesktopApp {
                 category: QuickPickCategory::Command,
             },
             QuickPickItem {
+                id: "preferences.settingsJson".into(),
+                label: "Preferences: Open User Settings (JSON)".into(),
+                description: Some("settings.json".into()),
+                category: QuickPickCategory::Command,
+            },
+            QuickPickItem {
+                id: "preferences.workspaceSettingsJson".into(),
+                label: "Preferences: Open Workspace Settings (JSON)".into(),
+                description: Some(".vscode/settings.json".into()),
+                category: QuickPickCategory::Command,
+            },
+            QuickPickItem {
                 id: "preferences.keybindings".into(),
                 label: "Preferences: Open Keyboard Shortcuts".into(),
                 description: Some("Ctrl+Alt+S".into()),
@@ -969,6 +1022,12 @@ impl OxideDesktopApp {
     fn execute_quick_pick_item(&mut self, item: QuickPickItem) {
         if let Some(theme_id) = item.id.strip_prefix("theme:") {
             self.workbench.set_active_theme(theme_id);
+            self.settings_store.set_key(
+                SettingsScope::User,
+                "workbench.colorTheme",
+                serde_json::Value::String(theme_id.to_string()),
+                &self.workbench,
+            );
         } else if let Some(prefix) = item.id.strip_prefix("prefix:") {
             self.open_quick_access(prefix);
         } else if let Some(line_spec) = item.id.strip_prefix("gotoline:") {
@@ -1030,7 +1089,13 @@ impl OxideDesktopApp {
                 "file.new" => self.create_new_untitled_file(),
                 "file.save" => {
                     if let Some(uri) = self.active_editor_uri.clone() {
+                        self.workbench
+                            .replace_document_text(&uri, &self.editor_buffer);
                         let _ = self.workbench.save_document(&uri);
+                        let saved_path = PathBuf::from(uri.fs_path());
+                        if self.settings_store.is_settings_file(&saved_path) {
+                            self.reload_settings_from_disk();
+                        }
                     }
                 }
                 "edit.find" => {
@@ -1053,6 +1118,12 @@ impl OxideDesktopApp {
                 "preferences.settings" => {
                     self.settings_tab_open = true;
                     self.center_mode = ActiveCenterTab::Settings;
+                }
+                "preferences.settingsJson" => {
+                    self.open_settings_json_in_editor(SettingsScope::User);
+                }
+                "preferences.workspaceSettingsJson" => {
+                    self.open_settings_json_in_editor(SettingsScope::Workspace);
                 }
                 "preferences.keybindings" => {
                     self.keybindings_tab_open = true;
@@ -1288,6 +1359,10 @@ impl OxideDesktopApp {
                 self.workbench
                     .replace_document_text(&uri, &self.editor_buffer);
                 let _ = self.workbench.save_document(&uri);
+                let saved_path = PathBuf::from(uri.fs_path());
+                if self.settings_store.is_settings_file(&saved_path) {
+                    self.reload_settings_from_disk();
+                }
                 self.refresh_git_status();
             }
         }
@@ -3466,6 +3541,9 @@ impl OxideDesktopApp {
 
     /// 22px Bottom Status Bar (`statusbarPart.ts`) — exact centerline alignment & unified 22px hover pills!
     fn render_status_bar(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
+        if !self.prefs.status_bar_visible {
+            return;
+        }
         TopBottomPanel::bottom("oxide_status_bar")
             .exact_height(22.0)
             .frame(
@@ -4001,9 +4079,46 @@ impl OxideDesktopApp {
         }
     }
 
+    fn reload_settings_from_disk(&mut self) {
+        self.settings_store.reload_from_disk();
+        self.settings_store.sync_to_workbench(&self.workbench);
+        self.settings_store.hydrate_preferences(&mut self.prefs);
+        self.active_icon_theme = self.prefs.icon_theme.clone();
+        self.compact_density = self.prefs.compact_density;
+        if let Some(theme_id) = self.settings_store.configured_color_theme() {
+            self.workbench.set_active_theme(&theme_id);
+        }
+        if let Ok(mut n) = self.workbench.notifications.write() {
+            n.info("Reloaded settings.json and applied changes live.");
+        }
+    }
+
+    fn open_settings_json_in_editor(&mut self, scope: SettingsScope) {
+        let path = self.settings_store.ensure_scope_file(scope);
+        if self.workbench.open_file_from_disk(&path).is_ok() {
+            self.center_mode = ActiveCenterTab::File;
+            self.sync_active_editor_from_model();
+        }
+    }
+
     fn render_settings_tab(&mut self, ui: &mut egui::Ui, palette: &ResolvedUiPalette) {
-        self.settings_view
-            .render_settings(ui, &mut self.prefs, &self.workbench, palette);
+        let outcome = self.settings_view.render_settings(
+            ui,
+            &mut self.prefs,
+            &mut self.settings_store,
+            &self.workbench,
+            palette,
+        );
+        if outcome.changed {
+            self.active_icon_theme = self.prefs.icon_theme.clone();
+            self.compact_density = self.prefs.compact_density;
+        }
+        if let Some(path) = outcome.open_json_file {
+            if self.workbench.open_file_from_disk(&path).is_ok() {
+                self.center_mode = ActiveCenterTab::File;
+                self.sync_active_editor_from_model();
+            }
+        }
     }
 
     fn render_keybindings_tab(&mut self, ui: &mut egui::Ui, palette: &ResolvedUiPalette) {
@@ -5752,8 +5867,26 @@ impl OxideDesktopApp {
                         n.info("Product Icon Theme: Official @vscode/codicons (Active).");
                     }
                 }
-                "density_default" => self.compact_density = false,
-                "density_compact" => self.compact_density = true,
+                "density_default" => {
+                    self.compact_density = false;
+                    self.prefs.compact_density = false;
+                    self.settings_store.set_key(
+                        SettingsScope::User,
+                        "workbench.layoutDensity",
+                        serde_json::Value::String("default".into()),
+                        &self.workbench,
+                    );
+                }
+                "density_compact" => {
+                    self.compact_density = true;
+                    self.prefs.compact_density = true;
+                    self.settings_store.set_key(
+                        SettingsScope::User,
+                        "workbench.layoutDensity",
+                        serde_json::Value::String("compact".into()),
+                        &self.workbench,
+                    );
+                }
                 "tasks" => self.open_command_palette(),
                 "profiles" => {
                     if let Ok(mut n) = self.workbench.notifications.write() {
@@ -6242,8 +6375,11 @@ impl eframe::App for OxideDesktopApp {
             .ok()
             .and_then(|t| {
                 t.active().map(|active| {
+                    let overrides = self
+                        .settings_store
+                        .color_customizations_for_theme(&active.label);
                     (
-                        ResolvedUiPalette::from_theme(active),
+                        ResolvedUiPalette::from_theme_with_overrides(active, &overrides),
                         ThemeScopeMatcher::from_token_colors_json(&active.token_colors),
                     )
                 })

@@ -13,6 +13,7 @@ pub mod notifications_center;
 pub mod quick_access;
 pub mod quick_pick_popups;
 pub mod search_view;
+pub mod settings_store;
 pub mod settings_view;
 pub mod theme_bridge;
 
@@ -50,9 +51,12 @@ pub use quick_pick_popups::{StatusQuickPick, StatusQuickPickAction, StatusQuickP
 pub use search_view::{
     group_search_matches, matches_include_exclude_filters, SearchViewOutcome, SearchViewState,
 };
+pub use settings_store::{
+    extract_extension_settings, ExtensionSettingKind, ExtensionSettingSchema, SettingsStore,
+};
 pub use settings_view::{
     filter_keybindings, setting_matches_query, EditorPreferences, KeybindingRow, SettingsCategory,
-    SettingsScope, SettingsViewState, BUILTIN_KEYBINDINGS,
+    SettingsRenderOutcome, SettingsScope, SettingsViewState, BUILTIN_KEYBINDINGS,
 };
 pub use theme_bridge::{
     build_highlighted_layout_job, build_highlighted_layout_job_with_find, parse_hex_color,
