@@ -533,7 +533,7 @@ impl ExtensionsMarketplaceState {
         paint_monogram_avatar_in(ui.painter(), avatar_rect, &ext.manifest.publisher);
 
         let text_left = avatar_rect.max.x + 8.0;
-        let right_edge = row_rect.max.x - 4.0;
+        let right_edge = row_rect.max.x - 10.0;
 
         // Line 1: Bold Display Name (left, clipped) + Version (right)
         let ver_str = format!("v{}", ext.manifest.version);
@@ -840,7 +840,7 @@ fn render_marketplace_card(
     paint_monogram_avatar_in(ui.painter(), avatar_rect, &item.namespace);
 
     let text_left = avatar_rect.max.x + 8.0;
-    let right_edge = row_rect.max.x - 4.0;
+    let right_edge = row_rect.max.x - 10.0;
 
     // Line 1 (Header): Clipped Title + right-aligned CloudDownload + Count
     let dl_txt = format_downloads(item.download_count);
