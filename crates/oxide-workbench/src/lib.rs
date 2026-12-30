@@ -29,7 +29,14 @@ pub use contrib::dap::{
     DebugSessionSnapshot, DebugSessionStatus, DebugThread, DebugVariable, LaunchConfiguration,
     SourceBreakpoint, StackFrame,
 };
-pub use contrib::git::{GitChangeEntry, GitError, GitFileStatus, GitRepoStatus, GitScmService};
+pub use contrib::git::{
+    GitBranchInfo, GitChangeEntry, GitError, GitFileStatus, GitRepoStatus, GitScmService,
+};
+pub use contrib::git_pro::{
+    BlameLineInfo, CommitDetail, CommitFileStat, CommitGraphRow, ContributorStat, FileBlameMap,
+    GitGraphData, GitProService, GitRefBadge, GitRefKind, GitRemoteInfo, GitTagInfo,
+    GitWorktreeInfo, GraphEdge, RefComparison, StashEntry,
+};
 pub use contrib::lsp::{
     read_lsp_message, write_lsp_message, LspClient, LspCompletionItem, LspError, LspHover,
     LspLocation, LspManager, LspServerSpec,
