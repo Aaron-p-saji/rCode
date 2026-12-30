@@ -3,6 +3,7 @@
 pub mod ai_mcp;
 pub mod dap;
 pub mod git;
+pub mod git_pro;
 pub mod lsp;
 pub mod notebook;
 pub mod remote;
