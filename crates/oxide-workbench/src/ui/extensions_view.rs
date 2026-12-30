@@ -10,13 +10,19 @@
 use crate::ui::icons::{icon_button, inline_icon, Codicon};
 use crate::ui::theme_bridge::ResolvedUiPalette;
 use crate::OxideWorkbench;
-use egui::{vec2, Align, Color32, CornerRadius, Key, Layout, RichText, ScrollArea, Stroke, Ui};
+use egui::{
+    pos2, vec2, Align, Color32, CornerRadius, Key, Layout, Margin, Rect, RichText, ScrollArea,
+    Stroke, Ui,
+};
 use oxide_ext_converter::{
     ConvertedExtension, ExecutionTier, ExtensionHandler, PullRequest, RegistrySearchItem,
 };
 use oxide_ext_host::{ExtensionState, LoadedExtension};
 use std::collections::HashSet;
 use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+const MARKETPLACE_DEBOUNCE_MS: u64 = 300;
 
 enum SearchOutcome {
     Results(Vec<RegistrySearchItem>),
@@ -41,6 +47,7 @@ pub struct ExtensionsMarketplaceState {
     install_tx: mpsc::Sender<InstallOutcome>,
     install_rx: mpsc::Receiver<InstallOutcome>,
     initialized_featured: bool,
+    debounce_deadline: Option<Instant>,
 }
 
 impl Default for ExtensionsMarketplaceState {
@@ -58,13 +65,20 @@ impl Default for ExtensionsMarketplaceState {
             install_tx,
             install_rx,
             initialized_featured: false,
+            debounce_deadline: None,
         }
     }
 }
 
 impl ExtensionsMarketplaceState {
     pub fn has_pending_work(&self) -> bool {
-        self.search_in_flight || !self.installing_ids.is_empty()
+        self.search_in_flight || !self.installing_ids.is_empty() || self.debounce_deadline.is_some()
+    }
+
+    /// Schedules a debounced marketplace query (300ms after last keystroke — zero Find button).
+    pub fn schedule_debounced_search(&mut self) {
+        self.debounce_deadline =
+            Some(Instant::now() + Duration::from_millis(MARKETPLACE_DEBOUNCE_MS));
     }
 
     /// Triggers an asynchronous Open VSX marketplace query without blocking UI rendering.
@@ -75,6 +89,7 @@ impl ExtensionsMarketplaceState {
         rt: &tokio::runtime::Handle,
     ) {
         let trimmed = query.trim().to_string();
+        self.debounce_deadline = None;
         self.search_query = trimmed.clone();
         self.last_searched = trimmed.clone();
         self.search_error = None;
@@ -183,7 +198,16 @@ impl ExtensionsMarketplaceState {
             self.trigger_search("theme".into(), handler, rt);
         }
 
-        // VS Code Sidebar Header
+        // Fire debounced search once user pauses typing for 300ms
+        if let Some(deadline) = self.debounce_deadline {
+            if Instant::now() >= deadline {
+                self.debounce_deadline = None;
+                let q = self.search_query.clone();
+                self.trigger_search(q, handler, rt);
+            }
+        }
+
+        // VS Code Sidebar Header (`EXTENSIONS` + Refresh + Clear Search)
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("EXTENSIONS")
@@ -192,12 +216,27 @@ impl ExtensionsMarketplaceState {
                     .color(palette.muted_fg),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+                if icon_button(
+                    ui,
+                    Codicon::ClearAll,
+                    22.0,
+                    14.0,
+                    "Clear Extensions Search Results",
+                    palette.muted_fg,
+                    palette.hover_bg,
+                )
+                .clicked()
+                {
+                    self.search_query.clear();
+                    self.trigger_search("theme".into(), handler, rt);
+                }
                 if icon_button(
                     ui,
                     Codicon::Refresh,
                     22.0,
-                    13.0,
-                    "Refresh Marketplace Search",
+                    14.0,
+                    "Refresh Extensions",
                     palette.muted_fg,
                     palette.hover_bg,
                 )
@@ -210,27 +249,82 @@ impl ExtensionsMarketplaceState {
         });
         ui.add_space(4.0);
 
-        // Live Marketplace Search Input
+        // Authentic VS Code Flat Debounced Search Input (ZERO "Find" button!)
         let mut run_search = false;
-        ui.horizontal(|ui| {
-            let avail = (ui.available_width() - 56.0).max(80.0);
-            let resp = ui.add_sized(
-                vec2(avail, 24.0),
-                egui::TextEdit::singleline(&mut self.search_query)
-                    .hint_text("Search Extensions in Open VSX..."),
+        let input_id = ui.make_persistent_id("oxide_marketplace_search_input");
+        let is_focused = ui.memory(|m| m.has_focus(input_id));
+        let border_col = if is_focused {
+            palette.accent
+        } else {
+            palette.input_border
+        };
+        egui::Frame::new()
+            .fill(palette.input_bg)
+            .stroke(Stroke::new(1.0_f32, border_col))
+            .corner_radius(CornerRadius::same(2))
+            .inner_margin(Margin::symmetric(6, 3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+                    let trailing_w = if self.search_query.is_empty() {
+                        20.0
+                    } else {
+                        38.0
+                    };
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search_query)
+                            .id(input_id)
+                            .frame(false)
+                            .desired_width((ui.available_width() - trailing_w).max(60.0))
+                            .hint_text("Search Extensions in Marketplace"),
+                    );
+                    if resp.changed() {
+                        self.schedule_debounced_search();
+                    }
+                    if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        run_search = true;
+                    }
+                    if !self.search_query.is_empty()
+                        && icon_button(
+                            ui,
+                            Codicon::CloseX,
+                            18.0,
+                            12.0,
+                            "Clear Search",
+                            palette.muted_fg,
+                            palette.hover_bg,
+                        )
+                        .clicked()
+                    {
+                        self.search_query.clear();
+                        self.trigger_search("theme".into(), handler, rt);
+                    }
+                    let _ = icon_button(
+                        ui,
+                        Codicon::Filter,
+                        18.0,
+                        12.0,
+                        "Filter Extensions (@installed, publisher.ext)",
+                        palette.muted_fg,
+                        palette.hover_bg,
+                    );
+                });
+            });
+
+        // Slim 2px `#0078D4` animated search progress bar (identical to VS Code!)
+        if self.search_in_flight {
+            let (bar_r, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 2.0), egui::Sense::hover());
+            let t = (ui.input(|i| i.time) * 1.6) % 1.0;
+            let seg_w = bar_r.width() * 0.34;
+            let x0 = bar_r.min.x + (bar_r.width() + seg_w) * t as f32 - seg_w;
+            let seg = Rect::from_min_max(
+                pos2(x0.max(bar_r.min.x), bar_r.min.y),
+                pos2((x0 + seg_w).min(bar_r.max.x), bar_r.max.y),
             );
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                run_search = true;
-            }
-            let search_btn =
-                egui::Button::new(RichText::new("Find").size(11.5).color(Color32::WHITE))
-                    .fill(palette.button_bg)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(2));
-            if ui.add_sized(vec2(48.0, 24.0), search_btn).clicked() {
-                run_search = true;
-            }
-        });
+            ui.painter()
+                .rect_filled(seg, CornerRadius::ZERO, palette.accent);
+        }
 
         // Quick-Filter Discovery Chips
         ui.add_space(4.0);
@@ -615,6 +709,7 @@ fn render_marketplace_card(
                                     .size(10.0)
                                     .color(palette.muted_fg),
                             );
+                            inline_icon(ui, Codicon::CloudDownload, 11.0, palette.muted_fg);
                         });
                     });
                     if !short_desc.is_empty() {
@@ -728,5 +823,14 @@ mod tests {
         assert_eq!(format_downloads(2_450_000), "2.5M");
         assert_eq!(format_downloads(18_400), "18.4K");
         assert_eq!(format_downloads(512), "512");
+    }
+
+    #[test]
+    fn schedules_debounced_marketplace_search_without_button() {
+        let mut state = ExtensionsMarketplaceState::default();
+        assert!(!state.has_pending_work());
+        state.schedule_debounced_search();
+        assert!(state.has_pending_work());
+        assert!(state.debounce_deadline.is_some());
     }
 }
