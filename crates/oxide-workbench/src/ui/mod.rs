@@ -10,6 +10,7 @@ pub mod fonts;
 pub mod icons;
 pub mod notifications_center;
 pub mod quick_access;
+pub mod quick_pick_popups;
 pub mod settings_view;
 pub mod theme_bridge;
 
@@ -42,6 +43,7 @@ pub use quick_access::{
     extract_document_symbols, parse_goto_line_query, search_workspace_symbols, GotoLineTarget,
     NavigationHistory, NavigationLocation, OutlineSymbol, QuickAccessMode,
 };
+pub use quick_pick_popups::{StatusQuickPick, StatusQuickPickAction, StatusQuickPickState};
 pub use settings_view::{
     filter_keybindings, setting_matches_query, EditorPreferences, KeybindingRow, SettingsCategory,
     SettingsScope, SettingsViewState, BUILTIN_KEYBINDINGS,
