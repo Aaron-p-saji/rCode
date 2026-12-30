@@ -6,6 +6,7 @@ pub mod diff_view;
 pub mod editor_widgets;
 pub mod explorer_view;
 pub mod extension_detail;
+pub mod extension_sidebar;
 pub mod extensions_view;
 pub mod find_widget;
 pub mod fonts;

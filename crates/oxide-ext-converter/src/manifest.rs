@@ -155,6 +155,8 @@ pub struct VsCodeContributes {
     #[serde(default)]
     pub menus: HashMap<String, Value>,
     #[serde(default)]
+    pub submenus: Vec<Value>,
+    #[serde(default)]
     pub keybindings: Vec<ContributedKeybinding>,
     #[serde(default)]
     pub views_containers: HashMap<String, Value>,
