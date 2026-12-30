@@ -201,6 +201,10 @@ pub struct OxideDesktopApp {
     terminal_ids: Vec<(u64, String)>,
     active_terminal_id: Option<u64>,
     terminal_input: String,
+    terminal_list_width: f32,
+    terminal_hover_card: Option<(u64, Rect)>,
+    terminal_hover_detailed: bool,
+    dragged_terminal: Option<(u64, egui::Pos2, bool)>,
 
     // Run & Debug (DAP 1.65)
     debug_adapter_type: String,
@@ -355,6 +359,10 @@ impl OxideDesktopApp {
             terminal_ids: Vec::new(),
             active_terminal_id: None,
             terminal_input: String::new(),
+            terminal_list_width: 148.0,
+            terminal_hover_card: None,
+            terminal_hover_detailed: false,
+            dragged_terminal: None,
             debug_adapter_type: "lldb".to_string(),
             debug_program_input: String::new(),
             debug_bp_line_input: "1".to_string(),
@@ -681,10 +689,54 @@ impl OxideDesktopApp {
     }
 
     fn kill_active_terminal(&mut self) {
-        if let Some(id) = self.active_terminal_id.take() {
-            let _ = self.workbench.pty.close_terminal(id);
-            self.terminal_ids.retain(|(tid, _)| *tid != id);
+        if let Some(id) = self.active_terminal_id {
+            self.kill_terminal_by_id(id);
+        }
+    }
+
+    fn kill_terminal_by_id(&mut self, id: u64) {
+        let _ = self.workbench.pty.close_terminal(id);
+        self.terminal_ids.retain(|(tid, _)| *tid != id);
+        if self.terminal_hover_card.is_some_and(|(hid, _)| hid == id) {
+            self.terminal_hover_card = None;
+        }
+        if self.dragged_terminal.is_some_and(|(did, _, _)| did == id) {
+            self.dragged_terminal = None;
+        }
+        if self.active_terminal_id == Some(id) {
             self.active_terminal_id = self.terminal_ids.last().map(|(tid, _)| *tid);
+        }
+    }
+
+    fn split_terminal_after(&mut self, after_id: u64) {
+        let cwd = self.workspace_root();
+        let label = if cfg!(windows) {
+            "powershell".to_string()
+        } else {
+            "shell".to_string()
+        };
+        match self
+            .workbench
+            .pty
+            .spawn_terminal(&label, None, &cwd, 16, 110)
+        {
+            Ok(id) => {
+                if let Some(pos) = self
+                    .terminal_ids
+                    .iter()
+                    .position(|(tid, _)| *tid == after_id)
+                {
+                    self.terminal_ids.insert(pos + 1, (id, label));
+                } else {
+                    self.terminal_ids.push((id, label));
+                }
+                self.active_terminal_id = Some(id);
+            }
+            Err(err) => {
+                if let Ok(mut n) = self.workbench.notifications.write() {
+                    n.error(format!("Failed to split terminal: {err}"));
+                }
+            }
         }
     }
 
@@ -1171,6 +1223,7 @@ impl OxideDesktopApp {
         self.activity_bar_ctx_submenu = 0;
         self.activity_bar_ctx_target_id = None;
         self.dock_tab_ctx_menu = None;
+        self.terminal_hover_card = None;
         self.header_menu.close();
         self.editor_ctx_menu.close();
         self.snap_layouts.close();
@@ -2829,6 +2882,7 @@ impl OxideDesktopApp {
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.pending_chord = None;
             self.active_view_drag = None;
+            self.dragged_terminal = None;
             if self.find_widget.visible {
                 self.find_widget.close();
             }
@@ -5888,13 +5942,56 @@ impl OxideDesktopApp {
             PanelTab::Terminal => {
                 self.ensure_terminal_spawned();
                 let avail_w = ui.available_width();
-                let list_w = if avail_w > 460.0 { 112.0 } else { 0.0 };
-                let term_w = (avail_w - list_w - 8.0).max(160.0);
+                let show_list = avail_w > 340.0;
+                let list_w = if show_list {
+                    clamp_terminal_list_width(self.terminal_list_width, 0.0, avail_w)
+                } else {
+                    0.0
+                };
+                self.terminal_list_width = if show_list {
+                    list_w
+                } else {
+                    self.terminal_list_width
+                };
+                let sash_w = if show_list { 6.0 } else { 0.0 };
+                let term_w = (avail_w - list_w - sash_w).max(140.0);
+                let avail_h = ui.available_height().max(48.0);
+
+                let (pointer_pos, pointer_down, pointer_clicked, pointer_released) =
+                    ctx.input(|i| {
+                        (
+                            i.pointer.interact_pos(),
+                            i.pointer.primary_down(),
+                            i.pointer.primary_clicked(),
+                            i.pointer.primary_released(),
+                        )
+                    });
+
+                // Activate terminal drag after > 5px pointer movement so clicks never wobble
+                if let Some((_, start_pos, active)) = &mut self.dragged_terminal {
+                    if !*active {
+                        if let Some(p) = pointer_pos {
+                            if (p - *start_pos).length() > 5.0 {
+                                *active = true;
+                                self.terminal_hover_card = None;
+                            }
+                        }
+                    }
+                }
+                let dragging_terminal_active =
+                    self.dragged_terminal.is_some_and(|(_, _, active)| active);
+
+                let mut hovered_row: Option<(u64, Rect)> = None;
+                let mut clicked_select: Option<u64> = None;
+                let mut clicked_split: Option<u64> = None;
+                let mut clicked_kill: Option<u64> = None;
+                let mut reorder_op: Option<(u64, u64, bool)> = None;
 
                 ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     // Left: Interactive ConPTY terminal stream
                     ui.allocate_ui_with_layout(
-                        vec2(term_w, ui.available_height()),
+                        vec2(term_w, avail_h),
                         Layout::top_down(Align::Min),
                         |ui| {
                             if let Some(id) = self.active_terminal_id {
@@ -5950,59 +6047,279 @@ impl OxideDesktopApp {
                         },
                     );
 
-                    // Right: Terminal Session Switcher List (`powershell`, matching Img 2!)
-                    if list_w > 0.0 {
-                        let sep_x = ui.cursor().min.x;
-                        let h = ui.available_height();
-                        ui.painter().line_segment(
-                            [
-                                pos2(sep_x, ui.cursor().min.y),
-                                pos2(sep_x, ui.cursor().min.y + h),
-                            ],
-                            Stroke::new(1.0_f32, palette.border),
+                    // Center: Draggable VS Code vertical Sash separator between Terminal & Tabs List (`T138`)
+                    if show_list {
+                        let (sash_rect, sash_resp) =
+                            ui.allocate_exact_size(vec2(sash_w, avail_h), Sense::click_and_drag());
+                        let cx = sash_rect.center().x;
+                        if sash_resp.hovered() || sash_resp.dragged() {
+                            ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                            ui.painter().line_segment(
+                                [pos2(cx, sash_rect.min.y), pos2(cx, sash_rect.max.y)],
+                                Stroke::new(2.0_f32, palette.accent),
+                            );
+                        } else {
+                            ui.painter().line_segment(
+                                [pos2(cx, sash_rect.min.y), pos2(cx, sash_rect.max.y)],
+                                Stroke::new(1.0_f32, palette.border),
+                            );
+                        }
+                        if sash_resp.dragged() {
+                            self.terminal_list_width = clamp_terminal_list_width(
+                                self.terminal_list_width,
+                                sash_resp.drag_delta().x,
+                                avail_w,
+                            );
+                        }
+                        if sash_resp.double_clicked() {
+                            self.terminal_list_width = 148.0;
+                        }
+
+                        // Right: Interactive VS Code Terminal Tabs List (hover Split + Delete, Process Details Tooltip & DnD Reorder!)
+                        ui.allocate_ui_with_layout(
+                            vec2(list_w, avail_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ScrollArea::vertical()
+                                    .id_salt("oxide_terminal_tabs_list")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        let row_w = (list_w - 4.0).max(84.0);
+                                        let sessions = self.terminal_ids.clone();
+                                        for (tid, name) in sessions {
+                                            let active = self.active_terminal_id == Some(tid);
+                                            let (r, resp) = ui.allocate_exact_size(
+                                                vec2(row_w, 24.0),
+                                                Sense::click_and_drag(),
+                                            );
+                                            let row_hovered =
+                                                pointer_pos.is_some_and(|p| r.contains(p));
+                                            let card_pinned_here = self
+                                                .terminal_hover_card
+                                                .is_some_and(|(hid, _)| hid == tid);
+                                            let show_actions = (row_hovered || card_pinned_here)
+                                                && !dragging_terminal_active;
+
+                                            if active || row_hovered {
+                                                let fill = if row_hovered && !active {
+                                                    Color32::from_rgb(0x2A, 0x2D, 0x2E)
+                                                } else {
+                                                    palette.hover_bg
+                                                };
+                                                ui.painter().rect_filled(
+                                                    r,
+                                                    CornerRadius::same(3),
+                                                    fill,
+                                                );
+                                                if active {
+                                                    ui.painter().rect_stroke(
+                                                        r,
+                                                        CornerRadius::same(3),
+                                                        Stroke::new(
+                                                            1.0_f32,
+                                                            Color32::from_rgba_unmultiplied(
+                                                                0xFF, 0xFF, 0xFF, 28,
+                                                            ),
+                                                        ),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                }
+                                            }
+
+                                            // Shell icon on the left
+                                            paint_codicon(
+                                                ui.painter(),
+                                                Rect::from_center_size(
+                                                    pos2(r.min.x + 12.0, r.center().y),
+                                                    vec2(13.0, 13.0),
+                                                ),
+                                                Codicon::TerminalBox,
+                                                if active || row_hovered {
+                                                    Color32::WHITE
+                                                } else {
+                                                    palette.editor_fg
+                                                },
+                                            );
+
+                                            // Truncate label cleanly so hover Split & Trash buttons never overlap text
+                                            let right_reserved =
+                                                if show_actions { 44.0 } else { 6.0 };
+                                            let max_chars =
+                                                (((row_w - 24.0 - right_reserved) / 6.6).floor()
+                                                    as usize)
+                                                    .max(3);
+                                            let display_name =
+                                                truncate_with_ellipsis(&name, max_chars);
+
+                                            ui.painter().text(
+                                                pos2(r.min.x + 24.0, r.center().y),
+                                                egui::Align2::LEFT_CENTER,
+                                                display_name,
+                                                FontId::proportional(11.5),
+                                                if active || row_hovered {
+                                                    Color32::WHITE
+                                                } else {
+                                                    palette.muted_fg
+                                                },
+                                            );
+
+                                            // Hover-revealed inline Split & Trash (Delete) action icons
+                                            let mut hit_action_btn = false;
+                                            if show_actions {
+                                                let trash_rect = Rect::from_center_size(
+                                                    pos2(r.max.x - 11.0, r.center().y),
+                                                    vec2(18.0, 18.0),
+                                                );
+                                                let split_rect = Rect::from_center_size(
+                                                    pos2(r.max.x - 31.0, r.center().y),
+                                                    vec2(18.0, 18.0),
+                                                );
+                                                let over_split = pointer_pos
+                                                    .is_some_and(|p| split_rect.contains(p));
+                                                let over_trash = pointer_pos
+                                                    .is_some_and(|p| trash_rect.contains(p));
+
+                                                if over_split {
+                                                    ui.painter().rect_filled(
+                                                        split_rect,
+                                                        CornerRadius::same(3),
+                                                        Color32::from_rgb(0x3E, 0x3E, 0x42),
+                                                    );
+                                                    ctx.set_cursor_icon(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                }
+                                                paint_codicon(
+                                                    ui.painter(),
+                                                    Rect::from_center_size(
+                                                        split_rect.center(),
+                                                        vec2(13.0, 13.0),
+                                                    ),
+                                                    Codicon::SplitRight,
+                                                    if over_split {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        palette.editor_fg
+                                                    },
+                                                );
+
+                                                if over_trash {
+                                                    ui.painter().rect_filled(
+                                                        trash_rect,
+                                                        CornerRadius::same(3),
+                                                        Color32::from_rgb(0x3E, 0x3E, 0x42),
+                                                    );
+                                                    ctx.set_cursor_icon(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                }
+                                                paint_codicon(
+                                                    ui.painter(),
+                                                    Rect::from_center_size(
+                                                        trash_rect.center(),
+                                                        vec2(13.0, 13.0),
+                                                    ),
+                                                    Codicon::Trash,
+                                                    if over_trash {
+                                                        Color32::from_rgb(0xF1, 0x4C, 0x4C)
+                                                    } else {
+                                                        palette.editor_fg
+                                                    },
+                                                );
+
+                                                if over_split || over_trash {
+                                                    hit_action_btn = true;
+                                                }
+                                                if pointer_clicked && over_split {
+                                                    clicked_split = Some(tid);
+                                                } else if pointer_clicked && over_trash {
+                                                    clicked_kill = Some(tid);
+                                                }
+                                            }
+
+                                            // Drag-to-reorder terminal rows with 2px #0078D4 insertion bar
+                                            if !hit_action_btn
+                                                && resp
+                                                    .drag_started_by(egui::PointerButton::Primary)
+                                            {
+                                                if let Some(p) = pointer_pos {
+                                                    self.dragged_terminal = Some((tid, p, false));
+                                                }
+                                            }
+                                            if let Some((drag_tid, _, true)) = self.dragged_terminal
+                                            {
+                                                if drag_tid != tid {
+                                                    if let Some(p) = pointer_pos {
+                                                        if r.contains(p) {
+                                                            let insert_after = p.y >= r.center().y;
+                                                            let line_y = if insert_after {
+                                                                r.max.y - 1.0
+                                                            } else {
+                                                                r.min.y + 1.0
+                                                            };
+                                                            ui.painter().line_segment(
+                                                                [
+                                                                    pos2(r.min.x + 2.0, line_y),
+                                                                    pos2(r.max.x - 2.0, line_y),
+                                                                ],
+                                                                Stroke::new(
+                                                                    2.0_f32,
+                                                                    palette.accent,
+                                                                ),
+                                                            );
+                                                            if pointer_released {
+                                                                reorder_op = Some((
+                                                                    drag_tid,
+                                                                    tid,
+                                                                    insert_after,
+                                                                ));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            if !hit_action_btn && resp.clicked() {
+                                                clicked_select = Some(tid);
+                                            }
+                                            if row_hovered && !dragging_terminal_active {
+                                                hovered_row = Some((tid, r));
+                                            }
+                                        }
+                                    });
+                            },
                         );
-                        ui.add_space(6.0);
-                        ui.vertical(|ui| {
-                            ui.set_width(list_w - 6.0);
-                            let sessions = self.terminal_ids.clone();
-                            for (tid, name) in sessions {
-                                let active = self.active_terminal_id == Some(tid);
-                                let (r, resp) = ui
-                                    .allocate_exact_size(vec2(list_w - 8.0, 22.0), Sense::click());
-                                if active {
-                                    ui.painter().rect_filled(
-                                        r,
-                                        CornerRadius::same(3),
-                                        palette.hover_bg,
-                                    );
-                                }
-                                paint_codicon(
-                                    ui.painter(),
-                                    Rect::from_center_size(
-                                        pos2(r.min.x + 12.0, r.center().y),
-                                        vec2(12.0, 12.0),
-                                    ),
-                                    Codicon::TerminalBox,
-                                    palette.editor_fg,
-                                );
-                                ui.painter().text(
-                                    pos2(r.min.x + 24.0, r.center().y),
-                                    egui::Align2::LEFT_CENTER,
-                                    name,
-                                    FontId::proportional(11.5),
-                                    if active {
-                                        Color32::WHITE
-                                    } else {
-                                        palette.muted_fg
-                                    },
-                                );
-                                if resp.clicked() {
-                                    self.active_terminal_id = Some(tid);
-                                }
-                            }
-                        });
                     }
                 });
+
+                if let Some((drag_tid, target_tid, insert_after)) = reorder_op {
+                    reorder_terminal_entries(
+                        &mut self.terminal_ids,
+                        drag_tid,
+                        target_tid,
+                        insert_after,
+                    );
+                    self.dragged_terminal = None;
+                } else if !pointer_down {
+                    self.dragged_terminal = None;
+                }
+
+                if let Some(tid) = clicked_kill {
+                    self.kill_terminal_by_id(tid);
+                } else if let Some(tid) = clicked_split {
+                    self.split_terminal_after(tid);
+                } else if let Some(tid) = clicked_select {
+                    self.active_terminal_id = Some(tid);
+                }
+
+                if let Some(h) = hovered_row {
+                    self.terminal_hover_card = Some(h);
+                }
+
+                if dragging_terminal_active {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
                 ui.ctx().request_repaint_after(Duration::from_millis(80));
             }
             PanelTab::Output => {
@@ -6210,6 +6527,214 @@ impl OxideDesktopApp {
             PanelTab::Custom(container_id) => {
                 self.render_view_container_body(ctx, ui, palette, container_id);
             }
+        }
+    }
+
+    /// VS Code Terminal Tabs Process Details Hover Card (`terminalTooltip.ts`, `T138`).
+    /// Anchored to the left of the hovered terminal row with live PID, command line, working
+    /// directory, shell integration status, and clickable `Show Environment Contributions` /
+    /// `Show Details` actions.
+    fn render_terminal_hover_card(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
+        let Some((tid, row_rect)) = self.terminal_hover_card else {
+            return;
+        };
+        let panel_visible = self
+            .workbench
+            .layout
+            .read()
+            .map(|l| l.panel_visible && l.active_panel == PanelTab::Terminal)
+            .unwrap_or(false);
+        if !panel_visible || self.dragged_terminal.is_some_and(|(_, _, active)| active) {
+            self.terminal_hover_card = None;
+            return;
+        }
+        let Some(info) = self.workbench.pty.process_info(tid) else {
+            self.terminal_hover_card = None;
+            return;
+        };
+
+        let sr = ctx.screen_rect();
+        let card_w = 390.0_f32.min((sr.width() - 40.0).max(220.0));
+        let est_h = if self.terminal_hover_detailed {
+            215.0
+        } else {
+            175.0
+        };
+        let card_x = (row_rect.min.x - card_w - 8.0)
+            .max(sr.min.x + 8.0)
+            .min(sr.max.x - card_w - 8.0);
+        let card_y = (row_rect.center().y - est_h * 0.5).clamp(
+            sr.min.y + 40.0,
+            (sr.max.y - est_h - 28.0).max(sr.min.y + 40.0),
+        );
+
+        let mut toggle_details = false;
+        let mut show_env = false;
+
+        let area_resp = egui::Area::new(egui::Id::new("oxide_terminal_process_hover_card"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(pos2(card_x, card_y))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(0x1F, 0x1F, 0x1F))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x45, 0x45, 0x45)))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(12, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(card_w - 24.0);
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                        ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+
+                        // Header: Shell Title + optional Exited status
+                        let header = if info.alive {
+                            info.title.clone()
+                        } else {
+                            format!("{} (Exited)", info.title)
+                        };
+                        ui.label(
+                            RichText::new(header)
+                                .size(12.5)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+
+                        ui.separator();
+
+                        // Process ID (PID)
+                        let pid_str = info
+                            .pid
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "N/A".to_string());
+                        ui.label(
+                            RichText::new(format!("Process ID (PID): {pid_str}"))
+                                .size(12.0)
+                                .color(palette.editor_fg),
+                        );
+
+                        // Command line (VS Code short/detailed formatting!)
+                        let cmd_display = info.format_command_line(self.terminal_hover_detailed);
+                        ui.label(
+                            RichText::new(format!("Command line: {cmd_display}"))
+                                .size(12.0)
+                                .color(palette.editor_fg),
+                        );
+
+                        // Working directory & dimensions when detailed (or always show cwd cleanly)
+                        ui.label(
+                            RichText::new(format!("Working directory: {}", info.cwd.display()))
+                                .size(11.5)
+                                .color(palette.muted_fg),
+                        );
+                        if self.terminal_hover_detailed {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Grid: {} cols x {} rows  |  State: {}",
+                                    info.cols,
+                                    info.rows,
+                                    if info.alive { "Running" } else { "Exited" }
+                                ))
+                                .size(11.5)
+                                .color(palette.muted_fg),
+                            );
+                        }
+
+                        ui.separator();
+
+                        // Shell integration section
+                        ui.label(
+                            RichText::new(format!("Shell integration: {}", info.shell_integration))
+                                .size(12.0)
+                                .color(palette.editor_fg),
+                        );
+
+                        ui.separator();
+
+                        // Bottom interactive blue action links matching VS Code screenshot
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 14.0;
+                            let env_lbl = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new("Show Environment Contributions")
+                                            .size(11.5)
+                                            .color(palette.link_fg),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if env_lbl.clicked() {
+                                show_env = true;
+                            }
+
+                            let det_text = if self.terminal_hover_detailed {
+                                "Hide Details"
+                            } else {
+                                "Show Details"
+                            };
+                            let det_lbl = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(det_text).size(11.5).color(palette.link_fg),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if det_lbl.clicked() {
+                                toggle_details = true;
+                            }
+                        });
+                    });
+            });
+
+        if toggle_details {
+            self.terminal_hover_detailed = !self.terminal_hover_detailed;
+        }
+        if show_env {
+            let mut summary = format!(
+                "Terminal #{} — {}\nPID: {}\nExecutable: {}\nCommand line: {}\nWorking directory: {}\nShell integration: {}\n\nActive Environment:\n",
+                info.id,
+                info.title,
+                info.pid
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "N/A".into()),
+                info.executable,
+                info.command_line,
+                info.cwd.display(),
+                info.shell_integration,
+            );
+            for key in ["SHELL", "COMSPEC", "TERM", "PATH", "HOME", "USERPROFILE"] {
+                if let Ok(val) = std::env::var(key) {
+                    summary.push_str(&format!("  {key}={val}\n"));
+                }
+            }
+            if let Ok(mut out) = self.workbench.output_channels.write() {
+                out.clear("Terminal Details");
+                out.append("Terminal Details", &summary);
+                out.reveal("Terminal Details");
+            }
+            if let Ok(mut l) = self.workbench.layout.write() {
+                l.active_panel = PanelTab::Output;
+                l.panel_visible = true;
+            }
+            self.terminal_hover_card = None;
+            return;
+        }
+
+        // Keep card open while pointer is over the terminal row, the card, or the small bridge gap between them
+        let card_rect = area_resp.response.rect;
+        let bridge_rect = Rect::from_min_max(
+            pos2(card_rect.max.x - 4.0, row_rect.min.y.min(card_rect.min.y)),
+            pos2(row_rect.min.x + 4.0, row_rect.max.y.max(card_rect.max.y)),
+        );
+        let keep_open = ctx.input(|i| {
+            i.pointer.hover_pos().is_some_and(|p| {
+                row_rect.expand(4.0).contains(p)
+                    || card_rect.expand(6.0).contains(p)
+                    || bridge_rect.contains(p)
+            })
+        });
+        if !keep_open {
+            self.terminal_hover_card = None;
         }
     }
 
@@ -10269,6 +10794,7 @@ impl eframe::App for OxideDesktopApp {
         self.render_extension_gear_menu(ctx, &palette);
         self.render_header_and_editor_menus(ctx, &palette);
         self.render_view_drag_overlay(ctx, &palette);
+        self.render_terminal_hover_card(ctx, &palette);
         if self
             .snap_layouts
             .render_flyout(ctx, &palette, &mut self.is_maximized)
@@ -10288,6 +10814,7 @@ impl eframe::App for OxideDesktopApp {
             || self.ext_gear_menu.is_some()
             || self.activity_bar_ctx_menu.is_some()
             || self.dock_tab_ctx_menu.is_some()
+            || self.terminal_hover_card.is_some()
             || self.active_view_drag.as_ref().is_some_and(|d| d.active)
             || self.header_menu.is_open()
             || self.editor_ctx_menu.is_open()
@@ -10369,6 +10896,49 @@ fn clamp_bottom_panel_height(current: f32, drag_delta_y: f32, screen_height: f32
     (current - drag_delta_y).clamp(110.0, max_h)
 }
 
+fn clamp_terminal_list_width(current: f32, drag_delta_x: f32, avail_width: f32) -> f32 {
+    let max_w = (avail_width * 0.48).clamp(120.0, 380.0);
+    (current - drag_delta_x).clamp(92.0, max_w)
+}
+
+fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
+    }
+    let mut out: String = text.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+fn reorder_terminal_entries(
+    entries: &mut Vec<(u64, String)>,
+    dragged_id: u64,
+    target_id: u64,
+    insert_after: bool,
+) {
+    if dragged_id == target_id {
+        return;
+    }
+    let Some(from_idx) = entries.iter().position(|(id, _)| *id == dragged_id) else {
+        return;
+    };
+    let item = entries.remove(from_idx);
+    if let Some(target_idx) = entries.iter().position(|(id, _)| *id == target_id) {
+        let dest = if insert_after {
+            target_idx + 1
+        } else {
+            target_idx
+        };
+        entries.insert(dest.min(entries.len()), item);
+    } else {
+        entries.push(item);
+    }
+}
+
 fn view_id_to_activity_view(id: &str) -> ActivityView {
     match id {
         "explorer" => ActivityView::Explorer,
@@ -10431,5 +11001,32 @@ mod tests {
         // Dragging way down clamps to minimum 110px
         let min_clamped = clamp_bottom_panel_height(240.0, 500.0, 900.0);
         assert!((min_clamped - 110.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn terminal_list_sash_clamp_and_drag_reorder_work_accurately() {
+        // Dragging sash left (negative delta_x) widens right-side terminal tabs list
+        let wider = clamp_terminal_list_width(148.0, -40.0, 800.0);
+        assert!((wider - 188.0).abs() < f32::EPSILON);
+        // Dragging way right clamps to 92px minimum
+        let narrow = clamp_terminal_list_width(148.0, 500.0, 800.0);
+        assert!((narrow - 92.0).abs() < f32::EPSILON);
+
+        let mut list = vec![
+            (1, "powershell".into()),
+            (2, "powershell".into()),
+            (3, "pwsh".into()),
+        ];
+        reorder_terminal_entries(&mut list, 3, 1, false);
+        assert_eq!(
+            list.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![3, 1, 2]
+        );
+        reorder_terminal_entries(&mut list, 3, 2, true);
+        assert_eq!(
+            list.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(truncate_with_ellipsis("PowerShell Extension", 6), "Pow...");
     }
 }

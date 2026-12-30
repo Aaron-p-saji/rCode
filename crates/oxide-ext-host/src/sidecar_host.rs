@@ -16,6 +16,8 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+static NEXT_SIDECAR_BOOTSTRAP_SEQ: AtomicU64 = AtomicU64::new(1);
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -74,10 +76,12 @@ impl SidecarNapiHostBackend {
             self.restart_count.fetch_add(1, Ordering::Relaxed);
         }
 
+        let seq = NEXT_SIDECAR_BOOTSTRAP_SEQ.fetch_add(1, Ordering::Relaxed);
         let bootstrap_path = std::env::temp_dir().join(format!(
-            "oxide-napi-sidecar-{}-{}.cjs",
+            "oxide-napi-sidecar-{}-{}-{}.cjs",
             std::process::id(),
-            self.restart_count.load(Ordering::Relaxed)
+            self.restart_count.load(Ordering::Relaxed),
+            seq
         ));
         std::fs::write(&bootstrap_path, OXIDE_EXT_HOST_RUNTIME_CJS)?;
 
