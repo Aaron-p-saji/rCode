@@ -13,6 +13,7 @@
 //!   Welcome Start/Recent/Walkthroughs cards, Breakpoint Gutter, Code Minimap & 22px Status Bar
 //! - ZERO missing Unicode tofu boxes (`□`): 100% crisp vector `egui::Painter` icons.
 
+use crate::ui::auxiliary_bar::AuxiliaryBarState;
 use crate::ui::diff_view::{render_diff_editor, DiffDisplayMode, DiffDocument};
 use crate::ui::editor_widgets::{
     apply_completion_at, compute_folding_starts, compute_gutter_diff_map, delete_line,
@@ -37,7 +38,7 @@ use crate::ui::search_view::SearchViewState;
 use crate::ui::settings_view::{EditorPreferences, SettingsViewState};
 use crate::ui::theme_bridge::{build_highlighted_layout_job_with_find, ResolvedUiPalette};
 use crate::{
-    audit_workbench_accessibility, ActivityView, ChatTurnRecord, DebugSessionStatus, GitRepoStatus,
+    audit_workbench_accessibility, ActivityView, DebugSessionStatus, GitRepoStatus,
     LaunchConfiguration, OxideWorkbench, PanelTab, QuickPickCategory, QuickPickItem,
 };
 use egui::{
@@ -123,9 +124,8 @@ pub struct OxideDesktopApp {
     debug_bp_line_input: String,
     debug_eval_input: String,
 
-    // Secondary Sidebar (Oxide Assistant / MCP Inspector)
-    assistant_input: String,
-    assistant_messages: Vec<(String, String)>,
+    // Secondary Side Bar (`AuxiliaryBarPart`: Antigravity, Claude Code & Extension Views)
+    auxiliary_bar: AuxiliaryBarState,
 }
 
 impl OxideDesktopApp {
@@ -191,11 +191,7 @@ impl OxideDesktopApp {
             debug_program_input: String::new(),
             debug_bp_line_input: "1".to_string(),
             debug_eval_input: String::new(),
-            assistant_input: String::new(),
-            assistant_messages: vec![(
-                "OxideCode".into(),
-                "Ready in lightweight Rust mode (16.6 MB native binary). Try `/ext rust`, `/task check`, `/theme dark`, or click any file in Explorer.".into(),
-            )],
+            auxiliary_bar: AuxiliaryBarState::default(),
         };
         app.refresh_git_status();
         app.sync_active_editor_from_model();
@@ -550,94 +546,6 @@ impl OxideDesktopApp {
                 }
             }
         });
-    }
-
-    fn handle_assistant_prompt(&mut self, prompt: String) {
-        let trimmed = prompt.trim().to_string();
-        if trimmed.is_empty() {
-            return;
-        }
-        self.assistant_messages
-            .push(("You".into(), trimmed.clone()));
-        let reply = if let Some(q) = trimmed.strip_prefix("/ext ") {
-            self.switch_activity(ActivityView::Extensions);
-            self.marketplace
-                .trigger_search(q.to_string(), &self.handler, &self.rt_handle);
-            format!("Searching Open VSX Marketplace for '{q}' in the Extensions sidebar.")
-        } else if let Some(t) = trimmed.strip_prefix("/theme ") {
-            if t.eq_ignore_ascii_case("dark") {
-                self.workbench.set_active_theme("oxide.dark-modern");
-                "Switched to Dark Modern theme.".into()
-            } else if t.eq_ignore_ascii_case("light") {
-                self.workbench.set_active_theme("oxide.light-modern");
-                "Switched to Light Modern theme.".into()
-            } else {
-                let matched = self.workbench.themes.read().ok().and_then(|reg| {
-                    reg.list()
-                        .into_iter()
-                        .find(|th| {
-                            th.label
-                                .to_ascii_lowercase()
-                                .contains(&t.to_ascii_lowercase())
-                        })
-                        .map(|th| (th.id.clone(), th.label.clone()))
-                });
-                if let Some((id, lbl)) = matched {
-                    self.workbench.set_active_theme(&id);
-                    format!("Applied theme '{lbl}'.")
-                } else {
-                    format!("No installed theme matched '{t}'. Try `/ext {t}` to install one from Open VSX.")
-                }
-            }
-        } else if trimmed.starts_with("/task") {
-            let tasks = self.workbench.tasks.list_tasks();
-            if let Some(def) = tasks.first().cloned() {
-                let ch = format!("Task: {}", def.name);
-                let _ = self.workbench.tasks.execute_shell_task(
-                    def.name.clone(),
-                    def.command.clone(),
-                    def.cwd,
-                    Arc::clone(&self.workbench.output_channels),
-                );
-                if let Ok(mut o) = self.workbench.output_channels.write() {
-                    o.reveal(&ch);
-                }
-                if let Ok(mut l) = self.workbench.layout.write() {
-                    l.panel_visible = true;
-                    l.active_panel = PanelTab::Output;
-                }
-                format!(
-                    "Started workspace task `{}` -> streaming to OUTPUT panel.",
-                    def.command
-                )
-            } else {
-                "No workspace tasks detected.".into()
-            }
-        } else if trimmed == "/lsp" {
-            self.start_lsp_for_active_file();
-            "Starting Tier 1 native LSP server for the active file.".into()
-        } else {
-            let exts = self.workbench.ext_host.list_extensions().len();
-            let mcp = self
-                .workbench
-                .ai_mcp
-                .read()
-                .map(|r| r.list_mcp_servers().len())
-                .unwrap_or(0);
-            format!(
-                "Workspace `{}` | {exts} .rvx extensions mounted | {mcp} MCP servers registered. Use `/ext <query>`, `/theme <name>`, `/task`, or `/lsp`.",
-                self.workspace_name()
-            )
-        };
-
-        if let Ok(mut reg) = self.workbench.ai_mcp.write() {
-            reg.record_chat_turn(ChatTurnRecord {
-                participant_id: "oxide.assistant".into(),
-                prompt: trimmed,
-                response: reply.clone(),
-            });
-        }
-        self.assistant_messages.push(("OxideCode".into(), reply));
     }
 
     fn open_git_checkout_popup(&mut self) {
@@ -2210,7 +2118,7 @@ impl OxideDesktopApp {
         }
     }
 
-    /// 340px Right Secondary Side Bar (`AuxiliaryBarPart` — matching Img 2's right assistant pane!).
+    /// Right Secondary Side Bar (`AuxiliaryBarPart` — Antigravity, Claude Code & Extension Views).
     fn render_secondary_sidebar(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
         let visible = self
             .workbench
@@ -2222,6 +2130,8 @@ impl OxideDesktopApp {
             return;
         }
 
+        let root = self.workspace_root();
+        let mut outcome = Default::default();
         SidePanel::right("oxide_secondary_sidebar")
             .resizable(true)
             .default_width(340.0)
@@ -2232,226 +2142,31 @@ impl OxideDesktopApp {
                     .inner_margin(Margin::same(0)),
             )
             .show(ctx, |ui| {
-                let rect = ui.max_rect();
-                ui.painter().line_segment(
-                    [rect.left_top(), rect.left_bottom()],
-                    Stroke::new(1.0_f32, palette.border),
-                );
-
-                // Top Header (`Oxide Assistant` + `+` / `...` / `x`)
-                egui::Frame::new()
-                    .inner_margin(Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            inline_icon(ui, Codicon::Sparkle, 13.0, palette.link_fg);
-                            ui.label(
-                                RichText::new("Oxide Assistant")
-                                    .size(12.0)
-                                    .strong()
-                                    .color(palette.editor_fg),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
-                                if icon_button(
-                                    ui,
-                                    Codicon::CloseX,
-                                    20.0,
-                                    11.0,
-                                    "Close Secondary Side Bar (Ctrl+Alt+B)",
-                                    palette.muted_fg,
-                                    palette.hover_bg,
-                                )
-                                .clicked()
-                                {
-                                    if let Ok(mut l) = self.workbench.layout.write() {
-                                        l.secondary_sidebar_visible = false;
-                                    }
-                                }
-                                if icon_button(
-                                    ui,
-                                    Codicon::Plus,
-                                    20.0,
-                                    12.0,
-                                    "New Conversation",
-                                    palette.muted_fg,
-                                    palette.hover_bg,
-                                )
-                                .clicked()
-                                {
-                                    self.assistant_messages.clear();
-                                    self.assistant_messages.push((
-                                        "OxideCode".into(),
-                                        "Started new assistant session.".into(),
-                                    ));
-                                }
-                            });
-                        });
-                    });
-
-                let sep_y = ui.cursor().min.y;
-                ui.painter().line_segment(
-                    [pos2(rect.min.x, sep_y), pos2(rect.max.x, sep_y)],
-                    Stroke::new(1.0_f32, palette.border),
-                );
-
-                // Workspace & MCP status bar
-                let ext_count = self.workbench.ext_host.list_extensions().len();
-                let changes_count = self
-                    .git_status_cache
-                    .as_ref()
-                    .map(|g| g.changes.len())
-                    .unwrap_or(0);
-                let mcp_count = self
-                    .workbench
-                    .ai_mcp
-                    .read()
-                    .map(|r| r.list_mcp_servers().len())
-                    .unwrap_or(0);
-
-                // Messages area (leave 118px for bottom changes strip + prompt composer)
-                let chat_h = (ui.available_height() - 122.0).max(120.0);
-                ScrollArea::vertical()
-                    .id_salt("oxide_assistant_scroll")
-                    .max_height(chat_h)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        egui::Frame::new()
-                            .inner_margin(Margin::symmetric(12, 10))
-                            .show(ui, |ui| {
-                                for (sender, body) in &self.assistant_messages {
-                                    let is_user = sender == "You";
-                                    if is_user {
-                                        egui::Frame::new()
-                                            .fill(palette.card_bg)
-                                            .stroke(Stroke::new(1.0_f32, palette.border))
-                                            .corner_radius(CornerRadius::same(6))
-                                            .inner_margin(Margin::symmetric(10, 7))
-                                            .show(ui, |ui| {
-                                                ui.set_min_width(ui.available_width());
-                                                ui.label(
-                                                    RichText::new(body)
-                                                        .size(12.5)
-                                                        .color(palette.editor_fg),
-                                                );
-                                            });
-                                    } else {
-                                        ui.label(
-                                            RichText::new(body)
-                                                .size(12.5)
-                                                .color(palette.editor_fg),
-                                        );
-                                    }
-                                    ui.add_space(10.0);
-                                }
-
-                                // Live Installed Extensions & MCP Summary Card
-                                egui::Frame::new()
-                                    .fill(palette.card_bg)
-                                    .stroke(Stroke::new(1.0_f32, palette.border))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::symmetric(10, 8))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        ui.label(
-                                            RichText::new("Workspace Runtime")
-                                                .size(11.5)
-                                                .strong()
-                                                .color(palette.editor_fg),
-                                        );
-                                        ui.add_space(2.0);
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Extensions (.rvx): {ext_count}   |   MCP Servers: {mcp_count}"
-                                            ))
-                                            .size(11.0)
-                                            .color(palette.muted_fg),
-                                        );
-                                        ui.label(
-                                            RichText::new("Commands: /ext <q>, /theme <name>, /task, /lsp")
-                                                .monospace()
-                                                .size(10.5)
-                                                .color(palette.link_fg),
-                                        );
-                                    });
-                            });
-                    });
-
-                // Bottom Changes Pill + Prompt Input Box (matching Img 2!)
-                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    egui::Frame::new()
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            // Rounded Composer Box
-                            egui::Frame::new()
-                                .fill(palette.card_bg)
-                                .stroke(Stroke::new(1.0_f32, palette.input_border))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(8, 6))
-                                .show(ui, |ui| {
-                                    let resp = ui.add(
-                                        egui::TextEdit::singleline(&mut self.assistant_input)
-                                            .frame(false)
-                                            .desired_width(f32::INFINITY)
-                                            .hint_text("Ask or run /ext, /theme, /task, /lsp..."),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("OxideCode Native Engine")
-                                                .size(10.5)
-                                                .color(palette.muted_fg),
-                                        );
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            let (btn_r, btn_resp) = ui.allocate_exact_size(
-                                                vec2(24.0, 24.0),
-                                                Sense::click(),
-                                            );
-                                            let bg = if btn_resp.hovered() {
-                                                palette.button_hover_bg
-                                            } else {
-                                                palette.button_bg
-                                            };
-                                            ui.painter().circle_filled(btn_r.center(), 11.0, bg);
-                                            paint_codicon(
-                                                ui.painter(),
-                                                Rect::from_center_size(
-                                                    btn_r.center(),
-                                                    vec2(12.0, 12.0),
-                                                ),
-                                                Codicon::SendArrow,
-                                                Color32::WHITE,
-                                            );
-                                            let send_clicked =
-                                                btn_resp.on_hover_text("Send").clicked();
-                                            let enter = resp.lost_focus()
-                                                && ui.input(|i| i.key_pressed(Key::Enter));
-                                            if send_clicked || enter {
-                                                let msg = std::mem::take(&mut self.assistant_input);
-                                                self.handle_assistant_prompt(msg);
-                                            }
-                                        });
-                                    });
-                                });
-
-                            ui.add_space(6.0);
-                            // Changes summary bar
-                            if changes_count > 0 {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("{changes_count} Files With Changes"))
-                                            .size(11.0)
-                                            .color(palette.muted_fg),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.small_button("View Git").clicked() {
-                                            self.switch_activity(ActivityView::SourceControl);
-                                        }
-                                    });
-                                });
-                            }
-                        });
-                });
+                outcome = self
+                    .auxiliary_bar
+                    .render(ui, ctx, palette, &self.workbench, &root);
             });
+
+        if outcome.close_bar {
+            if let Ok(mut l) = self.workbench.layout.write() {
+                l.secondary_sidebar_visible = false;
+            }
+        }
+        if let Some(q) = outcome.search_marketplace {
+            self.switch_activity(ActivityView::Extensions);
+            self.marketplace
+                .trigger_search(q, &self.handler, &self.rt_handle);
+        }
+        if let Some(msg) = outcome.notify_info {
+            if let Ok(mut n) = self.workbench.notifications.write() {
+                n.info(msg);
+            }
+        }
+        if let Some(err) = outcome.notify_error {
+            if let Ok(mut n) = self.workbench.notifications.write() {
+                n.error(err);
+            }
+        }
     }
 
     /// Authentic debounced VS Code Search View (`ui/search_view.rs` — zero "Find" button).

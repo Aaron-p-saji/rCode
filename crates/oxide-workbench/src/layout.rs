@@ -61,7 +61,7 @@ impl Default for WorkbenchLayout {
         Self {
             active_activity: ActivityView::Explorer,
             primary_sidebar_visible: true,
-            secondary_sidebar_visible: true,
+            secondary_sidebar_visible: false,
             panel_visible: true,
             active_panel: PanelTab::Terminal,
             status_bar_visible: true,
