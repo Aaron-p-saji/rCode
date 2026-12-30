@@ -24,6 +24,11 @@ use crate::ui::editor_widgets::{
 };
 use crate::ui::explorer_view::ExplorerViewState;
 use crate::ui::extension_detail::ExtensionDetailTabState;
+use crate::ui::extension_sidebar::{
+    discover_extension_activity_containers, extension_activity_bar_button,
+    render_extension_sidebar_panel, resolve_container_raster_icon, ActivityBarPosition,
+    ActivityBarSize,
+};
 use crate::ui::extensions_view::ExtensionsMarketplaceState;
 use crate::ui::find_widget::FindReplaceWidget;
 use crate::ui::fonts::install_vscode_fonts;
@@ -32,10 +37,17 @@ use crate::ui::git_pro_view::{
     GitProSubTab, GitProUiOutcome, GitProViewState,
 };
 use crate::ui::icons::{
-    activity_bar_icon_button, icon_button, inline_icon, inline_seti_file_icon, paint_code_minimap,
-    paint_codicon, paint_seti_file_icon, window_control_button, Codicon,
+    activity_bar_icon_button, icon_button, inline_icon, inline_seti_file_icon,
+    load_rcode_logo_texture, load_rcode_window_icon, paint_code_minimap, paint_codicon,
+    paint_seti_file_icon, window_control_button, Codicon,
 };
 use crate::ui::keybindings_store::{capture_pressed_stroke, KeybindingsStore};
+use crate::ui::markdown_preview::{
+    render_markdown_preview, toggle_markdown_task_checkbox, MarkdownPreviewMode,
+};
+use crate::ui::menus::{
+    word_at_line_col, EditorContextMenuState, HeaderMenuBarState, HeaderMenuContext, MenuAction,
+};
 use crate::ui::notifications_center::{convert_eol, detect_eol_label, NotificationCenterState};
 use crate::ui::quick_access::{
     extract_document_symbols, parse_goto_line_query, search_workspace_symbols, NavigationHistory,
@@ -131,6 +143,22 @@ pub struct OxideDesktopApp {
     manage_submenu: ManageSubmenu,
     manage_opened_frame: u64,
     ext_gear_menu: Option<(String, egui::Pos2, u64)>,
+    snap_layouts: crate::ui::snap_layouts::SnapLayoutsState,
+    rcode_logo_tex: Option<egui::TextureHandle>,
+    hidden_activity_items: std::collections::HashSet<String>,
+    show_accounts_icon: bool,
+    activity_bar_position: ActivityBarPosition,
+    activity_bar_size: ActivityBarSize,
+    primary_sidebar_on_right: bool,
+    activity_bar_ctx_menu: Option<(egui::Pos2, u64)>,
+    activity_bar_ctx_submenu: u8,
+    ext_activity_icons: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    header_menu: HeaderMenuBarState,
+    editor_ctx_menu: EditorContextMenuState,
+    markdown_preview_mode: MarkdownPreviewMode,
+    markdown_show_toc: bool,
+    active_selection_chars: Option<(usize, usize)>,
+    internal_clipboard: String,
     compact_density: bool,
     active_icon_theme: String,
     primary_sidebar_width: f32,
@@ -267,6 +295,22 @@ impl OxideDesktopApp {
             manage_submenu: ManageSubmenu::None,
             manage_opened_frame: 0,
             ext_gear_menu: None,
+            snap_layouts: crate::ui::snap_layouts::SnapLayoutsState::default(),
+            rcode_logo_tex: None,
+            hidden_activity_items: std::collections::HashSet::new(),
+            show_accounts_icon: true,
+            activity_bar_position: ActivityBarPosition::Side,
+            activity_bar_size: ActivityBarSize::Default,
+            primary_sidebar_on_right: false,
+            activity_bar_ctx_menu: None,
+            activity_bar_ctx_submenu: 0,
+            ext_activity_icons: std::collections::HashMap::new(),
+            header_menu: HeaderMenuBarState::default(),
+            editor_ctx_menu: EditorContextMenuState::default(),
+            markdown_preview_mode: MarkdownPreviewMode::Source,
+            markdown_show_toc: false,
+            active_selection_chars: None,
+            internal_clipboard: String::new(),
             compact_density: initial_compact,
             active_icon_theme: initial_icon_theme,
             primary_sidebar_width: 255.0,
@@ -695,6 +739,274 @@ impl OxideDesktopApp {
         });
     }
 
+    fn apply_markdown_preview_outcome(
+        &mut self,
+        ctx: &egui::Context,
+        active_uri: &Uri,
+        md_out: crate::ui::markdown_preview::MarkdownPreviewOutcome,
+    ) {
+        if let Some(m) = md_out.set_mode {
+            self.markdown_preview_mode = m;
+        }
+        if let Some(line_idx) = md_out.toggle_task_line {
+            self.editor_buffer = toggle_markdown_task_checkbox(&self.editor_buffer, line_idx);
+            self.apply_editor_buffer_change(active_uri);
+        }
+        if let Some(path) = md_out.open_local_file {
+            if self.workbench.open_file_from_disk(&path).is_ok() {
+                self.center_mode = ActiveCenterTab::File;
+                self.sync_active_editor_from_model();
+            }
+        }
+        if let Some(txt) = md_out.copy_text {
+            ctx.copy_text(txt);
+        }
+        if let Some(msg) = md_out.notify_info {
+            if let Ok(mut n) = self.workbench.notifications.write() {
+                n.info(msg);
+            }
+        }
+    }
+
+    fn is_active_document_markdown(&self) -> bool {
+        self.active_editor_uri.as_ref().is_some_and(|u| {
+            let p = u.path().to_ascii_lowercase();
+            p.ends_with(".md") || p.ends_with(".mdx") || p.ends_with(".markdown")
+        })
+    }
+
+    fn selected_or_active_line_text(&self) -> String {
+        if let Some((s, e)) = self.active_selection_chars {
+            let slice: String = self.editor_buffer.chars().skip(s).take(e - s).collect();
+            if !slice.is_empty() {
+                return slice;
+            }
+        }
+        self.editor_buffer
+            .lines()
+            .nth(self.active_cursor_line.saturating_sub(1) as usize)
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn render_header_and_editor_menus(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
+        let mut action: Option<MenuAction> = None;
+        if self.header_menu.is_open() {
+            let (sb_vis, aux_vis, pan_vis) = self
+                .workbench
+                .layout
+                .read()
+                .map(|l| {
+                    (
+                        l.primary_sidebar_visible,
+                        l.secondary_sidebar_visible,
+                        l.panel_visible,
+                    )
+                })
+                .unwrap_or((true, false, true));
+            let recent_files = self
+                .workbench
+                .explorer
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|e| e.collect_quick_open_files(10)))
+                .unwrap_or_default();
+            let mctx = HeaderMenuContext {
+                auto_save: self.prefs.auto_save,
+                word_wrap: self.prefs.word_wrap,
+                minimap: self.prefs.minimap_enabled,
+                breadcrumbs: self.prefs.breadcrumbs_enabled,
+                status_bar_visible: self.prefs.status_bar_visible,
+                primary_sidebar_visible: sb_vis,
+                secondary_sidebar_visible: aux_vis,
+                panel_visible: pan_vis,
+                primary_sidebar_on_right: self.primary_sidebar_on_right,
+                activity_bar_position: self.activity_bar_position,
+                is_fullscreen: self.is_fullscreen,
+                zen_mode: self.zen_mode_active,
+                is_markdown_active: self.is_active_document_markdown(),
+                recent_files,
+            };
+            action = self.header_menu.render_dropdown(ctx, &mctx, palette);
+        }
+
+        if action.is_none() && self.editor_ctx_menu.is_open() {
+            let is_md = self.is_active_document_markdown();
+            action = self
+                .editor_ctx_menu
+                .render(ctx, &self.workbench, is_md, palette);
+        }
+
+        if let Some(act) = action {
+            self.handle_menu_action(ctx, act);
+        }
+    }
+
+    fn handle_menu_action(&mut self, ctx: &egui::Context, action: MenuAction) {
+        match action {
+            MenuAction::Command(cmd) => self.execute_command_id(ctx, &cmd),
+            MenuAction::OpenRecentFile(path) => {
+                if self.workbench.open_file_from_disk(&path).is_ok() {
+                    self.center_mode = ActiveCenterTab::File;
+                    self.sync_active_editor_from_model();
+                }
+            }
+            MenuAction::ToggleAutoSave => {
+                self.prefs.auto_save = !self.prefs.auto_save;
+                self.settings_store.set_key(
+                    SettingsScope::User,
+                    "files.autoSave",
+                    serde_json::Value::String(
+                        if self.prefs.auto_save {
+                            "afterDelay"
+                        } else {
+                            "off"
+                        }
+                        .into(),
+                    ),
+                    &self.workbench,
+                );
+            }
+            MenuAction::ToggleBreadcrumbs => {
+                self.prefs.breadcrumbs_enabled = !self.prefs.breadcrumbs_enabled;
+            }
+            MenuAction::ToggleNotifications => self.notifications_center.toggle_drawer(),
+            MenuAction::SetActivityBarPosition(pos) => self.activity_bar_position = pos,
+            MenuAction::ToggleSidebarSide => {
+                self.primary_sidebar_on_right = !self.primary_sidebar_on_right;
+            }
+            MenuAction::EditorCut => {
+                let text = self.selected_or_active_line_text();
+                if !text.is_empty() {
+                    ctx.copy_text(text.clone());
+                    self.internal_clipboard = text;
+                }
+                if let Some(uri) = self.active_editor_uri.clone() {
+                    if let Some((s, e)) = self.active_selection_chars.take() {
+                        let before: String = self.editor_buffer.chars().take(s).collect();
+                        let after: String = self.editor_buffer.chars().skip(e).collect();
+                        self.editor_buffer = format!("{before}{after}");
+                    } else {
+                        let (next, ln) = delete_line(&self.editor_buffer, self.active_cursor_line);
+                        self.editor_buffer = next;
+                        self.active_cursor_line = ln;
+                    }
+                    self.apply_editor_buffer_change(&uri);
+                }
+            }
+            MenuAction::EditorCopy => {
+                let text = self.selected_or_active_line_text();
+                if !text.is_empty() {
+                    ctx.copy_text(text.clone());
+                    self.internal_clipboard = text;
+                }
+            }
+            MenuAction::EditorCopyLine => {
+                let line_txt = self
+                    .editor_buffer
+                    .lines()
+                    .nth(self.active_cursor_line.saturating_sub(1) as usize)
+                    .unwrap_or("")
+                    .to_string();
+                ctx.copy_text(line_txt.clone());
+                self.internal_clipboard = line_txt;
+            }
+            MenuAction::EditorCopyAsMarkdown => {
+                let body = self.selected_or_active_line_text();
+                let lang = self
+                    .active_editor_uri
+                    .as_ref()
+                    .map(|u| self.active_language_id(u))
+                    .unwrap_or_else(|| "text".into());
+                let fenced = format!("```{lang}\n{body}\n```");
+                ctx.copy_text(fenced.clone());
+                self.internal_clipboard = fenced;
+                if let Ok(mut n) = self.workbench.notifications.write() {
+                    n.info("Copied selection as Markdown code block.");
+                }
+            }
+            MenuAction::EditorPaste => {
+                if !self.internal_clipboard.is_empty() {
+                    if let Some(uri) = self.active_editor_uri.clone() {
+                        let paste = self.internal_clipboard.clone();
+                        if let Some((s, e)) = self.active_selection_chars.take() {
+                            let before: String = self.editor_buffer.chars().take(s).collect();
+                            let after: String = self.editor_buffer.chars().skip(e).collect();
+                            self.editor_buffer = format!("{before}{paste}{after}");
+                        } else {
+                            let mut lines: Vec<String> = self
+                                .editor_buffer
+                                .lines()
+                                .map(ToString::to_string)
+                                .collect();
+                            let idx = self
+                                .active_cursor_line
+                                .saturating_sub(1)
+                                .min(lines.len().saturating_sub(1) as u32)
+                                as usize;
+                            if lines.is_empty() {
+                                self.editor_buffer.push_str(&paste);
+                            } else {
+                                lines[idx].push_str(&paste);
+                                self.editor_buffer = lines.join("\n");
+                            }
+                        }
+                        self.apply_editor_buffer_change(&uri);
+                    }
+                } else if let Ok(mut n) = self.workbench.notifications.write() {
+                    n.info("Press Ctrl+V to paste directly from the OS clipboard.");
+                }
+            }
+            MenuAction::EditorSelectAll => {
+                let len = self.editor_buffer.chars().count();
+                self.active_selection_chars = if len > 0 { Some((0, len)) } else { None };
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("oxide_primary_code_editor")));
+            }
+            MenuAction::EditorChangeAllOccurrences => {
+                let word = self
+                    .active_selection_chars
+                    .map(|(s, e)| {
+                        self.editor_buffer
+                            .chars()
+                            .skip(s)
+                            .take(e - s)
+                            .collect::<String>()
+                    })
+                    .filter(|s| !s.is_empty() && !s.contains('\n'))
+                    .or_else(|| {
+                        word_at_line_col(
+                            &self.editor_buffer,
+                            self.active_cursor_line,
+                            self.active_cursor_col,
+                        )
+                    });
+                if let Some(w) = word {
+                    self.find_widget.query = w;
+                    self.find_widget.whole_word = true;
+                    self.find_widget.open_replace();
+                    self.find_widget.sync_matches(&self.editor_buffer, true);
+                } else {
+                    self.find_widget.open_replace();
+                }
+            }
+            MenuAction::RunAccessibilityAudit => {
+                let rep = audit_workbench_accessibility();
+                if let Ok(mut n) = self.workbench.notifications.write() {
+                    n.info(format!(
+                        "WCAG AA Audit: {} landmarks verified (0 violations)",
+                        rep.landmarks_checked
+                    ));
+                }
+            }
+            MenuAction::ShowAbout => {
+                if let Ok(mut n) = self.workbench.notifications.write() {
+                    n.info("rCode (OxideCode) — Clean-Room Rust VS Code Rebuild + Universal 6-Tier .vsix -> .rvx Extension Engine");
+                }
+            }
+            MenuAction::ExitApp => ctx.send_viewport_cmd(ViewportCommand::Close),
+        }
+    }
+
     fn execute_extension_command_async(&self, command_id: String) {
         let wb = Arc::clone(&self.workbench);
         self.rt_handle.spawn(async move {
@@ -769,6 +1081,11 @@ impl OxideDesktopApp {
         self.manage_menu_open = false;
         self.manage_submenu = ManageSubmenu::None;
         self.ext_gear_menu = None;
+        self.activity_bar_ctx_menu = None;
+        self.activity_bar_ctx_submenu = 0;
+        self.header_menu.close();
+        self.editor_ctx_menu.close();
+        self.snap_layouts.close();
         self.notifications_center.drawer_open = false;
         self.suggest_widget.open = false;
     }
@@ -1445,6 +1762,8 @@ impl OxideDesktopApp {
             && !self.status_pick.is_open()
             && !self.manage_menu_open
             && self.ext_gear_menu.is_none()
+            && !self.header_menu.is_open()
+            && !self.editor_ctx_menu.is_open()
             && (!any_text_input || code_editor_focused);
         ck.set("editorTextFocus", ContextValue::Bool(editor_focus));
         ck.set("editorFocus", ContextValue::Bool(editor_focus));
@@ -1875,6 +2194,9 @@ impl OxideDesktopApp {
             }
 
             // --- Search & Replace ---
+            "editor.action.changeAll" => {
+                self.handle_menu_action(ctx, MenuAction::EditorChangeAllOccurrences);
+            }
             "actions.find" | "edit.find" => {
                 if self.center_mode == ActiveCenterTab::File && self.active_editor_uri.is_some() {
                     self.find_widget.open_find();
@@ -2197,6 +2519,28 @@ impl OxideDesktopApp {
             "workbench.action.toggleStatusbarVisibility" => {
                 self.prefs.status_bar_visible = !self.prefs.status_bar_visible;
             }
+            "markdown.showPreview" => {
+                if self.is_active_document_markdown() {
+                    self.center_mode = ActiveCenterTab::File;
+                    self.markdown_preview_mode =
+                        if self.markdown_preview_mode == MarkdownPreviewMode::Preview {
+                            MarkdownPreviewMode::Source
+                        } else {
+                            MarkdownPreviewMode::Preview
+                        };
+                }
+            }
+            "markdown.showPreviewToSide" => {
+                if self.is_active_document_markdown() {
+                    self.center_mode = ActiveCenterTab::File;
+                    self.markdown_preview_mode =
+                        if self.markdown_preview_mode == MarkdownPreviewMode::SideBySide {
+                            MarkdownPreviewMode::Source
+                        } else {
+                            MarkdownPreviewMode::SideBySide
+                        };
+                }
+            }
 
             // --- Debug (DAP 1.65) ---
             "editor.debug.action.toggleBreakpoint" => {
@@ -2495,8 +2839,8 @@ impl OxideDesktopApp {
                 // Left menus, Center Command Center, and Right controls can NEVER overlap at any width!
                 let right_zone_w = 252.0_f32.min(full_rect.width());
                 let right_start = (full_rect.max.x - right_zone_w).max(full_rect.min.x);
-                let left_end = (full_rect.min.x + 336.0)
-                    .min((right_start - 12.0).max(full_rect.min.x));
+                let left_end =
+                    (full_rect.min.x + 392.0).min((right_start - 12.0).max(full_rect.min.x));
                 let avail_mid = right_start - left_end - 24.0;
                 let show_center = avail_mid >= 210.0;
                 let center_w = (full_rect.width() * 0.34)
@@ -2547,8 +2891,8 @@ impl OxideDesktopApp {
                         let resp =
                             ui.interact(strip, egui::Id::new(id_str), Sense::click_and_drag());
                         if resp.double_clicked_by(egui::PointerButton::Primary) {
-                            let next = !ctx
-                                .input(|i| i.viewport().maximized.unwrap_or(self.is_maximized));
+                            let next =
+                                !ctx.input(|i| i.viewport().maximized.unwrap_or(self.is_maximized));
                             self.is_maximized = next;
                             ctx.send_viewport_cmd(ViewportCommand::Maximized(next));
                             self.pending_crisp_repaints = 4;
@@ -2598,287 +2942,25 @@ impl OxideDesktopApp {
                         |ui| {
                             ui.set_clip_rect(left_rect);
                             ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
-                            inline_icon(ui, Codicon::OxideLogo, 18.0, palette.link_fg);
+                            if let Some(tex) = &self.rcode_logo_tex {
+                                ui.add(
+                                    egui::Image::new((tex.id(), vec2(18.0, 18.0)))
+                                        .fit_to_exact_size(vec2(18.0, 18.0)),
+                                );
+                            } else {
+                                inline_icon(ui, Codicon::OxideLogo, 18.0, palette.link_fg);
+                            }
                             ui.add_space(6.0);
-
-                            egui::menu::bar(ui, |ui| {
-                                ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
-                                ui.menu_button(RichText::new("File").size(13.0), |ui| {
-                                    if ui.button("New Text File   Ctrl+N").clicked() {
-                                        self.create_new_untitled_file();
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Open File...   Ctrl+P").clicked() {
-                                        self.open_file_quick_open();
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Save   Ctrl+S").clicked() {
-                                        if let Some(uri) = self.active_editor_uri.clone() {
-                                            self.workbench
-                                                .replace_document_text(&uri, &self.editor_buffer);
-                                            let _ = self.workbench.save_document(&uri);
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Close Editor   Ctrl+W").clicked() {
-                                        if let Some(uri) = self.active_editor_uri.clone() {
-                                            self.workbench.close_document(&uri);
-                                            self.sync_active_editor_from_model();
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Preferences: Settings   Ctrl+,").clicked() {
-                                        self.settings_tab_open = true;
-                                        self.center_mode = ActiveCenterTab::Settings;
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Preferences: Keyboard Shortcuts").clicked() {
-                                        self.keybindings_tab_open = true;
-                                        self.center_mode = ActiveCenterTab::Keybindings;
-                                        ui.close_menu();
-                                    }
-                                });
-                                ui.menu_button(RichText::new("Edit").size(12.5), |ui| {
-                                    if ui.button("Undo   Ctrl+Z").clicked() {
-                                        if let Some(uri) = self.active_editor_uri.clone() {
-                                            if self.workbench.undo_document(&uri) {
-                                                if let Some((t, _, _, _)) =
-                                                    self.workbench.document_snapshot(&uri)
-                                                {
-                                                    self.editor_buffer = t;
-                                                }
-                                            }
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Redo   Ctrl+Y").clicked() {
-                                        if let Some(uri) = self.active_editor_uri.clone() {
-                                            if self.workbench.redo_document(&uri) {
-                                                if let Some((t, _, _, _)) =
-                                                    self.workbench.document_snapshot(&uri)
-                                                {
-                                                    self.editor_buffer = t;
-                                                }
-                                            }
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Find   Ctrl+F").clicked() {
-                                        if self.active_editor_uri.is_some() {
-                                            self.center_mode = ActiveCenterTab::File;
-                                            self.find_widget.open_find();
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Replace   Ctrl+H").clicked() {
-                                        if self.active_editor_uri.is_some() {
-                                            self.center_mode = ActiveCenterTab::File;
-                                            self.find_widget.open_replace();
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Find in Files   Ctrl+Shift+F").clicked() {
-                                        self.switch_activity(ActivityView::Search);
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Toggle Line Comment   Ctrl+/").clicked() {
-                                        self.trigger_toggle_comment();
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Trigger Suggest   Ctrl+Space").clicked() {
-                                        self.trigger_autocomplete();
-                                        ui.close_menu();
-                                    }
-                                });
-                                ui.menu_button(RichText::new("Selection").size(12.5), |ui| {
-                                    if ui.button("Copy Line Down   Shift+Alt+Down").clicked() {
-                                        if let Some(uri) = self.active_editor_uri.clone() {
-                                            let (next, ln) = duplicate_line_down(
-                                                &self.editor_buffer,
-                                                self.active_cursor_line,
-                                            );
-                                            self.editor_buffer = next;
-                                            self.active_cursor_line = ln;
-                                            self.apply_editor_buffer_change(&uri);
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Move Line Up   Alt+Up").clicked() {
-                                        if let Some(uri) = self.active_editor_uri.clone() {
-                                            let (next, ln) = move_line_up(
-                                                &self.editor_buffer,
-                                                self.active_cursor_line,
-                                            );
-                                            self.editor_buffer = next;
-                                            self.active_cursor_line = ln;
-                                            self.apply_editor_buffer_change(&uri);
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Move Line Down   Alt+Down").clicked() {
-                                        if let Some(uri) = self.active_editor_uri.clone() {
-                                            let (next, ln) = move_line_down(
-                                                &self.editor_buffer,
-                                                self.active_cursor_line,
-                                            );
-                                            self.editor_buffer = next;
-                                            self.active_cursor_line = ln;
-                                            self.apply_editor_buffer_change(&uri);
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Delete Line   Ctrl+Shift+K").clicked() {
-                                        if let Some(uri) = self.active_editor_uri.clone() {
-                                            let (next, ln) = delete_line(
-                                                &self.editor_buffer,
-                                                self.active_cursor_line,
-                                            );
-                                            self.editor_buffer = next;
-                                            self.active_cursor_line = ln;
-                                            self.apply_editor_buffer_change(&uri);
-                                        }
-                                        ui.close_menu();
-                                    }
-                                });
-                                ui.menu_button(RichText::new("View").size(12.5), |ui| {
-                                    if ui.button("Command Palette...   Ctrl+Shift+P").clicked() {
-                                        self.open_command_palette();
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Split Editor Right   Ctrl+\\").clicked() {
-                                        self.split_active_editor();
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Explorer   Ctrl+Shift+E").clicked() {
-                                        self.switch_activity(ActivityView::Explorer);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Search   Ctrl+Shift+F").clicked() {
-                                        self.switch_activity(ActivityView::Search);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Source Control   Ctrl+Shift+G").clicked() {
-                                        self.switch_activity(ActivityView::SourceControl);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Run and Debug   Ctrl+Shift+D").clicked() {
-                                        self.switch_activity(ActivityView::RunAndDebug);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Extensions   Ctrl+Shift+X").clicked() {
-                                        self.switch_activity(ActivityView::Extensions);
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Toggle Minimap").clicked() {
-                                        self.prefs.minimap_enabled = !self.prefs.minimap_enabled;
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Toggle Word Wrap").clicked() {
-                                        self.prefs.word_wrap = !self.prefs.word_wrap;
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Toggle Breadcrumbs").clicked() {
-                                        self.prefs.breadcrumbs_enabled =
-                                            !self.prefs.breadcrumbs_enabled;
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Toggle Notification Center").clicked() {
-                                        self.notifications_center.toggle_drawer();
-                                        ui.close_menu();
-                                    }
-                                });
-                                ui.menu_button(RichText::new("Go").size(12.5), |ui| {
-                                    if ui.button("Back   Alt+Left").clicked() {
-                                        self.navigate_back();
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Forward   Alt+Right").clicked() {
-                                        self.navigate_forward();
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Go to File...   Ctrl+P").clicked() {
-                                        self.open_file_quick_open();
-                                        ui.close_menu();
-                                    }
-                                    if ui
-                                        .button("Go to Symbol in Editor...   Ctrl+Shift+O")
-                                        .clicked()
-                                    {
-                                        self.open_quick_access("@");
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Go to Symbol in Workspace...   Ctrl+T").clicked() {
-                                        self.open_quick_access("#");
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Go to Line/Column...   Ctrl+G").clicked() {
-                                        self.open_quick_access(":");
-                                        ui.close_menu();
-                                    }
-                                });
-                                ui.menu_button(RichText::new("Run").size(12.5), |ui| {
-                                    if ui.button("Open Run & Debug   Ctrl+Shift+D").clicked() {
-                                        self.switch_activity(ActivityView::RunAndDebug);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Run Workspace Task...").clicked() {
-                                        self.open_command_palette();
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Start Native LSP Server").clicked() {
-                                        self.start_lsp_for_active_file();
-                                        ui.close_menu();
-                                    }
-                                });
-                                ui.menu_button(RichText::new("Terminal").size(12.5), |ui| {
-                                    if ui.button("New Terminal").clicked() {
-                                        self.spawn_new_terminal();
-                                        if let Ok(mut l) = self.workbench.layout.write() {
-                                            l.panel_visible = true;
-                                            l.active_panel = PanelTab::Terminal;
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Clear Active Terminal").clicked() {
-                                        self.clear_active_terminal();
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Kill Active Terminal").clicked() {
-                                        self.kill_active_terminal();
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Toggle Terminal   Ctrl+`").clicked() {
-                                        self.toggle_terminal_panel();
-                                        ui.close_menu();
-                                    }
-                                });
-                                ui.menu_button(RichText::new("Help").size(12.5), |ui| {
-                                    if ui.button("Welcome").clicked() {
-                                        self.welcome_tab_open = true;
-                                        self.center_mode = ActiveCenterTab::Welcome;
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("WCAG AA Accessibility Audit").clicked() {
-                                        let rep = audit_workbench_accessibility();
-                                        if let Ok(mut n) = self.workbench.notifications.write() {
-                                            n.info(format!(
-                                                "WCAG AA Audit: {} landmarks verified (0 violations)",
-                                                rep.landmarks_checked
-                                            ));
-                                        }
-                                        ui.close_menu();
-                                    }
-                                });
-                            });
+                            let was_open = self.header_menu.is_open();
+                            self.header_menu.render_buttons(ui, palette);
+                            if !was_open && self.header_menu.is_open() {
+                                self.quick_access_open = false;
+                                self.manage_menu_open = false;
+                                self.ext_gear_menu = None;
+                                self.activity_bar_ctx_menu = None;
+                                self.editor_ctx_menu.close();
+                                self.snap_layouts.close();
+                            }
                         },
                     );
                 }
@@ -3005,16 +3087,25 @@ impl OxideDesktopApp {
                         } else {
                             "Maximize"
                         };
-                        if window_control_button(
+                        let max_resp = window_control_button(
                             ui,
                             max_icon,
                             palette.editor_fg,
                             palette.hover_bg,
                             Color32::WHITE,
-                        )
-                        .on_hover_text(max_tip)
-                        .clicked()
-                        {
+                        );
+                        self.snap_layouts.update_button_hover(
+                            ctx,
+                            max_resp.rect,
+                            max_resp.hovered(),
+                        );
+                        let max_clicked = if self.snap_layouts.open {
+                            max_resp.clicked()
+                        } else {
+                            max_resp.on_hover_text(max_tip).clicked()
+                        };
+                        if max_clicked {
+                            self.snap_layouts.close();
                             let next =
                                 !ctx.input(|i| i.viewport().maximized.unwrap_or(self.is_maximized));
                             self.is_maximized = next;
@@ -3121,8 +3212,12 @@ impl OxideDesktopApp {
             });
     }
 
-    /// 48px VS Code Activity Bar (`activitybarPart.ts`) with bottom Account & Settings icons.
+    /// Dynamic VS Code Activity Bar (`activitybarPart.ts`) supporting installed `.rvx` extension
+    /// sidebar containers, right-click customization menu, compact size, top/hidden modes & side swap.
     fn render_activity_bar(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
+        if self.activity_bar_position != ActivityBarPosition::Side {
+            return;
+        }
         let git_changes = self
             .git_status_cache
             .as_ref()
@@ -3130,6 +3225,7 @@ impl OxideDesktopApp {
             .unwrap_or(0);
         let bp_count = self.workbench.debug.list_breakpoints().len();
         let ext_count = self.workbench.ext_host.list_extensions().len();
+        let ext_containers = discover_extension_activity_containers(&self.workbench);
 
         let (current_view, sidebar_visible) = self
             .workbench
@@ -3138,9 +3234,17 @@ impl OxideDesktopApp {
             .map(|l| (l.active_activity.clone(), l.primary_sidebar_visible))
             .unwrap_or((ActivityView::Explorer, true));
 
-        SidePanel::left("oxide_activity_bar")
+        let rail_w = self.activity_bar_size.rail_width();
+        let on_right = self.primary_sidebar_on_right;
+        let panel = if on_right {
+            SidePanel::right("oxide_activity_bar")
+        } else {
+            SidePanel::left("oxide_activity_bar")
+        };
+
+        panel
             .resizable(false)
-            .exact_width(48.0)
+            .exact_width(rail_w)
             .frame(
                 egui::Frame::new()
                     .fill(palette.activity_bar_bg)
@@ -3148,35 +3252,73 @@ impl OxideDesktopApp {
             )
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
-                ui.painter().line_segment(
-                    [rect.right_top(), rect.right_bottom()],
-                    Stroke::new(1.0_f32, palette.border),
-                );
+                if on_right {
+                    ui.painter().line_segment(
+                        [rect.left_top(), rect.left_bottom()],
+                        Stroke::new(1.0_f32, palette.border),
+                    );
+                } else {
+                    ui.painter().line_segment(
+                        [rect.right_top(), rect.right_bottom()],
+                        Stroke::new(1.0_f32, palette.border),
+                    );
+                }
+
+                // Right-click anywhere on the Activity Bar opens the Screenshot 1 context menu!
+                let bg_right_click = ctx.input(|i| {
+                    i.pointer.secondary_clicked()
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|p| rect.contains(p))
+                });
+                if bg_right_click {
+                    if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                        self.dismiss_all_popups();
+                        self.activity_bar_ctx_menu = Some((pos, u64::MAX));
+                        self.activity_bar_ctx_submenu = 0;
+                    }
+                }
 
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
                 let entries = [
-                    (Codicon::Explorer, "Explorer (Ctrl+Shift+E)", ActivityView::Explorer, 0),
-                    (Codicon::Search, "Search (Ctrl+Shift+F)", ActivityView::Search, 0),
                     (
+                        "explorer",
+                        Codicon::Explorer,
+                        "Explorer (Ctrl+Shift+E)",
+                        ActivityView::Explorer,
+                        0,
+                    ),
+                    (
+                        "search",
+                        Codicon::Search,
+                        "Search (Ctrl+Shift+F)",
+                        ActivityView::Search,
+                        0,
+                    ),
+                    (
+                        "scm",
                         Codicon::SourceControl,
                         "Source Control (Ctrl+Shift+G)",
                         ActivityView::SourceControl,
                         git_changes,
                     ),
                     (
+                        "debug",
                         Codicon::RunAndDebug,
                         "Run and Debug (Ctrl+Shift+D)",
                         ActivityView::RunAndDebug,
                         bp_count,
                     ),
                     (
+                        "extensions",
                         Codicon::Extensions,
                         "Extensions Marketplace (Ctrl+Shift+X)",
                         ActivityView::Extensions,
                         ext_count,
                     ),
                     (
+                        "gitgraph",
                         Codicon::GitGraphIcon,
                         "Git Graph & History (Commits, Blame, Stashes, Worktrees & Compare)",
                         ActivityView::GitGraph,
@@ -3184,7 +3326,10 @@ impl OxideDesktopApp {
                     ),
                 ];
 
-                for (icon, tip, view, badge) in entries {
+                for (item_key, icon, tip, view, badge) in entries {
+                    if self.hidden_activity_items.contains(item_key) {
+                        continue;
+                    }
                     let selected = sidebar_visible && current_view == view;
                     if activity_bar_icon_button(ui, icon, tip, selected, badge, palette).clicked() {
                         self.dismiss_all_popups();
@@ -3203,6 +3348,52 @@ impl OxideDesktopApp {
                                 if view == ActivityView::GitGraph {
                                     self.git_pro.refresh_pro_views(&root);
                                 }
+                            }
+                        }
+                    }
+                }
+
+                // Dynamic `.rvx` Extension Activity Bar Containers (auto-added on install!)
+                for container in &ext_containers {
+                    let hide_key = format!("ext:{}", container.container_id);
+                    if self.hidden_activity_items.contains(&hide_key) {
+                        continue;
+                    }
+                    let tex = self
+                        .ext_activity_icons
+                        .entry(container.container_id.clone())
+                        .or_insert_with(|| {
+                            let path =
+                                resolve_container_raster_icon(&self.workbench, container)?;
+                            let bytes = std::fs::read(path).ok()?;
+                            let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+                            let (w, h) = img.dimensions();
+                            let ci = egui::ColorImage::from_rgba_unmultiplied(
+                                [w as usize, h as usize],
+                                img.as_raw(),
+                            );
+                            Some(ctx.load_texture(
+                                format!("ext_act_icon_{}", container.container_id),
+                                ci,
+                                egui::TextureOptions::LINEAR,
+                            ))
+                        })
+                        .as_ref();
+
+                    let view = ActivityView::Custom(container.container_id.clone());
+                    let selected = sidebar_visible && current_view == view;
+                    if extension_activity_bar_button(
+                        ui, container, tex, selected, rail_w, on_right, palette,
+                    )
+                    .clicked()
+                    {
+                        self.dismiss_all_popups();
+                        if let Ok(mut l) = self.workbench.layout.write() {
+                            if l.active_activity == view {
+                                l.primary_sidebar_visible = !l.primary_sidebar_visible;
+                            } else {
+                                l.active_activity = view;
+                                l.primary_sidebar_visible = true;
                             }
                         }
                     }
@@ -3227,26 +3418,260 @@ impl OxideDesktopApp {
                         self.manage_submenu = ManageSubmenu::None;
                         self.manage_opened_frame = u64::MAX;
                     }
-                    if activity_bar_icon_button(
-                        ui,
-                        Codicon::Account,
-                        "Accounts & Encrypted Authentication",
-                        false,
-                        0,
-                        palette,
-                    )
-                    .clicked()
+                    if self.show_accounts_icon
+                        && activity_bar_icon_button(
+                            ui,
+                            Codicon::Account,
+                            "Accounts & Encrypted Authentication",
+                            false,
+                            0,
+                            palette,
+                        )
+                        .clicked()
                     {
                         self.dismiss_all_popups();
                         let providers = self.workbench.auth.list_providers().len();
                         if let Ok(mut n) = self.workbench.notifications.write() {
                             n.info(format!(
-                                "OxideCode AEAD Secret Vault active ({providers} auth providers registered)."
+                                "rCode AEAD Secret Vault active ({providers} auth providers registered)."
                             ));
                         }
                     }
                 });
             });
+    }
+
+    /// Authentic VS Code Activity Bar Right-Click Context Menu (`activitybarPart.ts` — Screenshot 1).
+    fn render_activity_bar_context_menu(
+        &mut self,
+        ctx: &egui::Context,
+        palette: &ResolvedUiPalette,
+    ) {
+        let Some((anchor, opened_frame)) = self.activity_bar_ctx_menu else {
+            return;
+        };
+        let frame_nr = ctx.cumulative_pass_nr();
+        if opened_frame == u64::MAX {
+            self.activity_bar_ctx_menu = Some((anchor, frame_nr));
+        }
+
+        let ext_containers = discover_extension_activity_containers(&self.workbench);
+        let screen = ctx.screen_rect();
+        let menu_w = 248.0_f32;
+        let est_h = (280.0 + (ext_containers.len() as f32) * 24.0).min(screen.height() - 40.0);
+        let pos = pos2(
+            anchor.x.clamp(8.0, (screen.max.x - menu_w - 8.0).max(8.0)),
+            anchor
+                .y
+                .clamp(38.0, (screen.max.y - est_h - 26.0).max(38.0)),
+        );
+
+        let mut close_menu = false;
+        let mut toggle_key: Option<String> = None;
+        let mut toggle_accounts = false;
+        let mut swap_sidebar_side = false;
+
+        let main_resp = egui::Area::new(egui::Id::new("oxide_activity_bar_context_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(palette.quick_input_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.input_border))
+                    .corner_radius(CornerRadius::same(5))
+                    .shadow(egui::Shadow {
+                        offset: [0, 4],
+                        blur: 14,
+                        spread: 0,
+                        color: Color32::from_black_alpha(135),
+                    })
+                    .inner_margin(Margin::symmetric(4, 4))
+                    .show(ui, |ui| {
+                        ui.set_min_width(menu_w);
+                        ui.set_max_width(menu_w);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+
+                        let builtins = [
+                            ("explorer", "Explorer", "Ctrl+Shift+E"),
+                            ("search", "Search", "Ctrl+Shift+F"),
+                            ("scm", "Source Control", "Ctrl+Shift+G"),
+                            ("debug", "Run and Debug", "Ctrl+Shift+D"),
+                            ("extensions", "Extensions", "Ctrl+Shift+X"),
+                            ("gitgraph", "Git Graph", "Ctrl+Shift+I"),
+                        ];
+                        for (key, lbl, shortcut) in builtins {
+                            let checked = !self.hidden_activity_items.contains(key);
+                            let prefix = if checked { "✓  " } else { "    " };
+                            if manage_menu_row(
+                                ui,
+                                &format!("{prefix}{lbl}"),
+                                shortcut,
+                                false,
+                                palette,
+                            )
+                            .clicked()
+                            {
+                                toggle_key = Some(key.to_string());
+                                close_menu = true;
+                            }
+                        }
+
+                        for c in &ext_containers {
+                            let key = format!("ext:{}", c.container_id);
+                            let checked = !self.hidden_activity_items.contains(&key);
+                            let prefix = if checked { "✓  " } else { "    " };
+                            if manage_menu_row(
+                                ui,
+                                &format!("{prefix}{}", c.title),
+                                "",
+                                false,
+                                palette,
+                            )
+                            .clicked()
+                            {
+                                toggle_key = Some(key);
+                                close_menu = true;
+                            }
+                        }
+
+                        ui.separator();
+                        let acc_pref = if self.show_accounts_icon {
+                            "✓  "
+                        } else {
+                            "    "
+                        };
+                        if manage_menu_row(ui, &format!("{acc_pref}Accounts"), "", false, palette)
+                            .clicked()
+                        {
+                            toggle_accounts = true;
+                            close_menu = true;
+                        }
+
+                        ui.separator();
+                        let pos_r =
+                            manage_menu_row(ui, "    Activity Bar Position", "", true, palette);
+                        if pos_r.hovered() || pos_r.clicked() {
+                            self.activity_bar_ctx_submenu = 1;
+                        }
+                        let size_r =
+                            manage_menu_row(ui, "    Activity Bar Size", "", true, palette);
+                        if size_r.hovered() || size_r.clicked() {
+                            self.activity_bar_ctx_submenu = 2;
+                        }
+                        let move_lbl = if self.primary_sidebar_on_right {
+                            "    Move Primary Side Bar Left"
+                        } else {
+                            "    Move Primary Side Bar Right"
+                        };
+                        if manage_menu_row(ui, move_lbl, "", false, palette).clicked() {
+                            swap_sidebar_side = true;
+                            close_menu = true;
+                        }
+                    });
+            });
+
+        let main_rect = main_resp.response.rect;
+        let mut sub_rect: Option<Rect> = None;
+
+        if self.activity_bar_ctx_submenu != 0 {
+            let sub_x = if main_rect.max.x + 188.0 < screen.max.x {
+                main_rect.max.x + 2.0
+            } else {
+                (main_rect.min.x - 188.0).max(8.0)
+            };
+            let sub_y = (main_rect.max.y - 96.0).max(40.0);
+            let sr = egui::Area::new(egui::Id::new("oxide_activity_bar_ctx_submenu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos2(sub_x, sub_y))
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(palette.quick_input_bg)
+                        .stroke(Stroke::new(1.0_f32, palette.input_border))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(4, 4))
+                        .show(ui, |ui| {
+                            ui.set_min_width(180.0);
+                            if self.activity_bar_ctx_submenu == 1 {
+                                for (mode, lbl) in [
+                                    (ActivityBarPosition::Side, "Default (Side)"),
+                                    (ActivityBarPosition::Top, "Top"),
+                                    (ActivityBarPosition::Hidden, "Hidden"),
+                                ] {
+                                    let pfx = if self.activity_bar_position == mode {
+                                        "✓  "
+                                    } else {
+                                        "    "
+                                    };
+                                    if manage_menu_row(
+                                        ui,
+                                        &format!("{pfx}{lbl}"),
+                                        "",
+                                        false,
+                                        palette,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.activity_bar_position = mode;
+                                        close_menu = true;
+                                    }
+                                }
+                            } else if self.activity_bar_ctx_submenu == 2 {
+                                for (sz, lbl) in [
+                                    (ActivityBarSize::Default, "Default (48px)"),
+                                    (ActivityBarSize::Compact, "Compact (38px)"),
+                                ] {
+                                    let pfx = if self.activity_bar_size == sz {
+                                        "✓  "
+                                    } else {
+                                        "    "
+                                    };
+                                    if manage_menu_row(
+                                        ui,
+                                        &format!("{pfx}{lbl}"),
+                                        "",
+                                        false,
+                                        palette,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.activity_bar_size = sz;
+                                        close_menu = true;
+                                    }
+                                }
+                            }
+                        });
+                });
+            sub_rect = Some(sr.response.rect);
+        }
+
+        if let Some(k) = toggle_key {
+            if !self.hidden_activity_items.remove(&k) {
+                self.hidden_activity_items.insert(k);
+            }
+        }
+        if toggle_accounts {
+            self.show_accounts_icon = !self.show_accounts_icon;
+        }
+        if swap_sidebar_side {
+            self.primary_sidebar_on_right = !self.primary_sidebar_on_right;
+        }
+
+        if opened_frame != u64::MAX && frame_nr > opened_frame {
+            let clicked_outside = ctx.input(|i| {
+                (i.pointer.primary_pressed() || i.pointer.secondary_pressed())
+                    && i.pointer.interact_pos().is_some_and(|p| {
+                        !main_rect.contains(p) && !sub_rect.is_some_and(|sr| sr.contains(p))
+                    })
+            });
+            if clicked_outside {
+                close_menu = true;
+            }
+        }
+
+        if close_menu {
+            self.activity_bar_ctx_menu = None;
+            self.activity_bar_ctx_submenu = 0;
+        }
     }
 
     /// Exact-width Primary Sidebar with authentic VS Code `#0078D4` hover `Sash` resize handle.
@@ -3265,8 +3690,14 @@ impl OxideDesktopApp {
 
         let max_w = (ctx.screen_rect().width() * 0.48).max(260.0);
         self.primary_sidebar_width = self.primary_sidebar_width.clamp(170.0, max_w);
+        let on_right = self.primary_sidebar_on_right;
+        let side_panel = if on_right {
+            SidePanel::right("oxide_primary_sidebar")
+        } else {
+            SidePanel::left("oxide_primary_sidebar")
+        };
 
-        SidePanel::left("oxide_primary_sidebar")
+        side_panel
             .resizable(false)
             .exact_width(self.primary_sidebar_width)
             .frame(
@@ -3279,6 +3710,85 @@ impl OxideDesktopApp {
                 ui.set_clip_rect(panel_rect);
                 ui.set_max_width(panel_rect.width());
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+
+                // Compact top Activity Bar strip when user chooses `Activity Bar Position -> Top`
+                if self.activity_bar_position == ActivityBarPosition::Top {
+                    let ext_containers = discover_extension_activity_containers(&self.workbench);
+                    let top_strip = egui::Frame::new()
+                        .fill(palette.activity_bar_bg)
+                        .inner_margin(Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                                for (icon, tip, view) in [
+                                    (Codicon::Explorer, "Explorer", ActivityView::Explorer),
+                                    (Codicon::Search, "Search", ActivityView::Search),
+                                    (
+                                        Codicon::SourceControl,
+                                        "Source Control",
+                                        ActivityView::SourceControl,
+                                    ),
+                                    (
+                                        Codicon::RunAndDebug,
+                                        "Run & Debug",
+                                        ActivityView::RunAndDebug,
+                                    ),
+                                    (Codicon::Extensions, "Extensions", ActivityView::Extensions),
+                                    (Codicon::GitGraphIcon, "Git Graph", ActivityView::GitGraph),
+                                ] {
+                                    let active = active_view == view;
+                                    if icon_button(
+                                        ui,
+                                        icon,
+                                        26.0,
+                                        15.0,
+                                        tip,
+                                        if active {
+                                            palette.activity_bar_fg
+                                        } else {
+                                            palette.muted_fg
+                                        },
+                                        palette.hover_bg,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.switch_activity(view);
+                                    }
+                                }
+                                for c in &ext_containers {
+                                    let v = ActivityView::Custom(c.container_id.clone());
+                                    let active = active_view == v;
+                                    let r = ui
+                                        .selectable_label(
+                                            active,
+                                            RichText::new(
+                                                c.title
+                                                    .chars()
+                                                    .take(2)
+                                                    .collect::<String>()
+                                                    .to_uppercase(),
+                                            )
+                                            .size(10.5)
+                                            .strong(),
+                                        )
+                                        .on_hover_text(&c.title);
+                                    if r.clicked() {
+                                        self.switch_activity(v);
+                                    }
+                                }
+                            });
+                        })
+                        .response;
+                    if top_strip.secondary_clicked() {
+                        if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                            self.dismiss_all_popups();
+                            self.activity_bar_ctx_menu = Some((pos, u64::MAX));
+                            self.activity_bar_ctx_submenu = 0;
+                        }
+                    }
+                    ui.separator();
+                }
 
                 match active_view {
                     ActivityView::Explorer => self.render_explorer_panel(ctx, ui, palette),
@@ -3356,13 +3866,54 @@ impl OxideDesktopApp {
                             .inner;
                         self.apply_git_pro_outcome(ctx, gl_outcome);
                     }
-                    ActivityView::Custom(_) => {}
+                    ActivityView::Custom(container_id) => {
+                        let containers = discover_extension_activity_containers(&self.workbench);
+                        if let Some(container) =
+                            containers.iter().find(|c| c.container_id == container_id)
+                        {
+                            let out = render_extension_sidebar_panel(
+                                ui,
+                                container,
+                                &self.workbench,
+                                palette,
+                            );
+                            if let Some(ext_id) = out.activate_extension {
+                                self.activate_extension_async(ext_id);
+                            }
+                            if let Some(cmd_id) = out.run_command {
+                                self.execute_extension_command_async(cmd_id);
+                            }
+                            if let Some(ext_id) = out.open_extension_settings {
+                                self.settings_view.filter_for_extension(&ext_id);
+                                self.settings_tab_open = true;
+                                self.center_mode = ActiveCenterTab::Settings;
+                            }
+                            if let Some(ext_id) = out.open_extension_detail {
+                                self.open_installed_extension_detail(&ext_id);
+                            }
+                        } else {
+                            egui::Frame::new()
+                                .inner_margin(Margin::symmetric(12, 12))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Extension view container was uninstalled.")
+                                            .size(12.0)
+                                            .color(palette.muted_fg),
+                                    );
+                                });
+                        }
+                    }
                 }
 
-                // Authentic VS Code 4px interactive Sash on right border (drag to resize, double-click resets)
+                // Authentic VS Code 4px interactive Sash on inner border (drag to resize, double-click resets)
+                let sash_x = if on_right {
+                    panel_rect.min.x
+                } else {
+                    panel_rect.max.x
+                };
                 let sash_rect = Rect::from_min_max(
-                    pos2(panel_rect.max.x - 3.0, panel_rect.min.y),
-                    pos2(panel_rect.max.x + 2.0, panel_rect.max.y),
+                    pos2(sash_x - 3.0, panel_rect.min.y),
+                    pos2(sash_x + 2.0, panel_rect.max.y),
                 );
                 let sash_resp = ui.interact(
                     sash_rect,
@@ -3373,20 +3924,28 @@ impl OxideDesktopApp {
                     ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                     ui.painter().line_segment(
                         [
-                            pos2(panel_rect.max.x - 1.0, panel_rect.min.y),
-                            pos2(panel_rect.max.x - 1.0, panel_rect.max.y),
+                            pos2(sash_x, panel_rect.min.y),
+                            pos2(sash_x, panel_rect.max.y),
                         ],
                         Stroke::new(2.0_f32, palette.accent),
                     );
                 } else {
                     ui.painter().line_segment(
-                        [panel_rect.right_top(), panel_rect.right_bottom()],
+                        [
+                            pos2(sash_x, panel_rect.min.y),
+                            pos2(sash_x, panel_rect.max.y),
+                        ],
                         Stroke::new(1.0_f32, palette.border),
                     );
                 }
                 if sash_resp.dragged() {
+                    let dx = if on_right {
+                        -sash_resp.drag_delta().x
+                    } else {
+                        sash_resp.drag_delta().x
+                    };
                     self.primary_sidebar_width =
-                        (self.primary_sidebar_width + sash_resp.drag_delta().x).clamp(170.0, max_w);
+                        (self.primary_sidebar_width + dx).clamp(170.0, max_w);
                 }
                 if sash_resp.double_clicked() {
                     self.primary_sidebar_width = 255.0;
@@ -5092,6 +5651,32 @@ impl OxideDesktopApp {
                     bottom: 24,
                 })
                 .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(12.0, 0.0);
+                        if let Some(tex) = &self.rcode_logo_tex {
+                            ui.add(
+                                egui::Image::new((tex.id(), vec2(36.0, 36.0)))
+                                    .fit_to_exact_size(vec2(36.0, 36.0)),
+                            );
+                        } else {
+                            inline_icon(ui, Codicon::OxideLogo, 34.0, palette.accent);
+                        }
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                            ui.label(
+                                RichText::new("rCode")
+                                    .size(24.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            ui.label(
+                                RichText::new("OxideCode — Visual Studio Code Rebuilt in Rust")
+                                    .size(12.0)
+                                    .color(palette.muted_fg),
+                            );
+                        });
+                    });
+                    ui.add_space(18.0);
                     ui.columns(2, |cols| {
                         // --- LEFT COLUMN: Start + Recent ---
                         cols[0].label(
@@ -6216,6 +6801,60 @@ impl OxideDesktopApp {
                                         &self.workbench,
                                     );
                                 }
+                                if self.is_active_document_markdown()
+                                    && self.center_mode == ActiveCenterTab::File
+                                {
+                                    if icon_button(
+                                        ui,
+                                        Codicon::OpenPreview,
+                                        22.0,
+                                        13.5,
+                                        "Open Markdown / MDX Preview to the Side (Ctrl+K V)",
+                                        if self.markdown_preview_mode
+                                            == MarkdownPreviewMode::SideBySide
+                                        {
+                                            palette.accent
+                                        } else {
+                                            palette.editor_fg
+                                        },
+                                        palette.hover_bg,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.markdown_preview_mode = if self.markdown_preview_mode
+                                            == MarkdownPreviewMode::SideBySide
+                                        {
+                                            MarkdownPreviewMode::Source
+                                        } else {
+                                            MarkdownPreviewMode::SideBySide
+                                        };
+                                    }
+                                    if icon_button(
+                                        ui,
+                                        Codicon::Book,
+                                        22.0,
+                                        13.5,
+                                        "Open Markdown / MDX Preview (Ctrl+Shift+V)",
+                                        if self.markdown_preview_mode
+                                            == MarkdownPreviewMode::Preview
+                                        {
+                                            palette.accent
+                                        } else {
+                                            palette.editor_fg
+                                        },
+                                        palette.hover_bg,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.markdown_preview_mode = if self.markdown_preview_mode
+                                            == MarkdownPreviewMode::Preview
+                                        {
+                                            MarkdownPreviewMode::Source
+                                        } else {
+                                            MarkdownPreviewMode::Preview
+                                        };
+                                    }
+                                }
                                 if icon_button(
                                     ui,
                                     Codicon::GitCommit,
@@ -6458,6 +7097,21 @@ impl OxideDesktopApp {
                     self.render_welcome_screen(ui, palette);
                     return;
                 };
+
+                let is_md_file = self.is_active_document_markdown();
+                if is_md_file && self.markdown_preview_mode == MarkdownPreviewMode::Preview {
+                    let md_path = PathBuf::from(active_uri.fs_path());
+                    let md_out = render_markdown_preview(
+                        ui,
+                        &self.editor_buffer,
+                        Some(&md_path),
+                        self.markdown_preview_mode,
+                        &mut self.markdown_show_toc,
+                        palette,
+                    );
+                    self.apply_markdown_preview_outcome(ctx, &active_uri, md_out);
+                    return;
+                }
 
                 // 2. 22px Interactive Breadcrumb Bar (`breadcrumbsControl.ts` — path + live symbol dropdown)
                 if self.prefs.breadcrumbs_enabled {
@@ -6732,8 +7386,11 @@ impl OxideDesktopApp {
                 let mut toggle_bp_line: Option<u32> = None;
                 let mut inspect_gutter_sha: Option<String> = None;
 
-                let has_split = self.split_editor_uri.is_some();
+                let show_md_side_preview =
+                    is_md_file && self.markdown_preview_mode == MarkdownPreviewMode::SideBySide;
+                let has_split = self.split_editor_uri.is_some() || show_md_side_preview;
                 let mut close_split = false;
+                let mut side_md_outcome = None;
 
                 ui.horizontal_top(|ui| {
                     let total_avail = ui.available_width();
@@ -6999,6 +7656,12 @@ impl OxideDesktopApp {
                                         .desired_width(f32::INFINITY)
                                         .show(ui);
                                     if let Some(crange) = output.cursor_range {
+                                        let sel = crange.as_sorted_char_range();
+                                        self.active_selection_chars = if sel.start < sel.end {
+                                            Some((sel.start, sel.end))
+                                        } else {
+                                            None
+                                        };
                                         let char_idx = crange.primary.ccursor.index;
                                         let mut line = 1u32;
                                         let mut col = 1u32;
@@ -7015,6 +7678,12 @@ impl OxideDesktopApp {
                                         }
                                         self.active_cursor_line = line;
                                         self.active_cursor_col = col;
+                                    }
+                                    if output.response.secondary_clicked() {
+                                        if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                                            self.dismiss_all_popups();
+                                            self.editor_ctx_menu.open(pos);
+                                        }
                                     }
                                     if output.response.changed() {
                                         self.apply_editor_buffer_change(&active_uri);
@@ -7035,8 +7704,33 @@ impl OxideDesktopApp {
                         );
                     }
 
-                    // Secondary Split Editor Group (Right Pane when `Ctrl+\` or `Open to the Side`)
-                    if let Some(split_uri) = self.split_editor_uri.clone() {
+                    // Secondary Split Editor Group OR Live Markdown/MDX Side-by-Side Preview
+                    if show_md_side_preview {
+                        let sep_x = ui.cursor().min.x;
+                        let h = ui.available_height();
+                        ui.painter().line_segment(
+                            [
+                                pos2(sep_x, ui.cursor().min.y),
+                                pos2(sep_x, ui.cursor().min.y + h),
+                            ],
+                            Stroke::new(1.0_f32, palette.border),
+                        );
+                        let md_path = PathBuf::from(active_uri.fs_path());
+                        ui.allocate_ui_with_layout(
+                            vec2((split_w - 2.0).max(200.0), ui.available_height()),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                side_md_outcome = Some(render_markdown_preview(
+                                    ui,
+                                    &self.editor_buffer,
+                                    Some(&md_path),
+                                    self.markdown_preview_mode,
+                                    &mut self.markdown_show_toc,
+                                    palette,
+                                ));
+                            },
+                        );
+                    } else if let Some(split_uri) = self.split_editor_uri.clone() {
                         let sep_x = ui.cursor().min.x;
                         let h = ui.available_height();
                         ui.painter().line_segment(
@@ -7150,6 +7844,9 @@ impl OxideDesktopApp {
                     }
                 });
 
+                if let Some(md_out) = side_md_outcome {
+                    self.apply_markdown_preview_outcome(ctx, &active_uri, md_out);
+                }
                 if close_split {
                     self.split_editor_uri = None;
                 }
@@ -8632,8 +9329,26 @@ impl eframe::App for OxideDesktopApp {
         self.render_editor_area(ctx, &palette, &matcher);
         self.render_quick_pick_modal(ctx, &palette);
         self.render_status_quick_picks(ctx, &palette);
+        // Sync any OS paste text into internal clipboard for Edit/Context Menu -> Paste
+        ctx.input(|i| {
+            for ev in &i.events {
+                if let egui::Event::Paste(text) = ev {
+                    self.internal_clipboard = text.clone();
+                }
+            }
+        });
+
         self.render_manage_gear_popup(ctx, &palette);
+        self.render_activity_bar_context_menu(ctx, &palette);
         self.render_extension_gear_menu(ctx, &palette);
+        self.render_header_and_editor_menus(ctx, &palette);
+        if self
+            .snap_layouts
+            .render_flyout(ctx, &palette, &mut self.is_maximized)
+        {
+            self.pending_crisp_repaints = 4;
+            ctx.request_repaint();
+        }
         self.marketplace
             .render_audit_modal(ctx, &palette, &self.workbench);
         self.render_notifications(ctx, &palette);
@@ -8641,6 +9356,8 @@ impl eframe::App for OxideDesktopApp {
         if self.pending_crisp_repaints > 0 {
             self.pending_crisp_repaints -= 1;
             ctx.request_repaint();
+        } else if self.snap_layouts.is_animating_or_open() {
+            ctx.request_repaint_after(Duration::from_millis(50));
         } else if self.marketplace.has_pending_work()
             || self.git_pro.has_pending_work()
             || self
@@ -8659,25 +9376,30 @@ pub fn launch_desktop_app(
     handler: Arc<ExtensionHandler>,
     rt_handle: tokio::runtime::Handle,
 ) -> Result<(), String> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1480.0, 900.0])
+        .with_min_inner_size([600.0, 360.0])
+        .with_decorations(false)
+        .with_resizable(true)
+        .with_title("rCode — OxideCode");
+    if let Some(icon) = load_rcode_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1480.0, 900.0])
-            .with_min_inner_size([600.0, 360.0])
-            .with_decorations(false)
-            .with_resizable(true)
-            .with_title("OxideCode"),
+        viewport,
         centered: true,
         dithering: false,
         multisampling: 0,
         ..Default::default()
     };
 
-    let app = OxideDesktopApp::new(workbench, handler, rt_handle);
+    let mut app = OxideDesktopApp::new(workbench, handler, rt_handle);
     eframe::run_native(
-        "OxideCode",
+        "rCode",
         options,
         Box::new(move |cc| {
             install_vscode_fonts(&cc.egui_ctx);
+            app.rcode_logo_tex = load_rcode_logo_texture(&cc.egui_ctx);
             cc.egui_ctx.tessellation_options_mut(|o| {
                 o.round_text_to_pixels = true;
                 o.round_line_segments_to_pixels = true;

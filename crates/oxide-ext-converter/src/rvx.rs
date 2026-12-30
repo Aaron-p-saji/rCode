@@ -3,7 +3,7 @@
 use crate::analyzer::{CapabilityManifest, ExecutionTier, StaticScanResult};
 use crate::manifest::{
     ContributedCommand, ContributedGrammar, ContributedIconTheme, ContributedKeybinding,
-    ContributedLanguage, ContributedSnippet, ContributedTheme, VsCodePackageJson,
+    ContributedLanguage, ContributedSnippet, ContributedTheme, ContributedView, VsCodePackageJson,
     VsixManifestMetadata,
 };
 use crate::tier0_compiler::compile_tier0_assets;
@@ -77,6 +77,14 @@ pub struct CompiledContributes {
     pub languages: Vec<ContributedLanguage>,
     pub grammars: Vec<ContributedGrammar>,
     pub snippets: Vec<ContributedSnippet>,
+    #[serde(default)]
+    pub views_containers: HashMap<String, Value>,
+    #[serde(default)]
+    pub views: HashMap<String, Vec<ContributedView>>,
+    #[serde(default)]
+    pub menus: HashMap<String, Value>,
+    #[serde(default)]
+    pub submenus: Vec<Value>,
     pub configuration_defaults: HashMap<String, Value>,
     pub raw_configuration: Option<Value>,
 }
@@ -153,6 +161,10 @@ pub fn emit_rvx_bundle(
         languages: pkg.contributes.languages.clone(),
         grammars: pkg.contributes.grammars.clone(),
         snippets: pkg.contributes.snippets.clone(),
+        views_containers: pkg.contributes.views_containers.clone(),
+        views: pkg.contributes.views.clone(),
+        menus: pkg.contributes.menus.clone(),
+        submenus: pkg.contributes.submenus.clone(),
         configuration_defaults: pkg.contributes.configuration_defaults.clone(),
         raw_configuration: pkg.contributes.configuration.clone(),
     };

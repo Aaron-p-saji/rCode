@@ -6,18 +6,22 @@ pub mod diff_view;
 pub mod editor_widgets;
 pub mod explorer_view;
 pub mod extension_detail;
+pub mod extension_sidebar;
 pub mod extensions_view;
 pub mod find_widget;
 pub mod fonts;
 pub mod git_pro_view;
 pub mod icons;
 pub mod keybindings_store;
+pub mod markdown_preview;
+pub mod menus;
 pub mod notifications_center;
 pub mod quick_access;
 pub mod quick_pick_popups;
 pub mod search_view;
 pub mod settings_store;
 pub mod settings_view;
+pub mod snap_layouts;
 pub mod theme_bridge;
 
 pub use app::{launch_desktop_app, OxideDesktopApp};
@@ -44,8 +48,8 @@ pub use find_widget::{FindMatch, FindReplaceWidget, FindWidgetOutcome};
 pub use fonts::{codicon_family, install_vscode_fonts, seti_family};
 pub use icons::{
     activity_bar_icon_button, file_type_badge, icon_button, inline_icon, inline_seti_file_icon,
-    paint_code_minimap, paint_codicon, paint_seti_file_icon, seti_file_icon, window_control_button,
-    Codicon,
+    load_rcode_logo_texture, load_rcode_window_icon, paint_code_minimap, paint_codicon,
+    paint_rcode_logo, paint_seti_file_icon, seti_file_icon, window_control_button, Codicon,
 };
 pub use notifications_center::{
     convert_eol, detect_eol_label, NotificationCenterState, SUPPORTED_LANGUAGE_MODES,

@@ -7,9 +7,73 @@
 use crate::ui::fonts::{codicon_family, seti_family};
 use crate::ui::theme_bridge::ResolvedUiPalette;
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Response, Sense,
+    pos2, vec2, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Response, Sense, Shape,
     Stroke, Ui,
 };
+
+/// Embedded official `rCode` brand logo PNG & SVG source (`T131`).
+pub const RCODE_LOGO_PNG: &[u8] = include_bytes!("../../assets/logo/rCode.png");
+pub const RCODE_LOGO_SVG: &str = include_str!("../../assets/logo/rCode.svg");
+
+/// Decodes the embedded `rCode.png` into an OS taskbar/window [`egui::IconData`].
+pub fn load_rcode_window_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory(RCODE_LOGO_PNG).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
+/// Decodes the embedded `rCode.png` into a GPU [`egui::TextureHandle`] for crisp UI display.
+pub fn load_rcode_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(RCODE_LOGO_PNG).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    let color_img =
+        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+    Some(ctx.load_texture(
+        "rcode_brand_logo_png",
+        color_img,
+        egui::TextureOptions::LINEAR,
+    ))
+}
+
+/// Paints the exact geometric `rCode.svg` (`#E45B32` orange chevron brackets) inside `rect`.
+pub fn paint_rcode_logo(painter: &Painter, rect: Rect) {
+    let size = rect.width().min(rect.height());
+    let origin = pos2(rect.center().x - size * 0.5, rect.center().y - size * 0.5);
+    let pt = |x: f32, y: f32| pos2(origin.x + (x / 256.0) * size, origin.y + (y / 256.0) * size);
+    let orange = Color32::from_rgb(0xE4, 0x5B, 0x32);
+
+    let quads: [[(f32, f32); 4]; 6] = [
+        [(116.0, 24.0), (116.0, 73.0), (68.0, 108.0), (24.0, 92.0)],
+        [(24.0, 92.0), (68.0, 108.0), (68.0, 148.0), (24.0, 164.0)],
+        [(24.0, 164.0), (68.0, 148.0), (116.0, 183.0), (116.0, 232.0)],
+        [(140.0, 24.0), (232.0, 92.0), (188.0, 108.0), (140.0, 73.0)],
+        [
+            (188.0, 108.0),
+            (232.0, 92.0),
+            (232.0, 164.0),
+            (188.0, 148.0),
+        ],
+        [
+            (188.0, 148.0),
+            (232.0, 164.0),
+            (140.0, 232.0),
+            (140.0, 183.0),
+        ],
+    ];
+    for q in quads {
+        let pts = vec![
+            pt(q[0].0, q[0].1),
+            pt(q[1].0, q[1].1),
+            pt(q[2].0, q[2].1),
+            pt(q[3].0, q[3].1),
+        ];
+        painter.add(Shape::convex_polygon(pts, orange, Stroke::NONE));
+    }
+}
 
 /// Official Visual Studio Code Codicons (backed by embedded MIT `codicon.ttf`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +163,8 @@ pub enum Codicon {
     CommentDiscussion,
     Plus,
     SplitRight,
+    Book,
+    OpenPreview,
     MoreDots,
     CaseSensitive,
     WholeWord,
@@ -210,6 +276,8 @@ impl Codicon {
             Self::CommentDiscussion => 0xEAC7,  // comment-discussion
             Self::Plus => 0xEA60,               // plus
             Self::SplitRight => 0xEB56,         // split-horizontal
+            Self::Book => 0xEAA4,               // book
+            Self::OpenPreview => 0xEB28,        // open-preview
             Self::MoreDots => 0xEA7C,           // ellipsis
             Self::CaseSensitive => 0xEAB1,      // case-sensitive
             Self::WholeWord => 0xEB7E,          // whole-word
@@ -284,32 +352,8 @@ pub fn paint_codicon(painter: &Painter, rect: Rect, icon: Codicon, color: Color3
         return;
     }
 
-    // Crisp VS Code-style OxideCode geometric blue ribbon mark
-    let c = rect.center();
-    let s = rect.width().min(rect.height()) * 0.44;
-    let blue_hi = Color32::from_rgb(0x22, 0xA7, 0xF2);
-    let blue_mid = Color32::from_rgb(0x00, 0x7A, 0xCC);
-    painter.line_segment(
-        [
-            pos2(c.x - s * 0.85, c.y - s * 0.55),
-            pos2(c.x + s * 0.65, c.y + s * 0.85),
-        ],
-        Stroke::new(2.2_f32, blue_mid),
-    );
-    painter.line_segment(
-        [
-            pos2(c.x - s * 0.85, c.y + s * 0.55),
-            pos2(c.x + s * 0.65, c.y - s * 0.85),
-        ],
-        Stroke::new(2.2_f32, blue_hi),
-    );
-    painter.line_segment(
-        [
-            pos2(c.x + s * 0.65, c.y - s * 0.85),
-            pos2(c.x + s * 0.65, c.y + s * 0.85),
-        ],
-        Stroke::new(2.8_f32, blue_hi),
-    );
+    // Exact `rCode.svg` Rust-orange geometric chevron brackets logo (`#E45B32`)
+    paint_rcode_logo(painter, rect);
 }
 
 /// Interactive square icon button using official VS Code Codicons.
@@ -358,7 +402,7 @@ pub fn window_control_button(
     resp
 }
 
-/// Authentic 48x48 VS Code Activity Bar button with 24px official Codicon, 2px left active bar & badge.
+/// Authentic 48x48 (or 38x38 compact) VS Code Activity Bar button with official Codicon, 2px left active bar & badge.
 pub fn activity_bar_icon_button(
     ui: &mut Ui,
     icon: Codicon,
@@ -367,7 +411,9 @@ pub fn activity_bar_icon_button(
     badge_count: usize,
     palette: &ResolvedUiPalette,
 ) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
+    let sz = ui.available_width().clamp(36.0, 48.0);
+    let glyph_sz = (sz * 0.5).clamp(18.0, 24.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(sz, sz), Sense::click());
     let painter = ui.painter();
 
     if selected {
@@ -381,7 +427,7 @@ pub fn activity_bar_icon_button(
         palette.activity_bar_inactive_fg
     };
 
-    let glyph_rect = Rect::from_center_size(rect.center(), vec2(24.0, 24.0));
+    let glyph_rect = Rect::from_center_size(rect.center(), vec2(glyph_sz, glyph_sz));
     paint_codicon(painter, glyph_rect, icon, fg);
 
     if badge_count > 0 {
@@ -499,6 +545,7 @@ pub fn file_type_badge(filename: &str) -> (&'static str, Color32) {
         "json" | "jsonc" => ("{}", Color32::from_rgb(0xCB, 0xCB, 0x41)),
         "toml" => ("TM", Color32::from_rgb(0x9C, 0x42, 0x21)),
         "md" | "markdown" => ("MD", Color32::from_rgb(0x51, 0x9A, 0xBA)),
+        "mdx" => ("MDX", Color32::from_rgb(0xF9, 0xAC, 0x00)),
         "py" => ("PY", Color32::from_rgb(0x35, 0x72, 0xA5)),
         "html" | "htm" => ("<>", Color32::from_rgb(0xE3, 0x4C, 0x26)),
         "css" | "scss" => ("#", Color32::from_rgb(0x56, 0x3D, 0x7C)),

@@ -1,7 +1,7 @@
 # OxideCode Live Session Handoff (`HANDOFF.md`)
 
 > **Last Updated**: 2026-12-30
-> **Active Phase**: **ALL PHASES (0–15) COMPLETE — 148 Built-In VS Code Shortcuts, Multi-Chord Dispatch, Persistent User `keybindings.json` & Live `.rvx` Extension Keyboard Shortcuts Verified**
+> **Active Phase**: **ALL PHASES (0–16) COMPLETE — Official `rCode` Logo, Windows 11 Snap Layouts Flyout, Dynamic Extension Activity Bar Views, Full 8-Menu VS Code Header Bar & Editor Context Menu, Parallel SIMD Search/Replace & Native Markdown/MDX Live Preview Verified**
 > **Snapshot Archive**:
 > - [`0001-phase0-foundation-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0001-phase0-foundation-handoff.md)
 > - [`0002-phase1-core-editor-and-tier0-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0002-phase1-core-editor-and-tier0-handoff.md)
@@ -18,10 +18,11 @@
 > - [`0013-phase12-settings-extensions-and-polish-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0013-phase12-settings-extensions-and-polish-handoff.md)
 > - [`0014-phase13-window-polish-and-native-gitlens-pro-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0014-phase13-window-polish-and-native-gitlens-pro-handoff.md)
 > - [`0015-phase15-complete-vscode-and-extension-keybindings-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0015-phase15-complete-vscode-and-extension-keybindings-handoff.md)
+> - [`0016-phase16-rcode-logo-snap-menus-search-markdown-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0016-phase16-rcode-logo-snap-menus-search-markdown-handoff.md)
 
 ---
 
-## 1. Completed Milestones Summary (Phases 0–15 on `master`)
+## 1. Completed Milestones Summary (Phases 0–16 on `master`)
 
 - **Phase 0–1**: Layered 8-crate Rust workspace (`#![forbid(unsafe_code)]`), balanced Red-Black `PieceTreeTextBuffer` + UTF-16 index, Multi-cursor, Decorations, Folding, Diff, Dual TextMate/Tree-sitter Highlighter, Virtual `FileService`, Universal `.vsix` -> `.rvx` 6-Tier Converter, Tier 0 AOT asset compiler, transitive Dependency DAG resolver, and local Direct HTTP Handler API.
 - **Phase 2**: GPU Desktop Shell, Ripgrep Workspace Search/Replace, isolated ConPTY/POSIX `PtyHostService` + `vt100`, debounced `FileWatcherService`, `GitScmService`, `redb` `StorageService`, QuickPick, Explorer, and Notifications.
@@ -36,13 +37,14 @@
 - **Phase 13**: **Window Drag/Sharpness Polish, Exact Bottom Panel Sash & Native Built-In Git Graph / History Engine (`T125`–`T128`)** ([0014-phase13-window-polish-and-native-gitlens-pro-handoff.md](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0014-phase13-window-polish-and-native-gitlens-pro-handoff.md)): Fixed top-drag maximized clipping (native `HTCAPTION` drag without premature `SW_RESTORE`), eliminated drag/unfocus blur (`dithering: false`, `multisampling: 0`, `round_text_to_pixels`, crisp repaint triggers), locked Bottom Panel height with a 5px VS Code `#0078D4` hover Sash & Maximize chevron, and built the native Rust Git Graph & History engine (`contrib/git_pro.rs` + `ui/git_pro_view.rs`).
 - **Phase 14**: **Exact VS Code `scmHistory.ts` Swimlane Curves, Clean `Git Graph` Rebrand & `setContext`/Window JS Shim Expansion (`T129`)**: Replaced approximate Bezier lane edges (which overshot vertically when scrolled) with a 1:1 port of `microsoft/vscode/src/vs/workbench/contrib/scm/browser/scmHistory.ts` (`input_swimlanes`/`output_swimlanes`, exact quarter-circle arcs, rounded S-shifts, zero dangling top stubs, exact VS Code `scmGraph.foreground1..5` + HEAD blue colors, `Auto`/`All` branch scope toggle, and clean SHA margins), replaced the bar-chart icon with a crisp circular branch-graph vector icon (`Codicon::GitGraphIcon`), rebranded all UI/settings/commands cleanly to **`Git Graph` / `Git History` / `Git Blame`** (zero `"GitLens"` or `"Pro"` branding), and added `window.registerUriHandler`, terminal/tab/notebook events, and built-in `setContext` in `oxide-ext-host` & `rpc_handlers.rs` (verified live activating real `google.google-antigravity` in 0.75s).
 - **Phase 15**: **Complete VS Code Keyboard Shortcuts (148 Built-In), Multi-Chord Dispatcher, Persistent `keybindings.json` & `.rvx` Extension Shortcuts (`T130`)** ([0015-phase15-complete-vscode-and-extension-keybindings-handoff.md](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0015-phase15-complete-vscode-and-extension-keybindings-handoff.md)): Upgraded `oxide-platform::KeybindingResolver` with canonical chord normalization, two-key chord prefix matching (`has_chord_prefix`), VS Code `-command` removal rules, and `when`-clause precedence (`Default < Extension < User`); built `ui/keybindings_store.rs` with 148 authentic VS Code shortcuts across 11 categories, OS-specific (`win`/`mac`/`linux`) `.rvx` extension `contributes.keybindings` sync & hot-uninstall cleanup, and persistent User `%APPDATA%/OxideCode/User/keybindings.json` (JSONC with hot-reload on `Ctrl+S`); replaced hardcoded desktop shortcuts in `app.rs` with a live multi-chord resolver featuring Status Bar `"(Ctrl+K) was pressed. Waiting for second key of chord..."` feedback, focus-aware `editorTextFocus` context keys, and zero-leak event consumption; upgraded the Keyboard Shortcuts Editor (`Ctrl+K Ctrl+S`) with `@source:default`/`@source:extension`/`@source:user`/`@ext:<id>` filter chips and a live single/two-chord Key Recorder modal.
+- **Phase 16**: **Official `rCode` Branding, Windows 11 Snap Layouts Flyout, Dynamic Extension Sidebar Views, Complete VS Code Menus & Editor Context Menu, Parallel SIMD Search/Replace & Native Markdown/MDX Live Preview (`T131`–`T135`)** ([0016-phase16-rcode-logo-snap-menus-search-markdown-handoff.md](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0016-phase16-rcode-logo-snap-menus-search-markdown-handoff.md)): Embedded official `rCode.png`/`rCode.svg` across OS window/taskbar icon, Title Bar, Welcome Tab, and Welcome Page; built safe-Rust Windows 11 Snap Layouts hover flyout on Maximize/Restore (`ui/snap_layouts.rs`, 6 canonical layouts); serialized `viewsContainers`/`views`/`menus`/`submenus` into `.rvx` `CompiledContributes` with automatic Activity Bar container mounting + right-click Activity Bar customization menu (`ui/extension_sidebar.rs`); built complete dark 8-menu VS Code Header Menu Bar & Text Editor right-click context menu with extension `editor/context` integration (`ui/menus.rs`); upgraded workspace search to parallel multi-core SIMD Ripgrep (`WalkBuilder::build_parallel`) + SIMD `memchr`/`memmem` Find & Replace + VS Code 1:1 `Preserve Case`; added built-in Markdown (`.md`) & MDX (`.mdx`) live preview/reader & side-by-side split editor (`ui/markdown_preview.rs`, `Ctrl+Shift+V` / `Ctrl+K V`, 150 built-in shortcuts total).
 
 ---
 
 ## 2. Verification & Launch Commands
 
 ```powershell
-# 1. Run the full 116-test workspace suite:
+# 1. Run the full 123-test workspace suite:
 cargo test --workspace --all-features
 
 # 2. Launch the complete frameless VS Code Dark Modern OxideCode Desktop IDE:
