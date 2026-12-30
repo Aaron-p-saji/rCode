@@ -746,7 +746,7 @@ pub fn parse_jsonc_object(raw: &str) -> Result<Map<String, Value>, String> {
         .ok_or_else(|| "settings.json root must be a JSON object".to_string())
 }
 
-fn strip_jsonc_comments_and_trailing_commas(input: &str) -> String {
+pub(crate) fn strip_jsonc_comments_and_trailing_commas(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut no_comments = String::with_capacity(input.len());
     let mut i = 0;

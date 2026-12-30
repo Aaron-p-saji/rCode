@@ -371,14 +371,23 @@ impl OxideWorkbench {
                 .set(ConfigScope::Default, key.clone(), value.clone());
         }
 
-        // 2. Register contributed keybindings into KeybindingResolver.
+        // 2. Register contributed keybindings into KeybindingResolver (selecting OS-specific key).
         for kb in &loaded.contributes.keybindings {
-            self.keybindings.register(KeybindingEntry {
-                key: kb.key.clone(),
-                command: kb.command.clone(),
-                when: kb.when.clone(),
-                source: loaded.manifest.extension_id.clone(),
-            });
+            let os_key = if cfg!(target_os = "macos") {
+                kb.mac.as_deref().unwrap_or(&kb.key)
+            } else if cfg!(target_os = "windows") {
+                kb.win.as_deref().unwrap_or(&kb.key)
+            } else {
+                kb.linux.as_deref().unwrap_or(&kb.key)
+            };
+            if !os_key.trim().is_empty() {
+                self.keybindings.register(KeybindingEntry {
+                    key: os_key.to_string(),
+                    command: kb.command.clone(),
+                    when: kb.when.clone(),
+                    source: loaded.manifest.extension_id.clone(),
+                });
+            }
         }
 
         // 3. Load AOT-compiled Tier 0 assets (`assets/tier0.compiled.json`) natively with zero JS.
