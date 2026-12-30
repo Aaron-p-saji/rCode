@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">rCode</title>
+  <g fill="#E45B32">
+    <path d="M116 24 24 92v72l92 68v-49l-48-35v-40l48-35z"/>
+    <path d="M140 24 232 92v72l-92 68v-49l48-35v-40l-48-35z"/>
+  </g>
+</svg>
