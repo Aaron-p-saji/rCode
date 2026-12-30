@@ -25,6 +25,10 @@ use crate::ui::extension_detail::ExtensionDetailTabState;
 use crate::ui::extensions_view::ExtensionsMarketplaceState;
 use crate::ui::find_widget::FindReplaceWidget;
 use crate::ui::fonts::install_vscode_fonts;
+use crate::ui::git_pro_view::{
+    blame_heat_color, format_inline_blame_ghost, format_status_bar_blame, repo_relative_path,
+    GitProSubTab, GitProUiOutcome, GitProViewState,
+};
 use crate::ui::icons::{
     activity_bar_icon_button, icon_button, inline_icon, inline_seti_file_icon, paint_code_minimap,
     paint_codicon, paint_seti_file_icon, window_control_button, Codicon,
@@ -40,7 +44,7 @@ use crate::ui::settings_store::SettingsStore;
 use crate::ui::settings_view::{EditorPreferences, SettingsScope, SettingsViewState};
 use crate::ui::theme_bridge::{build_highlighted_layout_job_with_find, ResolvedUiPalette};
 use crate::{
-    audit_workbench_accessibility, ActivityView, DebugSessionStatus, GitRepoStatus,
+    audit_workbench_accessibility, ActivityView, DebugSessionStatus, GitProService, GitRepoStatus,
     LaunchConfiguration, OxideWorkbench, PanelTab, QuickPickCategory, QuickPickItem,
 };
 use egui::{
@@ -62,6 +66,7 @@ enum ActiveCenterTab {
     Keybindings,
     Diff,
     ExtensionDetail,
+    CommitGraph,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -91,6 +96,7 @@ pub struct OxideDesktopApp {
     welcome_tab_open: bool,
     settings_tab_open: bool,
     keybindings_tab_open: bool,
+    commit_graph_tab_open: bool,
     is_maximized: bool,
 
     // Editor & Workspace UI preferences (VS Code Settings Editor 2 + Dedicated settings.json Store)
@@ -137,11 +143,12 @@ pub struct OxideDesktopApp {
     // Debounced Ripgrep Search sidebar state (`ui/search_view.rs` — zero Find button)
     search_view: SearchViewState,
 
-    // Git SCM sidebar state
+    // Git SCM & Native Built-In GitLens Pro sidebar/graph/blame state
     git_status_cache: Option<GitRepoStatus>,
     git_commit_message: String,
     git_staged_expanded: bool,
     git_changes_expanded: bool,
+    git_pro: GitProViewState,
 
     // Live Open VSX Extensions Marketplace
     marketplace: ExtensionsMarketplaceState,
@@ -216,6 +223,7 @@ impl OxideDesktopApp {
             welcome_tab_open: true,
             settings_tab_open: false,
             keybindings_tab_open: false,
+            commit_graph_tab_open: false,
             is_maximized: false,
             prefs: initial_prefs,
             settings_store,
@@ -259,6 +267,7 @@ impl OxideDesktopApp {
             git_commit_message: String::new(),
             git_staged_expanded: true,
             git_changes_expanded: true,
+            git_pro: GitProViewState::default(),
             marketplace: ExtensionsMarketplaceState::default(),
             terminal_ids: Vec::new(),
             active_terminal_id: None,
@@ -289,6 +298,111 @@ impl OxideDesktopApp {
             .map(|n| n.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "rust-vscode".into())
+    }
+
+    fn git_repo_root(&self) -> Option<PathBuf> {
+        self.git_status_cache
+            .as_ref()
+            .map(|g| g.root.clone())
+            .or_else(|| {
+                self.workbench
+                    .git
+                    .read()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.repo_root().to_path_buf()))
+            })
+    }
+
+    fn active_file_repo_rel_path(&self) -> Option<String> {
+        let root = self.git_repo_root()?;
+        let uri = self.active_editor_uri.as_ref()?;
+        if uri.scheme() != "file" {
+            return None;
+        }
+        repo_relative_path(&root, &PathBuf::from(uri.fs_path()))
+    }
+
+    fn apply_git_pro_outcome(&mut self, ctx: &egui::Context, outcome: GitProUiOutcome) {
+        if outcome.open_full_graph {
+            self.commit_graph_tab_open = true;
+            self.center_mode = ActiveCenterTab::CommitGraph;
+        }
+        if let Some(sub_tab) = outcome.open_gitlens_sidebar {
+            self.git_pro.active_sub_tab = sub_tab;
+            self.switch_activity(ActivityView::GitLens);
+        }
+        if outcome.toggle_inline_blame {
+            self.prefs.gitlens_current_line_blame = !self.prefs.gitlens_current_line_blame;
+            self.settings_store.set_key(
+                SettingsScope::User,
+                "gitlens.currentLine.enabled",
+                serde_json::Value::Bool(self.prefs.gitlens_current_line_blame),
+                &self.workbench,
+            );
+        }
+        if outcome.toggle_heatmap_gutter {
+            self.prefs.gitlens_heatmap_gutter = !self.prefs.gitlens_heatmap_gutter;
+            self.settings_store.set_key(
+                SettingsScope::User,
+                "gitlens.heatmap.enabled",
+                serde_json::Value::Bool(self.prefs.gitlens_heatmap_gutter),
+                &self.workbench,
+            );
+        }
+        if let Some((sha, rel_path)) = outcome.open_commit_file_diff {
+            if let Some(root) = self.git_repo_root() {
+                let svc = GitProService::from_root(root.clone());
+                let (old_text, new_text) = svc.commit_file_diff_pair(&sha, &rel_path);
+                let short = if sha.len() >= 7 { &sha[..7] } else { &sha };
+                let fname = rel_path.rsplit('/').next().unwrap_or(&rel_path);
+                self.active_diff = Some(DiffDocument {
+                    title: format!("{fname} ({short}^ \u{2194} {short})"),
+                    original_label: format!("{rel_path} @ {short}^"),
+                    modified_label: format!("{rel_path} @ {short}"),
+                    original_text: old_text,
+                    modified_text: new_text,
+                    file_path: Some(root.join(&rel_path)),
+                });
+                self.center_mode = ActiveCenterTab::Diff;
+            }
+        }
+        if let Some((base_ref, head_ref, rel_path)) = outcome.open_ref_file_diff {
+            if let Some(root) = self.git_repo_root() {
+                let svc = GitProService::from_root(root.clone());
+                let old_text = svc.file_at_commit(&base_ref, &rel_path);
+                let new_text = svc.file_at_commit(&head_ref, &rel_path);
+                let fname = rel_path.rsplit('/').next().unwrap_or(&rel_path);
+                self.active_diff = Some(DiffDocument {
+                    title: format!("{fname} ({base_ref} \u{2194} {head_ref})"),
+                    original_label: format!("{rel_path} @ {base_ref}"),
+                    modified_label: format!("{rel_path} @ {head_ref}"),
+                    original_text: old_text,
+                    modified_text: new_text,
+                    file_path: Some(root.join(&rel_path)),
+                });
+                self.center_mode = ActiveCenterTab::Diff;
+            }
+        }
+        if let Some(txt) = outcome.copy_text {
+            ctx.copy_text(txt);
+        }
+        if outcome.refresh_git_status {
+            self.git_pro.invalidate_blame();
+            self.refresh_git_status();
+            if let Some(uri) = self.active_editor_uri.clone() {
+                self.refresh_active_head_cache(&uri);
+            }
+        }
+        if let Some(msg) = outcome.notify_info {
+            if let Ok(mut n) = self.workbench.notifications.write() {
+                n.info(msg);
+            }
+        }
+        if let Some(err) = outcome.notify_error {
+            if let Ok(mut n) = self.workbench.notifications.write() {
+                n.error(err);
+            }
+        }
     }
 
     fn sync_active_editor_from_model(&mut self) {
@@ -986,6 +1100,36 @@ impl OxideDesktopApp {
                 description: None,
                 category: QuickPickCategory::Command,
             },
+            QuickPickItem {
+                id: "gitlens.openGraph".into(),
+                label: "GitLens: Open Commit Graph (Pro · Built-In Free)".into(),
+                description: Some("Multi-lane DAG + Inspector".into()),
+                category: QuickPickCategory::Command,
+            },
+            QuickPickItem {
+                id: "gitlens.toggleBlame".into(),
+                label: "GitLens: Toggle Current Line Blame".into(),
+                description: Some("Inline Ghost & Status Bar".into()),
+                category: QuickPickCategory::Command,
+            },
+            QuickPickItem {
+                id: "gitlens.toggleHeatmap".into(),
+                label: "GitLens: Toggle File Blame Heatmap Gutter".into(),
+                description: Some("Age Heatmap + Author Gutter".into()),
+                category: QuickPickCategory::Command,
+            },
+            QuickPickItem {
+                id: "gitlens.openSidebar".into(),
+                label: "GitLens: Focus GitLens Pro Sidebar".into(),
+                description: Some("History, Stashes, Worktrees, Insights".into()),
+                category: QuickPickCategory::Command,
+            },
+            QuickPickItem {
+                id: "gitlens.compareRefs".into(),
+                label: "GitLens: Search & Compare References...".into(),
+                description: Some("Diff branches, tags & commits".into()),
+                category: QuickPickCategory::Command,
+            },
         ];
 
         let mut seen_ext_cmds = std::collections::HashSet::new();
@@ -1189,6 +1333,38 @@ impl OxideDesktopApp {
                 "view.toggleMinimap" => self.prefs.minimap_enabled = !self.prefs.minimap_enabled,
                 "lsp.startActive" => self.start_lsp_for_active_file(),
                 "git.refresh" => self.refresh_git_status(),
+                "gitlens.openGraph" => {
+                    self.commit_graph_tab_open = true;
+                    self.center_mode = ActiveCenterTab::CommitGraph;
+                    if let Some(root) = self.git_repo_root() {
+                        self.git_pro.refresh_graph(&root);
+                    }
+                }
+                "gitlens.toggleBlame" => {
+                    self.prefs.gitlens_current_line_blame = !self.prefs.gitlens_current_line_blame;
+                    self.settings_store.set_key(
+                        SettingsScope::User,
+                        "gitlens.currentLine.enabled",
+                        serde_json::Value::Bool(self.prefs.gitlens_current_line_blame),
+                        &self.workbench,
+                    );
+                }
+                "gitlens.toggleHeatmap" => {
+                    self.prefs.gitlens_heatmap_gutter = !self.prefs.gitlens_heatmap_gutter;
+                    self.settings_store.set_key(
+                        SettingsScope::User,
+                        "gitlens.heatmap.enabled",
+                        serde_json::Value::Bool(self.prefs.gitlens_heatmap_gutter),
+                        &self.workbench,
+                    );
+                }
+                "gitlens.openSidebar" => {
+                    self.switch_activity(ActivityView::GitLens);
+                }
+                "gitlens.compareRefs" => {
+                    self.git_pro.active_sub_tab = GitProSubTab::Compare;
+                    self.switch_activity(ActivityView::GitLens);
+                }
                 _ => {}
             }
         }
@@ -1388,6 +1564,7 @@ impl OxideDesktopApp {
                 if self.settings_store.is_settings_file(&saved_path) {
                     self.reload_settings_from_disk();
                 }
+                self.git_pro.invalidate_blame();
                 self.refresh_git_status();
             }
         }
@@ -1451,6 +1628,14 @@ impl OxideDesktopApp {
                 }
                 ActiveCenterTab::ExtensionDetail => {
                     self.active_ext_detail = None;
+                    self.center_mode = if self.active_editor_uri.is_some() {
+                        ActiveCenterTab::File
+                    } else {
+                        ActiveCenterTab::Welcome
+                    };
+                }
+                ActiveCenterTab::CommitGraph => {
+                    self.commit_graph_tab_open = false;
                     self.center_mode = if self.active_editor_uri.is_some() {
                         ActiveCenterTab::File
                     } else {
@@ -2221,6 +2406,12 @@ impl OxideDesktopApp {
                         ActivityView::Extensions,
                         ext_count,
                     ),
+                    (
+                        Codicon::Graph,
+                        "GitLens Pro (Built-In Free — Commit Graph, Blame, Stashes, Worktrees & Insights)",
+                        ActivityView::GitLens,
+                        0,
+                    ),
                 ];
 
                 for (icon, tip, view, badge) in entries {
@@ -2235,8 +2426,14 @@ impl OxideDesktopApp {
                                 l.primary_sidebar_visible = true;
                             }
                         }
-                        if view == ActivityView::SourceControl {
+                        if view == ActivityView::SourceControl || view == ActivityView::GitLens {
                             self.refresh_git_status();
+                            if let Some(root) = self.git_repo_root() {
+                                self.git_pro.refresh_graph(&root);
+                                if view == ActivityView::GitLens {
+                                    self.git_pro.refresh_pro_views(&root);
+                                }
+                            }
                         }
                     }
                 }
@@ -2317,9 +2514,11 @@ impl OxideDesktopApp {
                     ActivityView::Explorer => self.render_explorer_panel(ctx, ui, palette),
                     ActivityView::Search => self.render_search_panel(ctx, ui, palette),
                     ActivityView::SourceControl => {
-                        egui::Frame::new()
+                        let gl_outcome = egui::Frame::new()
                             .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| self.render_git_panel(ui, palette));
+                            .show(ui, |ui| self.render_git_panel(ui, palette))
+                            .inner;
+                        self.apply_git_pro_outcome(ctx, gl_outcome);
                     }
                     ActivityView::RunAndDebug => {
                         egui::Frame::new()
@@ -2367,6 +2566,25 @@ impl OxideDesktopApp {
                                 &self.workbench,
                             );
                         }
+                    }
+                    ActivityView::GitLens => {
+                        let repo_root = self.git_repo_root();
+                        let active_rel = self.active_file_repo_rel_path();
+                        let sidebar_ctx = crate::ui::git_pro_view::GitLensSidebarCtx {
+                            repo_root: repo_root.as_deref(),
+                            active_rel_path: active_rel.as_deref(),
+                            active_cursor_line: self.active_cursor_line,
+                            inline_blame_on: self.prefs.gitlens_current_line_blame,
+                            heatmap_on: self.prefs.gitlens_heatmap_gutter,
+                        };
+                        let gl_outcome = egui::Frame::new()
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                self.git_pro
+                                    .render_gitlens_sidebar(ui, palette, sidebar_ctx)
+                            })
+                            .inner;
+                        self.apply_git_pro_outcome(ctx, gl_outcome);
                     }
                     ActivityView::Custom(_) => {}
                 }
@@ -2583,7 +2801,11 @@ impl OxideDesktopApp {
         }
     }
 
-    fn render_git_panel(&mut self, ui: &mut egui::Ui, palette: &ResolvedUiPalette) {
+    fn render_git_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &ResolvedUiPalette,
+    ) -> GitProUiOutcome {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("SOURCE CONTROL")
@@ -2655,7 +2877,7 @@ impl OxideDesktopApp {
                     .size(12.0)
                     .color(palette.muted_fg),
             );
-            return;
+            return GitProUiOutcome::default();
         };
 
         // Clickable Branch Row -> opens real VS Code Checkout / Create Branch Popup!
@@ -2771,8 +2993,16 @@ impl OxideDesktopApp {
         let mut open_rel: Option<String> = None;
         let mut diff_rel: Option<String> = None;
 
+        // Reserve bottom space for VS Code's collapsible `Graph` + `> GitLens` Pro section (Screenshot 2!)
+        let changes_max_h = if self.git_pro.scm_graph_expanded {
+            (ui.available_height() * 0.42).clamp(90.0, 320.0)
+        } else {
+            (ui.available_height() - 72.0).max(120.0)
+        };
+
         ScrollArea::vertical()
             .id_salt("oxide_scm_changes_scroll")
+            .max_height(changes_max_h)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
 
@@ -2945,6 +3175,16 @@ impl OxideDesktopApp {
             self.center_mode = ActiveCenterTab::File;
             self.sync_active_editor_from_model();
         }
+
+        // Bottom Collapsible VS Code Source Control `Graph` + `> GitLens` (Screenshot 2!)
+        ui.add_space(6.0);
+        self.git_pro.render_scm_graph_section(
+            ui,
+            palette,
+            &status.root,
+            self.prefs.gitlens_current_line_blame,
+            self.prefs.gitlens_heatmap_gutter,
+        )
     }
 
     fn render_debug_panel(&mut self, ui: &mut egui::Ui, palette: &ResolvedUiPalette) {
@@ -3821,6 +4061,43 @@ impl OxideDesktopApp {
                             }
                         }
 
+                        // 4b. Native GitLens Pro Current-Line Blame Status Bar Pill (click to inspect commit!)
+                        if self.prefs.gitlens_current_line_blame
+                            && self.center_mode == ActiveCenterTab::File
+                        {
+                            if let Some(rel) = self.active_file_repo_rel_path() {
+                                if let Some(binfo) = self
+                                    .git_pro
+                                    .cached_blame_for_line(&rel, self.active_cursor_line)
+                                    .cloned()
+                                {
+                                    let sb_txt = format_status_bar_blame(&binfo);
+                                    let sb_tip = format!(
+                                        "GitLens Pro (Built-In Free)\n{}\nClick to inspect commit in Commit Graph",
+                                        format_inline_blame_ghost(&binfo)
+                                    );
+                                    if status_bar_pill(
+                                        ui,
+                                        Some(Codicon::GitCommit),
+                                        &sb_txt,
+                                        &sb_tip,
+                                        palette,
+                                    )
+                                    .clicked()
+                                    {
+                                        if let Some(root) = self.git_repo_root() {
+                                            if !binfo.is_uncommitted {
+                                                self.git_pro
+                                                    .request_inspect_commit(&root, binfo.sha.clone());
+                                            }
+                                            self.commit_graph_tab_open = true;
+                                            self.center_mode = ActiveCenterTab::CommitGraph;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         // 5. Extension-contributed status bar items
                         let ext_sb_items = self
                             .workbench
@@ -4511,6 +4788,8 @@ impl OxideDesktopApp {
                 let mut close_diff = false;
                 let mut select_ext_detail = false;
                 let mut close_ext_detail = false;
+                let mut select_commit_graph = false;
+                let mut close_commit_graph = false;
 
                 egui::Frame::new()
                     .fill(palette.tab_inactive_bg)
@@ -4984,7 +5263,72 @@ impl OxideDesktopApp {
                                 );
                             }
 
-                            // Right-aligned Editor Group Actions (`SplitRight`, `MoreDots`)
+                            // GitLens Pro Commit Graph Tab (`Commit Graph ×`)
+                            if self.commit_graph_tab_open {
+                                let is_active = self.center_mode == ActiveCenterTab::CommitGraph;
+                                let fill = if is_active {
+                                    palette.tab_active_bg
+                                } else {
+                                    palette.tab_inactive_bg
+                                };
+                                let frame_resp = egui::Frame::new()
+                                    .fill(fill)
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                                            inline_icon(
+                                                ui,
+                                                Codicon::Graph,
+                                                12.0,
+                                                palette.link_fg,
+                                            );
+                                            if ui
+                                                .selectable_label(
+                                                    false,
+                                                    RichText::new("Commit Graph").size(12.5).color(
+                                                        if is_active {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            palette.muted_fg
+                                                        },
+                                                    ),
+                                                )
+                                                .clicked()
+                                            {
+                                                select_commit_graph = true;
+                                            }
+                                            if icon_button(
+                                                ui,
+                                                Codicon::CloseX,
+                                                16.0,
+                                                9.0,
+                                                "Close Commit Graph",
+                                                palette.muted_fg,
+                                                palette.hover_bg,
+                                            )
+                                            .clicked()
+                                            {
+                                                close_commit_graph = true;
+                                            }
+                                        });
+                                    })
+                                    .response;
+                                let tr = frame_resp.rect;
+                                if is_active {
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_max(tr.min, pos2(tr.max.x, tr.min.y + 1.5)),
+                                        0.0,
+                                        palette.accent,
+                                    );
+                                }
+                                ui.painter().line_segment(
+                                    [tr.right_top(), tr.right_bottom()],
+                                    Stroke::new(1.0_f32, palette.tab_border),
+                                );
+                            }
+
+                            // Right-aligned Editor Group Actions (`GitCommit`, `Flame`, `Graph`, `SplitRight`, `MoreDots`)
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.add_space(6.0);
                                 let _ = icon_button(
@@ -5016,6 +5360,77 @@ impl OxideDesktopApp {
                                     } else {
                                         self.split_active_editor();
                                     }
+                                }
+                                if icon_button(
+                                    ui,
+                                    Codicon::Graph,
+                                    22.0,
+                                    13.0,
+                                    "Open GitLens Pro Commit Graph (Built-In Free)",
+                                    if self.center_mode == ActiveCenterTab::CommitGraph {
+                                        palette.link_fg
+                                    } else {
+                                        palette.muted_fg
+                                    },
+                                    palette.hover_bg,
+                                )
+                                .clicked()
+                                {
+                                    self.commit_graph_tab_open = true;
+                                    self.center_mode = ActiveCenterTab::CommitGraph;
+                                    if let Some(root) = self.git_repo_root() {
+                                        self.git_pro.refresh_graph(&root);
+                                    }
+                                }
+                                if icon_button(
+                                    ui,
+                                    Codicon::Flame,
+                                    22.0,
+                                    13.0,
+                                    "Toggle GitLens Pro Blame Heatmap Gutter",
+                                    if self.prefs.gitlens_heatmap_gutter {
+                                        Color32::from_rgb(0xF9, 0x73, 0x16)
+                                    } else {
+                                        palette.muted_fg
+                                    },
+                                    palette.hover_bg,
+                                )
+                                .clicked()
+                                {
+                                    self.prefs.gitlens_heatmap_gutter =
+                                        !self.prefs.gitlens_heatmap_gutter;
+                                    self.settings_store.set_key(
+                                        SettingsScope::User,
+                                        "gitlens.heatmap.enabled",
+                                        serde_json::Value::Bool(self.prefs.gitlens_heatmap_gutter),
+                                        &self.workbench,
+                                    );
+                                }
+                                if icon_button(
+                                    ui,
+                                    Codicon::GitCommit,
+                                    22.0,
+                                    13.0,
+                                    "Toggle GitLens Pro Current-Line Blame",
+                                    if self.prefs.gitlens_current_line_blame {
+                                        palette.link_fg
+                                    } else {
+                                        palette.muted_fg
+                                    },
+                                    palette.hover_bg,
+                                )
+                                .clicked()
+                                {
+                                    self.prefs.gitlens_current_line_blame =
+                                        !self.prefs.gitlens_current_line_blame;
+                                    self.settings_store.set_key(
+                                        SettingsScope::User,
+                                        "gitlens.currentLine.enabled",
+                                        serde_json::Value::Bool(
+                                            self.prefs.gitlens_current_line_blame,
+                                        ),
+                                        &self.workbench,
+                                    );
                                 }
                             });
                         });
@@ -5100,6 +5515,19 @@ impl OxideDesktopApp {
                         };
                     }
                 }
+                if select_commit_graph {
+                    self.center_mode = ActiveCenterTab::CommitGraph;
+                }
+                if close_commit_graph {
+                    self.commit_graph_tab_open = false;
+                    if self.center_mode == ActiveCenterTab::CommitGraph {
+                        self.center_mode = if self.active_editor_uri.is_some() {
+                            ActiveCenterTab::File
+                        } else {
+                            ActiveCenterTab::Welcome
+                        };
+                    }
+                }
                 if let Some(uri) = close_uri {
                     self.pinned_tabs.remove(&uri);
                     self.workbench.close_document(&uri);
@@ -5163,6 +5591,22 @@ impl OxideDesktopApp {
                     }
                     ActiveCenterTab::ExtensionDetail => {
                         self.render_extension_detail_tab(ctx, ui, palette);
+                        return;
+                    }
+                    ActiveCenterTab::CommitGraph => {
+                        if let Some(root) = self.git_repo_root() {
+                            let gl_out =
+                                self.git_pro.render_commit_graph_tab(ui, palette, &root);
+                            self.apply_git_pro_outcome(ctx, gl_out);
+                        } else {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    RichText::new("No Git repository detected in the current workspace.")
+                                        .size(13.0)
+                                        .color(palette.muted_fg),
+                                );
+                            });
+                        }
                         return;
                     }
                     ActiveCenterTab::Keybindings => {
@@ -5284,6 +5728,96 @@ impl OxideDesktopApp {
                     }
                 }
 
+                // 2b. Native Built-In GitLens Pro: Background Blame Loader + Inline Current-Line Blame Bar
+                let active_rel_for_blame = self.active_file_repo_rel_path();
+                if let (Some(root), Some(rel)) = (self.git_repo_root(), active_rel_for_blame.as_deref())
+                {
+                    if self.prefs.gitlens_current_line_blame || self.prefs.gitlens_heatmap_gutter {
+                        self.git_pro.ensure_blame_for_file(&root, rel);
+                    }
+                }
+                let active_blame_map = active_rel_for_blame
+                    .as_deref()
+                    .and_then(|rel| self.git_pro.cached_blame_map(rel))
+                    .cloned();
+                let mut inspect_blame_sha: Option<String> = None;
+                let mut diff_blame_pair: Option<(String, String)> = None;
+
+                if self.prefs.gitlens_current_line_blame {
+                    if let Some(cur_blame) = active_blame_map
+                        .as_ref()
+                        .and_then(|m| m.line_info(self.active_cursor_line))
+                    {
+                        let ghost = format_inline_blame_ghost(cur_blame);
+                        egui::Frame::new()
+                            .fill(palette.sidebar_bg.gamma_multiply(0.85))
+                            .inner_margin(Margin::symmetric(12, 2))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                                    inline_icon(ui, Codicon::GitCommit, 12.0, palette.muted_fg);
+                                    ui.label(
+                                        RichText::new(&ghost)
+                                            .size(11.0)
+                                            .italics()
+                                            .color(palette.muted_fg),
+                                    );
+                                    if !cur_blame.is_uncommitted {
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if let Some(rel) = active_rel_for_blame.as_deref() {
+                                                    if ui
+                                                        .selectable_label(
+                                                            false,
+                                                            RichText::new("Diff")
+                                                                .size(11.0)
+                                                                .color(palette.link_fg),
+                                                        )
+                                                        .on_hover_text("Open Side-by-Side Diff for this commit")
+                                                        .clicked()
+                                                    {
+                                                        diff_blame_pair = Some((
+                                                            cur_blame.sha.clone(),
+                                                            rel.to_string(),
+                                                        ));
+                                                    }
+                                                }
+                                                if ui
+                                                    .selectable_label(
+                                                        false,
+                                                        RichText::new("Inspect Commit")
+                                                            .size(11.0)
+                                                            .color(palette.link_fg),
+                                                    )
+                                                    .on_hover_text("Inspect commit in GitLens Pro Commit Graph")
+                                                    .clicked()
+                                                {
+                                                    inspect_blame_sha = Some(cur_blame.sha.clone());
+                                                }
+                                            },
+                                        );
+                                    }
+                                });
+                            });
+                    }
+                }
+                if let Some(sha) = inspect_blame_sha {
+                    if let Some(root) = self.git_repo_root() {
+                        self.git_pro.request_inspect_commit(&root, sha);
+                        self.commit_graph_tab_open = true;
+                        self.center_mode = ActiveCenterTab::CommitGraph;
+                    }
+                }
+                if let Some((sha, rel)) = diff_blame_pair {
+                    let out = GitProUiOutcome {
+                        open_commit_file_diff: Some((sha, rel)),
+                        ..Default::default()
+                    };
+                    self.apply_git_pro_outcome(ctx, out);
+                }
+
                 // 3. Editor Canvas + Breakpoint / Git Diff / Folding / Diagnostic Gutter + Autocomplete + Minimap
                 let lang_id = self.active_language_id(&active_uri);
                 let tokenizer = self
@@ -5383,8 +5917,10 @@ impl OxideDesktopApp {
                 let font_size = self.prefs.font_size;
                 let show_minimap = self.prefs.minimap_enabled;
                 let word_wrap = self.prefs.word_wrap;
+                let show_blame_heatmap = self.prefs.gitlens_heatmap_gutter;
                 let scroll_target_line = self.pending_scroll_line.take();
                 let mut toggle_bp_line: Option<u32> = None;
+                let mut inspect_gutter_sha: Option<String> = None;
 
                 let has_split = self.split_editor_uri.is_some();
                 let mut close_split = false;
@@ -5426,8 +5962,20 @@ impl OxideDesktopApp {
                                                     for n in 1..=(line_count as u32) {
                                                         let has_bp = active_bp_lines.contains(&n);
                                                         let is_cur = n == self.active_cursor_line;
+                                                        let blame_info = if show_blame_heatmap {
+                                                            active_blame_map
+                                                                .as_ref()
+                                                                .and_then(|m| m.line_info(n))
+                                                        } else {
+                                                            None
+                                                        };
+                                                        let gutter_w = if show_blame_heatmap {
+                                                            172.0
+                                                        } else {
+                                                            62.0
+                                                        };
                                                         let (gr, gresp) = ui.allocate_exact_size(
-                                                            vec2(62.0, font_size + 2.5),
+                                                            vec2(gutter_w, font_size + 2.5),
                                                             Sense::click(),
                                                         );
                                                         if is_cur {
@@ -5437,9 +5985,60 @@ impl OxideDesktopApp {
                                                                 palette.hover_bg.gamma_multiply(0.5),
                                                             );
                                                         }
+                                                        if show_blame_heatmap {
+                                                            if let Some(bi) = blame_info {
+                                                                let hcol = blame_heat_color(bi.heat);
+                                                                // 3px GitLens Pro Age Heatmap bar on left edge
+                                                                ui.painter().rect_filled(
+                                                                    Rect::from_min_max(
+                                                                        gr.min,
+                                                                        pos2(gr.min.x + 3.0, gr.max.y),
+                                                                    ),
+                                                                    0.0,
+                                                                    hcol,
+                                                                );
+                                                                let short_author = bi
+                                                                    .author
+                                                                    .split_whitespace()
+                                                                    .next()
+                                                                    .unwrap_or(&bi.author);
+                                                                let compact = format!(
+                                                                    "{} \u{00B7} {}",
+                                                                    short_author, bi.relative_time
+                                                                );
+                                                                let bclip = Rect::from_min_max(
+                                                                    pos2(gr.min.x + 6.0, gr.min.y),
+                                                                    pos2(gr.min.x + 112.0, gr.max.y),
+                                                                );
+                                                                ui.painter()
+                                                                    .with_clip_rect(bclip)
+                                                                    .text(
+                                                                        pos2(
+                                                                            bclip.min.x,
+                                                                            gr.center().y,
+                                                                        ),
+                                                                        egui::Align2::LEFT_CENTER,
+                                                                        compact,
+                                                                        FontId::proportional(10.5),
+                                                                        if bi.is_uncommitted {
+                                                                            hcol
+                                                                        } else {
+                                                                            palette.muted_fg
+                                                                        },
+                                                                    );
+                                                            }
+                                                        }
+                                                        let num_offset_x = if show_blame_heatmap {
+                                                            112.0
+                                                        } else {
+                                                            0.0
+                                                        };
                                                         if has_bp {
                                                             ui.painter().circle_filled(
-                                                                pos2(gr.min.x + 6.0, gr.center().y),
+                                                                pos2(
+                                                                    gr.min.x + num_offset_x + 6.0,
+                                                                    gr.center().y,
+                                                                ),
                                                                 4.0,
                                                                 Color32::from_rgb(0xE5, 0x14, 0x00),
                                                             );
@@ -5458,7 +6057,10 @@ impl OxideDesktopApp {
                                                                 _ => palette.link_fg,
                                                             };
                                                             ui.painter().circle_filled(
-                                                                pos2(gr.min.x + 6.0, gr.center().y),
+                                                                pos2(
+                                                                    gr.min.x + num_offset_x + 6.0,
+                                                                    gr.center().y,
+                                                                ),
                                                                 3.0,
                                                                 dcol,
                                                             );
@@ -5514,26 +6116,45 @@ impl OxideDesktopApp {
                                                                 gcol,
                                                             );
                                                         }
-                                                        let hover_msg =
-                                                            if let Some((_, msg)) =
-                                                                line_diags.get(&n)
-                                                            {
-                                                                format!(
-                                                                    "{msg}\n(Click to toggle Breakpoint)"
-                                                                )
-                                                            } else if let Some(&end) =
-                                                                folding_starts.get(&n)
-                                                            {
-                                                                format!(
-                                                                    "Foldable block: Ln {n}..{end} (Click to toggle Breakpoint)"
-                                                                )
-                                                            } else {
-                                                                "Click to toggle Breakpoint"
-                                                                    .to_string()
-                                                            };
-                                                        if gresp.on_hover_text(hover_msg).clicked()
+                                                        let hover_msg = if let Some(bi) = blame_info
                                                         {
-                                                            toggle_bp_line = Some(n);
+                                                            format!(
+                                                                "GitLens Blame: {}\nClick heatmap to inspect commit (right side toggles breakpoint)",
+                                                                format_inline_blame_ghost(bi)
+                                                            )
+                                                        } else if let Some((_, msg)) =
+                                                            line_diags.get(&n)
+                                                        {
+                                                            format!(
+                                                                "{msg}\n(Click to toggle Breakpoint)"
+                                                            )
+                                                        } else if let Some(&end) =
+                                                            folding_starts.get(&n)
+                                                        {
+                                                            format!(
+                                                                "Foldable block: Ln {n}..{end} (Click to toggle Breakpoint)"
+                                                            )
+                                                        } else {
+                                                            "Click to toggle Breakpoint".to_string()
+                                                        };
+                                                        let gresp = gresp.on_hover_text(hover_msg);
+                                                        if gresp.clicked() {
+                                                            let click_in_blame = show_blame_heatmap
+                                                                && gresp
+                                                                    .interact_pointer_pos()
+                                                                    .is_some_and(|p| {
+                                                                        p.x < gr.min.x + 112.0
+                                                                    });
+                                                            if click_in_blame {
+                                                                if let Some(bi) = blame_info {
+                                                                    if !bi.is_uncommitted {
+                                                                        inspect_gutter_sha =
+                                                                            Some(bi.sha.clone());
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                toggle_bp_line = Some(n);
+                                                            }
                                                         }
                                                     }
                                                 });
@@ -5720,6 +6341,14 @@ impl OxideDesktopApp {
 
                 if close_split {
                     self.split_editor_uri = None;
+                }
+
+                if let Some(sha) = inspect_gutter_sha {
+                    if let Some(root) = self.git_repo_root() {
+                        self.git_pro.request_inspect_commit(&root, sha);
+                        self.commit_graph_tab_open = true;
+                        self.center_mode = ActiveCenterTab::CommitGraph;
+                    }
                 }
 
                 if let Some(line) = toggle_bp_line {
@@ -7099,6 +7728,11 @@ impl eframe::App for OxideDesktopApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.marketplace.poll(ctx, &self.workbench);
+        let mut git_pro_poll_outcome = GitProUiOutcome::default();
+        let poll_root = self.git_repo_root();
+        self.git_pro
+            .poll(ctx, poll_root.as_deref(), &mut git_pro_poll_outcome);
+        self.apply_git_pro_outcome(ctx, git_pro_poll_outcome);
 
         // When minimized on Windows (`SW_MINIMIZE`), client size collapses to 0x0.
         // Return early so egui never clamps/corrupts persisted SidePanel widths or wastes GPU cycles.
@@ -7197,6 +7831,7 @@ impl eframe::App for OxideDesktopApp {
             self.pending_crisp_repaints -= 1;
             ctx.request_repaint();
         } else if self.marketplace.has_pending_work()
+            || self.git_pro.has_pending_work()
             || self
                 .active_ext_detail
                 .as_ref()

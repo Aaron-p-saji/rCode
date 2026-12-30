@@ -9,6 +9,7 @@ pub mod extension_detail;
 pub mod extensions_view;
 pub mod find_widget;
 pub mod fonts;
+pub mod git_pro_view;
 pub mod icons;
 pub mod notifications_center;
 pub mod quick_access;
