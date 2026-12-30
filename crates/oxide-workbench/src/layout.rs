@@ -11,6 +11,7 @@ pub enum ActivityView {
     SourceControl,
     RunAndDebug,
     Extensions,
+    GitLens,
     Custom(String),
 }
 
