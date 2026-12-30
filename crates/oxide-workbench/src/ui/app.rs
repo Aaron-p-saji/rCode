@@ -42,6 +42,9 @@ use crate::ui::icons::{
     paint_seti_file_icon, window_control_button, Codicon,
 };
 use crate::ui::keybindings_store::{capture_pressed_stroke, KeybindingsStore};
+use crate::ui::menus::{
+    word_at_line_col, EditorContextMenuState, HeaderMenuBarState, HeaderMenuContext, MenuAction,
+};
 use crate::ui::notifications_center::{convert_eol, detect_eol_label, NotificationCenterState};
 use crate::ui::quick_access::{
     extract_document_symbols, parse_goto_line_query, search_workspace_symbols, NavigationHistory,
@@ -147,6 +150,10 @@ pub struct OxideDesktopApp {
     activity_bar_ctx_menu: Option<(egui::Pos2, u64)>,
     activity_bar_ctx_submenu: u8,
     ext_activity_icons: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    header_menu: HeaderMenuBarState,
+    editor_ctx_menu: EditorContextMenuState,
+    active_selection_chars: Option<(usize, usize)>,
+    internal_clipboard: String,
     compact_density: bool,
     active_icon_theme: String,
     primary_sidebar_width: f32,
@@ -293,6 +300,10 @@ impl OxideDesktopApp {
             activity_bar_ctx_menu: None,
             activity_bar_ctx_submenu: 0,
             ext_activity_icons: std::collections::HashMap::new(),
+            header_menu: HeaderMenuBarState::default(),
+            editor_ctx_menu: EditorContextMenuState::default(),
+            active_selection_chars: None,
+            internal_clipboard: String::new(),
             compact_density: initial_compact,
             active_icon_theme: initial_icon_theme,
             primary_sidebar_width: 255.0,
@@ -721,6 +732,245 @@ impl OxideDesktopApp {
         });
     }
 
+    fn is_active_document_markdown(&self) -> bool {
+        self.active_editor_uri.as_ref().is_some_and(|u| {
+            let p = u.path().to_ascii_lowercase();
+            p.ends_with(".md") || p.ends_with(".mdx") || p.ends_with(".markdown")
+        })
+    }
+
+    fn selected_or_active_line_text(&self) -> String {
+        if let Some((s, e)) = self.active_selection_chars {
+            let slice: String = self.editor_buffer.chars().skip(s).take(e - s).collect();
+            if !slice.is_empty() {
+                return slice;
+            }
+        }
+        self.editor_buffer
+            .lines()
+            .nth(self.active_cursor_line.saturating_sub(1) as usize)
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn render_header_and_editor_menus(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
+        let mut action: Option<MenuAction> = None;
+        if self.header_menu.is_open() {
+            let (sb_vis, aux_vis, pan_vis) = self
+                .workbench
+                .layout
+                .read()
+                .map(|l| {
+                    (
+                        l.primary_sidebar_visible,
+                        l.secondary_sidebar_visible,
+                        l.panel_visible,
+                    )
+                })
+                .unwrap_or((true, false, true));
+            let recent_files = self
+                .workbench
+                .explorer
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|e| e.collect_quick_open_files(10)))
+                .unwrap_or_default();
+            let mctx = HeaderMenuContext {
+                auto_save: self.prefs.auto_save,
+                word_wrap: self.prefs.word_wrap,
+                minimap: self.prefs.minimap_enabled,
+                breadcrumbs: self.prefs.breadcrumbs_enabled,
+                status_bar_visible: self.prefs.status_bar_visible,
+                primary_sidebar_visible: sb_vis,
+                secondary_sidebar_visible: aux_vis,
+                panel_visible: pan_vis,
+                primary_sidebar_on_right: self.primary_sidebar_on_right,
+                activity_bar_position: self.activity_bar_position,
+                is_fullscreen: self.is_fullscreen,
+                zen_mode: self.zen_mode_active,
+                is_markdown_active: self.is_active_document_markdown(),
+                recent_files,
+            };
+            action = self.header_menu.render_dropdown(ctx, &mctx, palette);
+        }
+
+        if action.is_none() && self.editor_ctx_menu.is_open() {
+            let is_md = self.is_active_document_markdown();
+            action = self
+                .editor_ctx_menu
+                .render(ctx, &self.workbench, is_md, palette);
+        }
+
+        if let Some(act) = action {
+            self.handle_menu_action(ctx, act);
+        }
+    }
+
+    fn handle_menu_action(&mut self, ctx: &egui::Context, action: MenuAction) {
+        match action {
+            MenuAction::Command(cmd) => self.execute_command_id(ctx, &cmd),
+            MenuAction::OpenRecentFile(path) => {
+                if self.workbench.open_file_from_disk(&path).is_ok() {
+                    self.center_mode = ActiveCenterTab::File;
+                    self.sync_active_editor_from_model();
+                }
+            }
+            MenuAction::ToggleAutoSave => {
+                self.prefs.auto_save = !self.prefs.auto_save;
+                self.settings_store.set_key(
+                    SettingsScope::User,
+                    "files.autoSave",
+                    serde_json::Value::String(
+                        if self.prefs.auto_save {
+                            "afterDelay"
+                        } else {
+                            "off"
+                        }
+                        .into(),
+                    ),
+                    &self.workbench,
+                );
+            }
+            MenuAction::ToggleBreadcrumbs => {
+                self.prefs.breadcrumbs_enabled = !self.prefs.breadcrumbs_enabled;
+            }
+            MenuAction::ToggleNotifications => self.notifications_center.toggle_drawer(),
+            MenuAction::SetActivityBarPosition(pos) => self.activity_bar_position = pos,
+            MenuAction::ToggleSidebarSide => {
+                self.primary_sidebar_on_right = !self.primary_sidebar_on_right;
+            }
+            MenuAction::EditorCut => {
+                let text = self.selected_or_active_line_text();
+                if !text.is_empty() {
+                    ctx.copy_text(text.clone());
+                    self.internal_clipboard = text;
+                }
+                if let Some(uri) = self.active_editor_uri.clone() {
+                    if let Some((s, e)) = self.active_selection_chars.take() {
+                        let before: String = self.editor_buffer.chars().take(s).collect();
+                        let after: String = self.editor_buffer.chars().skip(e).collect();
+                        self.editor_buffer = format!("{before}{after}");
+                    } else {
+                        let (next, ln) = delete_line(&self.editor_buffer, self.active_cursor_line);
+                        self.editor_buffer = next;
+                        self.active_cursor_line = ln;
+                    }
+                    self.apply_editor_buffer_change(&uri);
+                }
+            }
+            MenuAction::EditorCopy => {
+                let text = self.selected_or_active_line_text();
+                if !text.is_empty() {
+                    ctx.copy_text(text.clone());
+                    self.internal_clipboard = text;
+                }
+            }
+            MenuAction::EditorCopyLine => {
+                let line_txt = self
+                    .editor_buffer
+                    .lines()
+                    .nth(self.active_cursor_line.saturating_sub(1) as usize)
+                    .unwrap_or("")
+                    .to_string();
+                ctx.copy_text(line_txt.clone());
+                self.internal_clipboard = line_txt;
+            }
+            MenuAction::EditorCopyAsMarkdown => {
+                let body = self.selected_or_active_line_text();
+                let lang = self
+                    .active_editor_uri
+                    .as_ref()
+                    .map(|u| self.active_language_id(u))
+                    .unwrap_or_else(|| "text".into());
+                let fenced = format!("```{lang}\n{body}\n```");
+                ctx.copy_text(fenced.clone());
+                self.internal_clipboard = fenced;
+                if let Ok(mut n) = self.workbench.notifications.write() {
+                    n.info("Copied selection as Markdown code block.");
+                }
+            }
+            MenuAction::EditorPaste => {
+                if !self.internal_clipboard.is_empty() {
+                    if let Some(uri) = self.active_editor_uri.clone() {
+                        let paste = self.internal_clipboard.clone();
+                        if let Some((s, e)) = self.active_selection_chars.take() {
+                            let before: String = self.editor_buffer.chars().take(s).collect();
+                            let after: String = self.editor_buffer.chars().skip(e).collect();
+                            self.editor_buffer = format!("{before}{paste}{after}");
+                        } else {
+                            let mut lines: Vec<String> = self
+                                .editor_buffer
+                                .lines()
+                                .map(ToString::to_string)
+                                .collect();
+                            let idx = self
+                                .active_cursor_line
+                                .saturating_sub(1)
+                                .min(lines.len().saturating_sub(1) as u32)
+                                as usize;
+                            if lines.is_empty() {
+                                self.editor_buffer.push_str(&paste);
+                            } else {
+                                lines[idx].push_str(&paste);
+                                self.editor_buffer = lines.join("\n");
+                            }
+                        }
+                        self.apply_editor_buffer_change(&uri);
+                    }
+                } else if let Ok(mut n) = self.workbench.notifications.write() {
+                    n.info("Press Ctrl+V to paste directly from the OS clipboard.");
+                }
+            }
+            MenuAction::EditorSelectAll => {
+                let len = self.editor_buffer.chars().count();
+                self.active_selection_chars = if len > 0 { Some((0, len)) } else { None };
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("oxide_primary_code_editor")));
+            }
+            MenuAction::EditorChangeAllOccurrences => {
+                let word = self
+                    .active_selection_chars
+                    .map(|(s, e)| {
+                        self.editor_buffer
+                            .chars()
+                            .skip(s)
+                            .take(e - s)
+                            .collect::<String>()
+                    })
+                    .filter(|s| !s.is_empty() && !s.contains('\n'))
+                    .or_else(|| {
+                        word_at_line_col(
+                            &self.editor_buffer,
+                            self.active_cursor_line,
+                            self.active_cursor_col,
+                        )
+                    });
+                if let Some(w) = word {
+                    self.find_widget.query = w;
+                    self.find_widget.whole_word = true;
+                    self.find_widget.open_replace();
+                    self.find_widget.sync_matches(&self.editor_buffer, true);
+                } else {
+                    self.find_widget.open_replace();
+                }
+            }
+            MenuAction::RunAccessibilityAudit => {
+                let rep = audit_workbench_accessibility();
+                if let Ok(mut n) = self.workbench.notifications.write() {
+                    n.info(format!(
+                        "WCAG AA Audit: {} landmarks verified (0 violations)",
+                        rep.landmarks_checked
+                    ));
+                }
+            }
+            MenuAction::ShowAbout => {
+                if let Ok(mut n) = self.workbench.notifications.write() {
+                    n.info("rCode (OxideCode) — Clean-Room Rust VS Code Rebuild + Universal 6-Tier .vsix -> .rvx Extension Engine");
+                }
+            }
+            MenuAction::ExitApp => ctx.send_viewport_cmd(ViewportCommand::Close),
+        }
+    }
+
     fn execute_extension_command_async(&self, command_id: String) {
         let wb = Arc::clone(&self.workbench);
         self.rt_handle.spawn(async move {
@@ -797,6 +1047,8 @@ impl OxideDesktopApp {
         self.ext_gear_menu = None;
         self.activity_bar_ctx_menu = None;
         self.activity_bar_ctx_submenu = 0;
+        self.header_menu.close();
+        self.editor_ctx_menu.close();
         self.snap_layouts.close();
         self.notifications_center.drawer_open = false;
         self.suggest_widget.open = false;
@@ -1474,6 +1726,8 @@ impl OxideDesktopApp {
             && !self.status_pick.is_open()
             && !self.manage_menu_open
             && self.ext_gear_menu.is_none()
+            && !self.header_menu.is_open()
+            && !self.editor_ctx_menu.is_open()
             && (!any_text_input || code_editor_focused);
         ck.set("editorTextFocus", ContextValue::Bool(editor_focus));
         ck.set("editorFocus", ContextValue::Bool(editor_focus));
@@ -1904,6 +2158,9 @@ impl OxideDesktopApp {
             }
 
             // --- Search & Replace ---
+            "editor.action.changeAll" => {
+                self.handle_menu_action(ctx, MenuAction::EditorChangeAllOccurrences);
+            }
             "actions.find" | "edit.find" => {
                 if self.center_mode == ActiveCenterTab::File && self.active_editor_uri.is_some() {
                     self.find_widget.open_find();
@@ -2524,8 +2781,8 @@ impl OxideDesktopApp {
                 // Left menus, Center Command Center, and Right controls can NEVER overlap at any width!
                 let right_zone_w = 252.0_f32.min(full_rect.width());
                 let right_start = (full_rect.max.x - right_zone_w).max(full_rect.min.x);
-                let left_end = (full_rect.min.x + 336.0)
-                    .min((right_start - 12.0).max(full_rect.min.x));
+                let left_end =
+                    (full_rect.min.x + 392.0).min((right_start - 12.0).max(full_rect.min.x));
                 let avail_mid = right_start - left_end - 24.0;
                 let show_center = avail_mid >= 210.0;
                 let center_w = (full_rect.width() * 0.34)
@@ -2576,8 +2833,8 @@ impl OxideDesktopApp {
                         let resp =
                             ui.interact(strip, egui::Id::new(id_str), Sense::click_and_drag());
                         if resp.double_clicked_by(egui::PointerButton::Primary) {
-                            let next = !ctx
-                                .input(|i| i.viewport().maximized.unwrap_or(self.is_maximized));
+                            let next =
+                                !ctx.input(|i| i.viewport().maximized.unwrap_or(self.is_maximized));
                             self.is_maximized = next;
                             ctx.send_viewport_cmd(ViewportCommand::Maximized(next));
                             self.pending_crisp_repaints = 4;
@@ -2636,285 +2893,16 @@ impl OxideDesktopApp {
                                 inline_icon(ui, Codicon::OxideLogo, 18.0, palette.link_fg);
                             }
                             ui.add_space(6.0);
-
-                            egui::menu::bar(ui, |ui| {
-                                ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
-                                ui.menu_button(RichText::new("File").size(13.0), |ui| {
-                                    if ui.button("New Text File   Ctrl+N").clicked() {
-                                        self.create_new_untitled_file();
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Open File...   Ctrl+P").clicked() {
-                                        self.open_file_quick_open();
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Save   Ctrl+S").clicked() {
-                                        if let Some(uri) = self.active_editor_uri.clone() {
-                                            self.workbench
-                                                .replace_document_text(&uri, &self.editor_buffer);
-                                            let _ = self.workbench.save_document(&uri);
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Close Editor   Ctrl+W").clicked() {
-                                        if let Some(uri) = self.active_editor_uri.clone() {
-                                            self.workbench.close_document(&uri);
-                                            self.sync_active_editor_from_model();
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Preferences: Settings   Ctrl+,").clicked() {
-                                        self.settings_tab_open = true;
-                                        self.center_mode = ActiveCenterTab::Settings;
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Preferences: Keyboard Shortcuts").clicked() {
-                                        self.keybindings_tab_open = true;
-                                        self.center_mode = ActiveCenterTab::Keybindings;
-                                        ui.close_menu();
-                                    }
-                                });
-                                ui.menu_button(RichText::new("Edit").size(12.5), |ui| {
-                                    if ui.button("Undo   Ctrl+Z").clicked() {
-                                        if let Some(uri) = self.active_editor_uri.clone() {
-                                            if self.workbench.undo_document(&uri) {
-                                                if let Some((t, _, _, _)) =
-                                                    self.workbench.document_snapshot(&uri)
-                                                {
-                                                    self.editor_buffer = t;
-                                                }
-                                            }
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Redo   Ctrl+Y").clicked() {
-                                        if let Some(uri) = self.active_editor_uri.clone() {
-                                            if self.workbench.redo_document(&uri) {
-                                                if let Some((t, _, _, _)) =
-                                                    self.workbench.document_snapshot(&uri)
-                                                {
-                                                    self.editor_buffer = t;
-                                                }
-                                            }
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Find   Ctrl+F").clicked() {
-                                        if self.active_editor_uri.is_some() {
-                                            self.center_mode = ActiveCenterTab::File;
-                                            self.find_widget.open_find();
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Replace   Ctrl+H").clicked() {
-                                        if self.active_editor_uri.is_some() {
-                                            self.center_mode = ActiveCenterTab::File;
-                                            self.find_widget.open_replace();
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Find in Files   Ctrl+Shift+F").clicked() {
-                                        self.switch_activity(ActivityView::Search);
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Toggle Line Comment   Ctrl+/").clicked() {
-                                        self.trigger_toggle_comment();
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Trigger Suggest   Ctrl+Space").clicked() {
-                                        self.trigger_autocomplete();
-                                        ui.close_menu();
-                                    }
-                                });
-                                ui.menu_button(RichText::new("Selection").size(12.5), |ui| {
-                                    if ui.button("Copy Line Down   Shift+Alt+Down").clicked() {
-                                        if let Some(uri) = self.active_editor_uri.clone() {
-                                            let (next, ln) = duplicate_line_down(
-                                                &self.editor_buffer,
-                                                self.active_cursor_line,
-                                            );
-                                            self.editor_buffer = next;
-                                            self.active_cursor_line = ln;
-                                            self.apply_editor_buffer_change(&uri);
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Move Line Up   Alt+Up").clicked() {
-                                        if let Some(uri) = self.active_editor_uri.clone() {
-                                            let (next, ln) = move_line_up(
-                                                &self.editor_buffer,
-                                                self.active_cursor_line,
-                                            );
-                                            self.editor_buffer = next;
-                                            self.active_cursor_line = ln;
-                                            self.apply_editor_buffer_change(&uri);
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Move Line Down   Alt+Down").clicked() {
-                                        if let Some(uri) = self.active_editor_uri.clone() {
-                                            let (next, ln) = move_line_down(
-                                                &self.editor_buffer,
-                                                self.active_cursor_line,
-                                            );
-                                            self.editor_buffer = next;
-                                            self.active_cursor_line = ln;
-                                            self.apply_editor_buffer_change(&uri);
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Delete Line   Ctrl+Shift+K").clicked() {
-                                        if let Some(uri) = self.active_editor_uri.clone() {
-                                            let (next, ln) = delete_line(
-                                                &self.editor_buffer,
-                                                self.active_cursor_line,
-                                            );
-                                            self.editor_buffer = next;
-                                            self.active_cursor_line = ln;
-                                            self.apply_editor_buffer_change(&uri);
-                                        }
-                                        ui.close_menu();
-                                    }
-                                });
-                                ui.menu_button(RichText::new("View").size(12.5), |ui| {
-                                    if ui.button("Command Palette...   Ctrl+Shift+P").clicked() {
-                                        self.open_command_palette();
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Split Editor Right   Ctrl+\\").clicked() {
-                                        self.split_active_editor();
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Explorer   Ctrl+Shift+E").clicked() {
-                                        self.switch_activity(ActivityView::Explorer);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Search   Ctrl+Shift+F").clicked() {
-                                        self.switch_activity(ActivityView::Search);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Source Control   Ctrl+Shift+G").clicked() {
-                                        self.switch_activity(ActivityView::SourceControl);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Run and Debug   Ctrl+Shift+D").clicked() {
-                                        self.switch_activity(ActivityView::RunAndDebug);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Extensions   Ctrl+Shift+X").clicked() {
-                                        self.switch_activity(ActivityView::Extensions);
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Toggle Minimap").clicked() {
-                                        self.prefs.minimap_enabled = !self.prefs.minimap_enabled;
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Toggle Word Wrap").clicked() {
-                                        self.prefs.word_wrap = !self.prefs.word_wrap;
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Toggle Breadcrumbs").clicked() {
-                                        self.prefs.breadcrumbs_enabled =
-                                            !self.prefs.breadcrumbs_enabled;
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Toggle Notification Center").clicked() {
-                                        self.notifications_center.toggle_drawer();
-                                        ui.close_menu();
-                                    }
-                                });
-                                ui.menu_button(RichText::new("Go").size(12.5), |ui| {
-                                    if ui.button("Back   Alt+Left").clicked() {
-                                        self.navigate_back();
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Forward   Alt+Right").clicked() {
-                                        self.navigate_forward();
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Go to File...   Ctrl+P").clicked() {
-                                        self.open_file_quick_open();
-                                        ui.close_menu();
-                                    }
-                                    if ui
-                                        .button("Go to Symbol in Editor...   Ctrl+Shift+O")
-                                        .clicked()
-                                    {
-                                        self.open_quick_access("@");
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Go to Symbol in Workspace...   Ctrl+T").clicked() {
-                                        self.open_quick_access("#");
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Go to Line/Column...   Ctrl+G").clicked() {
-                                        self.open_quick_access(":");
-                                        ui.close_menu();
-                                    }
-                                });
-                                ui.menu_button(RichText::new("Run").size(12.5), |ui| {
-                                    if ui.button("Open Run & Debug   Ctrl+Shift+D").clicked() {
-                                        self.switch_activity(ActivityView::RunAndDebug);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Run Workspace Task...").clicked() {
-                                        self.open_command_palette();
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Start Native LSP Server").clicked() {
-                                        self.start_lsp_for_active_file();
-                                        ui.close_menu();
-                                    }
-                                });
-                                ui.menu_button(RichText::new("Terminal").size(12.5), |ui| {
-                                    if ui.button("New Terminal").clicked() {
-                                        self.spawn_new_terminal();
-                                        if let Ok(mut l) = self.workbench.layout.write() {
-                                            l.panel_visible = true;
-                                            l.active_panel = PanelTab::Terminal;
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Clear Active Terminal").clicked() {
-                                        self.clear_active_terminal();
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Kill Active Terminal").clicked() {
-                                        self.kill_active_terminal();
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Toggle Terminal   Ctrl+`").clicked() {
-                                        self.toggle_terminal_panel();
-                                        ui.close_menu();
-                                    }
-                                });
-                                ui.menu_button(RichText::new("Help").size(12.5), |ui| {
-                                    if ui.button("Welcome").clicked() {
-                                        self.welcome_tab_open = true;
-                                        self.center_mode = ActiveCenterTab::Welcome;
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("WCAG AA Accessibility Audit").clicked() {
-                                        let rep = audit_workbench_accessibility();
-                                        if let Ok(mut n) = self.workbench.notifications.write() {
-                                            n.info(format!(
-                                                "WCAG AA Audit: {} landmarks verified (0 violations)",
-                                                rep.landmarks_checked
-                                            ));
-                                        }
-                                        ui.close_menu();
-                                    }
-                                });
-                            });
+                            let was_open = self.header_menu.is_open();
+                            self.header_menu.render_buttons(ui, palette);
+                            if !was_open && self.header_menu.is_open() {
+                                self.quick_access_open = false;
+                                self.manage_menu_open = false;
+                                self.ext_gear_menu = None;
+                                self.activity_bar_ctx_menu = None;
+                                self.editor_ctx_menu.close();
+                                self.snap_layouts.close();
+                            }
                         },
                     );
                 }
@@ -3048,8 +3036,11 @@ impl OxideDesktopApp {
                             palette.hover_bg,
                             Color32::WHITE,
                         );
-                        self.snap_layouts
-                            .update_button_hover(ctx, max_resp.rect, max_resp.hovered());
+                        self.snap_layouts.update_button_hover(
+                            ctx,
+                            max_resp.rect,
+                            max_resp.hovered(),
+                        );
                         let max_clicked = if self.snap_layouts.open {
                             max_resp.clicked()
                         } else {
@@ -7535,6 +7526,12 @@ impl OxideDesktopApp {
                                         .desired_width(f32::INFINITY)
                                         .show(ui);
                                     if let Some(crange) = output.cursor_range {
+                                        let sel = crange.as_sorted_char_range();
+                                        self.active_selection_chars = if sel.start < sel.end {
+                                            Some((sel.start, sel.end))
+                                        } else {
+                                            None
+                                        };
                                         let char_idx = crange.primary.ccursor.index;
                                         let mut line = 1u32;
                                         let mut col = 1u32;
@@ -7551,6 +7548,12 @@ impl OxideDesktopApp {
                                         }
                                         self.active_cursor_line = line;
                                         self.active_cursor_col = col;
+                                    }
+                                    if output.response.secondary_clicked() {
+                                        if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                                            self.dismiss_all_popups();
+                                            self.editor_ctx_menu.open(pos);
+                                        }
                                     }
                                     if output.response.changed() {
                                         self.apply_editor_buffer_change(&active_uri);
@@ -9168,9 +9171,19 @@ impl eframe::App for OxideDesktopApp {
         self.render_editor_area(ctx, &palette, &matcher);
         self.render_quick_pick_modal(ctx, &palette);
         self.render_status_quick_picks(ctx, &palette);
+        // Sync any OS paste text into internal clipboard for Edit/Context Menu -> Paste
+        ctx.input(|i| {
+            for ev in &i.events {
+                if let egui::Event::Paste(text) = ev {
+                    self.internal_clipboard = text.clone();
+                }
+            }
+        });
+
         self.render_manage_gear_popup(ctx, &palette);
         self.render_activity_bar_context_menu(ctx, &palette);
         self.render_extension_gear_menu(ctx, &palette);
+        self.render_header_and_editor_menus(ctx, &palette);
         if self
             .snap_layouts
             .render_flyout(ctx, &palette, &mut self.is_maximized)
