@@ -13,6 +13,7 @@ pub mod fonts;
 pub mod git_pro_view;
 pub mod icons;
 pub mod keybindings_store;
+pub mod menus;
 pub mod notifications_center;
 pub mod quick_access;
 pub mod quick_pick_popups;
