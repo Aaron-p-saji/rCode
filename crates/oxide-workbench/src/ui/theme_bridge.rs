@@ -5,6 +5,7 @@ use crate::ColorTheme;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, CornerRadius, FontId, Stroke, Visuals};
 use oxide_editor::{RuleStack, TextMateTokenizer, ThemeScopeMatcher};
+use std::collections::HashMap;
 
 /// Complete resolved VS Code Modern workbench palette extracted directly from any `.rvx` theme.
 #[derive(Debug, Clone, Copy)]
@@ -56,12 +57,20 @@ pub struct ResolvedUiPalette {
 impl ResolvedUiPalette {
     /// Extracts VS Code theme color keys with exact `microsoft/vscode` Dark Modern & Light Modern defaults.
     pub fn from_theme(theme: &ColorTheme) -> Self {
+        Self::from_theme_with_overrides(theme, &HashMap::new())
+    }
+
+    /// Extracts VS Code theme color keys overlaid with `workbench.colorCustomizations` from `settings.json`.
+    pub fn from_theme_with_overrides(
+        theme: &ColorTheme,
+        overrides: &HashMap<String, String>,
+    ) -> Self {
         let is_light = theme.ui_theme == "vs";
         let get = |key: &str, fallback: Color32| {
-            theme
-                .colors
+            overrides
                 .get(key)
                 .and_then(|hex| parse_hex_color(hex))
+                .or_else(|| theme.colors.get(key).and_then(|hex| parse_hex_color(hex)))
                 .unwrap_or(fallback)
         };
 

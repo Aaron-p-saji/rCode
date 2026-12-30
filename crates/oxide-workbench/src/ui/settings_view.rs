@@ -1,41 +1,76 @@
 //! Authentic VS Code Settings Editor 2 (`Ctrl+,`) & Keyboard Shortcuts Editor modeled on
 //! `microsoft/vscode/src/vs/workbench/contrib/preferences/browser/settingsEditor2.ts`,
 //! `settingsLayout.ts`, and `keybindingsEditor.ts`.
+//!
+//! Backed by dedicated persistent User (`%APPDATA%/OxideCode/User/settings.json`) and Workspace
+//! (`.vscode/settings.json`) files via [`SettingsStore`], dynamically rendering every installed
+//! `.rvx` extension's `contributes.configuration` properties so themes, icon themes, and plugins
+//! work seamlessly just like VS Code!
 
+use crate::ui::icons::{icon_button, Codicon};
+use crate::ui::settings_store::{extract_extension_settings, ExtensionSettingKind, SettingsStore};
 use crate::ui::theme_bridge::ResolvedUiPalette;
 use crate::OxideWorkbench;
 use egui::{
     pos2, vec2, Align, Color32, CornerRadius, Layout, Margin, Rect, RichText, ScrollArea, Stroke,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::PathBuf;
 
-/// Live user preferences synchronized across Editor, Workbench, and Settings JSON mode.
+/// Live user preferences synchronized with persistent User/Workspace `settings.json` & `workbench.config`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct EditorPreferences {
     pub font_size: f32,
+    pub font_family: String,
     pub tab_size: u8,
+    pub insert_spaces: bool,
     pub minimap_enabled: bool,
     pub word_wrap: bool,
     pub line_numbers: bool,
+    pub format_on_save: bool,
+    pub bracket_pair_colorization: bool,
+    pub render_whitespace: String,
     pub git_gutter: bool,
     pub breadcrumbs_enabled: bool,
     pub auto_save: bool,
+    pub eol: String,
+    pub encoding: String,
+    pub trim_trailing_whitespace: bool,
+    pub insert_final_newline: bool,
+    pub status_bar_visible: bool,
+    pub compact_density: bool,
+    pub icon_theme: String,
     pub terminal_font_size: f32,
+    pub auto_update_extensions: bool,
 }
 
 impl Default for EditorPreferences {
     fn default() -> Self {
         Self {
             font_size: 14.0,
+            font_family: "Cascadia Mono, Consolas, monospace".into(),
             tab_size: 4,
+            insert_spaces: true,
             minimap_enabled: true,
             word_wrap: false,
             line_numbers: true,
+            format_on_save: false,
+            bracket_pair_colorization: true,
+            render_whitespace: "selection".into(),
             git_gutter: true,
             breadcrumbs_enabled: true,
             auto_save: false,
+            eol: "auto".into(),
+            encoding: "utf8".into(),
+            trim_trailing_whitespace: false,
+            insert_final_newline: false,
+            status_bar_visible: true,
+            compact_density: false,
+            icon_theme: "vs-seti".into(),
             terminal_font_size: 12.5,
+            auto_update_extensions: true,
         }
     }
 }
@@ -45,16 +80,33 @@ impl EditorPreferences {
         let d = Self::default();
         match key {
             "editor.fontSize" => (self.font_size - d.font_size).abs() > 0.01,
+            "editor.fontFamily" => self.font_family != d.font_family,
             "editor.tabSize" => self.tab_size != d.tab_size,
+            "editor.insertSpaces" => self.insert_spaces != d.insert_spaces,
             "editor.minimap.enabled" => self.minimap_enabled != d.minimap_enabled,
             "editor.wordWrap" => self.word_wrap != d.word_wrap,
             "editor.lineNumbers" => self.line_numbers != d.line_numbers,
+            "editor.formatOnSave" => self.format_on_save != d.format_on_save,
+            "editor.bracketPairColorization.enabled" => {
+                self.bracket_pair_colorization != d.bracket_pair_colorization
+            }
+            "editor.renderWhitespace" => self.render_whitespace != d.render_whitespace,
             "scm.diffDecorations" => self.git_gutter != d.git_gutter,
             "breadcrumbs.enabled" => self.breadcrumbs_enabled != d.breadcrumbs_enabled,
             "files.autoSave" => self.auto_save != d.auto_save,
+            "files.eol" => self.eol != d.eol,
+            "files.encoding" => self.encoding != d.encoding,
+            "files.trimTrailingWhitespace" => {
+                self.trim_trailing_whitespace != d.trim_trailing_whitespace
+            }
+            "files.insertFinalNewline" => self.insert_final_newline != d.insert_final_newline,
+            "workbench.statusBar.visible" => self.status_bar_visible != d.status_bar_visible,
+            "workbench.layoutDensity" => self.compact_density != d.compact_density,
+            "workbench.iconTheme" => self.icon_theme != d.icon_theme,
             "terminal.integrated.fontSize" => {
                 (self.terminal_font_size - d.terminal_font_size).abs() > 0.01
             }
+            "extensions.autoUpdate" => self.auto_update_extensions != d.auto_update_extensions,
             _ => false,
         }
     }
@@ -63,14 +115,31 @@ impl EditorPreferences {
         let d = Self::default();
         match key {
             "editor.fontSize" => self.font_size = d.font_size,
+            "editor.fontFamily" => self.font_family = d.font_family,
             "editor.tabSize" => self.tab_size = d.tab_size,
+            "editor.insertSpaces" => self.insert_spaces = d.insert_spaces,
             "editor.minimap.enabled" => self.minimap_enabled = d.minimap_enabled,
             "editor.wordWrap" => self.word_wrap = d.word_wrap,
             "editor.lineNumbers" => self.line_numbers = d.line_numbers,
+            "editor.formatOnSave" => self.format_on_save = d.format_on_save,
+            "editor.bracketPairColorization.enabled" => {
+                self.bracket_pair_colorization = d.bracket_pair_colorization
+            }
+            "editor.renderWhitespace" => self.render_whitespace = d.render_whitespace,
             "scm.diffDecorations" => self.git_gutter = d.git_gutter,
             "breadcrumbs.enabled" => self.breadcrumbs_enabled = d.breadcrumbs_enabled,
             "files.autoSave" => self.auto_save = d.auto_save,
+            "files.eol" => self.eol = d.eol,
+            "files.encoding" => self.encoding = d.encoding,
+            "files.trimTrailingWhitespace" => {
+                self.trim_trailing_whitespace = d.trim_trailing_whitespace
+            }
+            "files.insertFinalNewline" => self.insert_final_newline = d.insert_final_newline,
+            "workbench.statusBar.visible" => self.status_bar_visible = d.status_bar_visible,
+            "workbench.layoutDensity" => self.compact_density = d.compact_density,
+            "workbench.iconTheme" => self.icon_theme = d.icon_theme,
             "terminal.integrated.fontSize" => self.terminal_font_size = d.terminal_font_size,
+            "extensions.autoUpdate" => self.auto_update_extensions = d.auto_update_extensions,
             _ => {}
         }
     }
@@ -79,15 +148,28 @@ impl EditorPreferences {
     pub fn to_settings_json(&self, active_theme_id: &str) -> String {
         let obj = serde_json::json!({
             "workbench.colorTheme": active_theme_id,
+            "workbench.iconTheme": self.icon_theme,
+            "workbench.statusBar.visible": self.status_bar_visible,
+            "workbench.layoutDensity": if self.compact_density { "compact" } else { "default" },
             "editor.fontSize": self.font_size,
+            "editor.fontFamily": self.font_family,
             "editor.tabSize": self.tab_size,
+            "editor.insertSpaces": self.insert_spaces,
             "editor.minimap.enabled": self.minimap_enabled,
             "editor.wordWrap": if self.word_wrap { "on" } else { "off" },
             "editor.lineNumbers": if self.line_numbers { "on" } else { "off" },
+            "editor.formatOnSave": self.format_on_save,
+            "editor.bracketPairColorization.enabled": self.bracket_pair_colorization,
+            "editor.renderWhitespace": self.render_whitespace,
             "scm.diffDecorations": if self.git_gutter { "all" } else { "none" },
             "breadcrumbs.enabled": self.breadcrumbs_enabled,
             "files.autoSave": if self.auto_save { "afterDelay" } else { "off" },
+            "files.eol": self.eol,
+            "files.encoding": self.encoding,
+            "files.trimTrailingWhitespace": self.trim_trailing_whitespace,
+            "files.insertFinalNewline": self.insert_final_newline,
             "terminal.integrated.fontSize": self.terminal_font_size,
+            "extensions.autoUpdate": self.auto_update_extensions,
         });
         serde_json::to_string_pretty(&obj).unwrap_or_else(|_| "{}".into())
     }
@@ -102,8 +184,14 @@ impl EditorPreferences {
         if let Some(fs) = map.get("editor.fontSize").and_then(|x| x.as_f64()) {
             self.font_size = (fs as f32).clamp(10.0, 26.0);
         }
+        if let Some(ff) = map.get("editor.fontFamily").and_then(|x| x.as_str()) {
+            self.font_family = ff.to_string();
+        }
         if let Some(ts) = map.get("editor.tabSize").and_then(|x| x.as_u64()) {
             self.tab_size = (ts as u8).clamp(2, 8);
+        }
+        if let Some(is) = map.get("editor.insertSpaces").and_then(|x| x.as_bool()) {
+            self.insert_spaces = is;
         }
         if let Some(mm) = map.get("editor.minimap.enabled").and_then(|x| x.as_bool()) {
             self.minimap_enabled = mm;
@@ -114,6 +202,18 @@ impl EditorPreferences {
         if let Some(ln) = map.get("editor.lineNumbers") {
             self.line_numbers = ln.as_bool().unwrap_or_else(|| ln.as_str() != Some("off"));
         }
+        if let Some(fos) = map.get("editor.formatOnSave").and_then(|x| x.as_bool()) {
+            self.format_on_save = fos;
+        }
+        if let Some(bpc) = map
+            .get("editor.bracketPairColorization.enabled")
+            .and_then(|x| x.as_bool())
+        {
+            self.bracket_pair_colorization = bpc;
+        }
+        if let Some(rw) = map.get("editor.renderWhitespace").and_then(|x| x.as_str()) {
+            self.render_whitespace = rw.to_string();
+        }
         if let Some(gg) = map.get("scm.diffDecorations") {
             self.git_gutter = gg.as_bool().unwrap_or_else(|| gg.as_str() != Some("none"));
         }
@@ -123,11 +223,44 @@ impl EditorPreferences {
         if let Some(asv) = map.get("files.autoSave") {
             self.auto_save = asv.as_bool().unwrap_or_else(|| asv.as_str() != Some("off"));
         }
+        if let Some(eol) = map.get("files.eol").and_then(|x| x.as_str()) {
+            self.eol = eol.to_string();
+        }
+        if let Some(enc) = map.get("files.encoding").and_then(|x| x.as_str()) {
+            self.encoding = enc.to_string();
+        }
+        if let Some(tw) = map
+            .get("files.trimTrailingWhitespace")
+            .and_then(|x| x.as_bool())
+        {
+            self.trim_trailing_whitespace = tw;
+        }
+        if let Some(nl) = map
+            .get("files.insertFinalNewline")
+            .and_then(|x| x.as_bool())
+        {
+            self.insert_final_newline = nl;
+        }
+        if let Some(sbv) = map
+            .get("workbench.statusBar.visible")
+            .and_then(|x| x.as_bool())
+        {
+            self.status_bar_visible = sbv;
+        }
+        if let Some(den) = map.get("workbench.layoutDensity").and_then(|x| x.as_str()) {
+            self.compact_density = den.eq_ignore_ascii_case("compact");
+        }
+        if let Some(it) = map.get("workbench.iconTheme").and_then(|x| x.as_str()) {
+            self.icon_theme = it.to_string();
+        }
         if let Some(tfs) = map
             .get("terminal.integrated.fontSize")
             .and_then(|x| x.as_f64())
         {
             self.terminal_font_size = (tfs as f32).clamp(9.0, 22.0);
+        }
+        if let Some(au) = map.get("extensions.autoUpdate").and_then(|x| x.as_bool()) {
+            self.auto_update_extensions = au;
         }
         let new_theme = map
             .get("workbench.colorTheme")
@@ -150,16 +283,18 @@ pub enum SettingsCategory {
     CommonlyUsed,
     TextEditor,
     Workbench,
+    Files,
     Terminal,
     Features,
     Extensions,
 }
 
 impl SettingsCategory {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::CommonlyUsed,
         Self::TextEditor,
         Self::Workbench,
+        Self::Files,
         Self::Terminal,
         Self::Features,
         Self::Extensions,
@@ -170,11 +305,19 @@ impl SettingsCategory {
             Self::CommonlyUsed => "Commonly Used",
             Self::TextEditor => "Text Editor",
             Self::Workbench => "Workbench",
+            Self::Files => "Files",
             Self::Terminal => "Terminal",
             Self::Features => "Features",
             Self::Extensions => "Extensions",
         }
     }
+}
+
+/// Action returned from [`SettingsViewState::render_settings`] back to `OxideDesktopApp`.
+#[derive(Debug, Default)]
+pub struct SettingsRenderOutcome {
+    pub open_json_file: Option<PathBuf>,
+    pub changed: bool,
 }
 
 /// Interactive state for both Settings Editor 2 and Keyboard Shortcuts Editor.
@@ -338,6 +481,12 @@ pub const BUILTIN_KEYBINDINGS: &[KeybindingRow] = &[
         source: "Default",
     },
     KeybindingRow {
+        command_id: "preferences.settingsJson",
+        label: "Preferences: Open User Settings (JSON)",
+        keys: "",
+        source: "Default",
+    },
+    KeybindingRow {
         command_id: "edit.toggleComment",
         label: "Toggle Line Comment",
         keys: "Ctrl+/",
@@ -351,7 +500,7 @@ pub const BUILTIN_KEYBINDINGS: &[KeybindingRow] = &[
     },
 ];
 
-/// Matches a setting key/title/description against VS Code's search box (including `@modified`).
+/// Matches a setting key/title/description against VS Code's search box (including `@modified` & `@ext:`).
 pub fn setting_matches_query(
     key: &str,
     title: &str,
@@ -362,6 +511,10 @@ pub fn setting_matches_query(
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return true;
+    }
+    if q.starts_with("@ext:") {
+        let target = q.trim_start_matches("@ext:").trim();
+        return key.to_lowercase().contains(target) || title.to_lowercase().contains(target);
     }
     if q.contains("@modified") {
         if !is_modified {
@@ -395,16 +548,27 @@ pub fn filter_keybindings(query: &str) -> Vec<&'static KeybindingRow> {
 }
 
 impl SettingsViewState {
-    /// Renders VS Code's full Settings Editor 2 (`User | Workspace`, search bar, 185px TOC,
-    /// modified left stripe, Reset buttons, and live `Open Settings (JSON)` toggle).
+    /// Opens Settings filtered directly to an extension's settings (`@ext:<id>`).
+    pub fn filter_for_extension(&mut self, ext_id: &str) {
+        self.json_mode = false;
+        self.category = SettingsCategory::Extensions;
+        self.search_query = format!("@ext:{ext_id}");
+    }
+
+    /// Renders VS Code's full Settings Editor 2 (`User | Workspace`, `@modified` / `@ext:` search,
+    /// 185px TOC, persistent `settings.json` live sync, and dynamic `.rvx` extension settings).
     pub fn render_settings(
         &mut self,
         ui: &mut egui::Ui,
         prefs: &mut EditorPreferences,
+        store: &mut SettingsStore,
         workbench: &OxideWorkbench,
         palette: &ResolvedUiPalette,
-    ) {
-        let (active_theme_id, active_theme_label, all_themes) = workbench
+    ) -> SettingsRenderOutcome {
+        let mut outcome = SettingsRenderOutcome::default();
+        let before_prefs = prefs.clone();
+
+        let (mut active_theme_id, active_theme_label, all_themes) = workbench
             .themes
             .read()
             .map(|t| {
@@ -421,11 +585,37 @@ impl SettingsViewState {
                 )
             })
             .unwrap_or_default();
+        let initial_theme_id = active_theme_id.clone();
+
+        let mut all_icon_themes = vec![
+            (
+                "vs-seti".to_string(),
+                "Seti (Visual Studio Code)".to_string(),
+            ),
+            (
+                "vs-minimal".to_string(),
+                "Minimal (Visual Studio Code)".to_string(),
+            ),
+            ("none".to_string(), "None".to_string()),
+        ];
+        let installed_exts = workbench.ext_host.list_extensions();
+        for ext in &installed_exts {
+            for it in &ext.contributes.icon_themes {
+                let id = if it.id.is_empty() {
+                    it.label.clone()
+                } else {
+                    it.id.clone()
+                };
+                if !all_icon_themes.iter().any(|(tid, _)| tid == &id) {
+                    all_icon_themes.push((id, it.label.clone()));
+                }
+            }
+        }
 
         egui::Frame::new()
             .inner_margin(Margin::symmetric(24, 14))
             .show(ui, |ui| {
-                // Top Search Bar + Open Settings (JSON) button
+                // Top Search Bar + Open real settings.json file + Inline JSON toggle
                 ui.horizontal(|ui| {
                     egui::Frame::new()
                         .fill(palette.input_bg)
@@ -436,23 +626,37 @@ impl SettingsViewState {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.search_query)
                                     .frame(false)
-                                    .desired_width((ui.available_width() - 165.0).max(200.0))
+                                    .desired_width((ui.available_width() - 220.0).max(180.0))
                                     .hint_text(
-                                        "Search settings (try @modified, font, minimap, theme...)",
+                                        "Search settings (try @modified, @ext:, font, theme, icon...)",
                                     ),
                             );
                         });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                        if icon_button(
+                            ui,
+                            Codicon::GoToFile,
+                            24.0,
+                            14.0,
+                            "Open settings.json File in Editor",
+                            palette.editor_fg,
+                            palette.hover_bg,
+                        )
+                        .clicked()
+                        {
+                            outcome.open_json_file = Some(store.ensure_scope_file(self.scope));
+                        }
                         let toggle_lbl = if self.json_mode {
                             "Open Settings (UI)"
                         } else {
-                            "Open Settings (JSON)"
+                            "Edit JSON"
                         };
                         if ui.button(toggle_lbl).clicked() {
                             self.json_mode = !self.json_mode;
                             if self.json_mode {
-                                self.json_buffer = prefs.to_settings_json(&active_theme_id);
+                                self.json_buffer = store.format_scope_json(self.scope);
                                 self.json_status = None;
                             }
                         }
@@ -461,7 +665,7 @@ impl SettingsViewState {
 
                 ui.add_space(10.0);
 
-                // Scope Tabs (`User | Workspace`)
+                // Scope Tabs (`User | Workspace`) + Dedicated File Path indicator
                 ui.horizontal(|ui| {
                     for (scope, lbl) in [
                         (SettingsScope::User, "User"),
@@ -487,17 +691,34 @@ impl SettingsViewState {
                         }
                         if r.clicked() {
                             self.scope = scope;
+                            if self.json_mode {
+                                self.json_buffer = store.format_scope_json(scope);
+                            }
                         }
                         ui.add_space(12.0);
                     }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let active_path = match self.scope {
+                            SettingsScope::User => &store.user_path,
+                            SettingsScope::Workspace => &store.workspace_path,
+                        };
+                        ui.label(
+                            RichText::new(active_path.display().to_string())
+                                .monospace()
+                                .size(10.5)
+                                .color(palette.muted_fg),
+                        );
+                    });
                 });
                 ui.separator();
 
                 if self.json_mode {
                     ui.label(
-                        RichText::new("settings.json — Edit directly and click Apply JSON")
-                            .size(11.5)
-                            .color(palette.muted_fg),
+                        RichText::new(
+                            "Dedicated settings.json — Supports JSONC comments, workbench.colorCustomizations, and all extension settings",
+                        )
+                        .size(11.5)
+                        .color(palette.muted_fg),
                     );
                     ui.add_space(6.0);
                     ScrollArea::vertical()
@@ -509,24 +730,27 @@ impl SettingsViewState {
                                     .font(egui::TextStyle::Monospace)
                                     .code_editor()
                                     .desired_width(f32::INFINITY)
-                                    .desired_rows(16),
+                                    .desired_rows(18),
                             );
                         });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        let apply_btn = egui::Button::new(
-                            RichText::new("Apply JSON").color(Color32::WHITE),
-                        )
-                        .fill(palette.button_bg)
-                        .stroke(Stroke::NONE);
+                        let apply_btn =
+                            egui::Button::new(RichText::new("Save & Apply settings.json").color(Color32::WHITE))
+                                .fill(palette.button_bg)
+                                .stroke(Stroke::NONE);
                         if ui.add(apply_btn).clicked() {
-                            match prefs.apply_settings_json(&self.json_buffer) {
-                                Ok(new_theme) => {
-                                    if let Some(tid) = new_theme {
+                            match store.apply_scope_json(self.scope, &self.json_buffer, workbench) {
+                                Ok(()) => {
+                                    store.hydrate_preferences(prefs);
+                                    if let Some(tid) = store.configured_color_theme() {
                                         workbench.set_active_theme(&tid);
                                     }
-                                    self.json_status =
-                                        Some((true, "Applied settings.json live.".into()));
+                                    outcome.changed = true;
+                                    self.json_status = Some((
+                                        true,
+                                        "Saved to settings.json and applied live.".into(),
+                                    ));
                                 }
                                 Err(err) => {
                                     self.json_status = Some((false, err));
@@ -545,10 +769,10 @@ impl SettingsViewState {
                     return;
                 }
 
-                // Two-column Settings Editor 2 layout: 185px TOC on left + scrollable settings on right
+                // Two-column Settings Editor 2 layout: 195px TOC on left + scrollable settings on right
                 let avail_w = ui.available_width();
                 let show_toc = avail_w >= 580.0;
-                let toc_w = if show_toc { 185.0 } else { 0.0 };
+                let toc_w = if show_toc { 195.0 } else { 0.0 };
 
                 ui.horizontal_top(|ui| {
                     if show_toc {
@@ -572,6 +796,35 @@ impl SettingsViewState {
                                         self.search_query.clear();
                                     }
                                 }
+                                if !installed_exts.is_empty() {
+                                    ui.add_space(6.0);
+                                    for ext in &installed_exts {
+                                        let schemas = extract_extension_settings(ext);
+                                        if !schemas.is_empty() {
+                                            let tag = format!("@ext:{}", ext.manifest.extension_id);
+                                            let sel = self.search_query.eq_ignore_ascii_case(&tag);
+                                            if ui
+                                                .selectable_label(
+                                                    sel,
+                                                    RichText::new(format!(
+                                                        "   {}",
+                                                        ext.manifest.display_name
+                                                    ))
+                                                    .size(11.5)
+                                                    .color(if sel {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        palette.muted_fg
+                                                    }),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.category = SettingsCategory::Extensions;
+                                                self.search_query = tag;
+                                            }
+                                        }
+                                    }
+                                }
                             },
                         );
                         let sx = ui.cursor().min.x;
@@ -588,13 +841,17 @@ impl SettingsViewState {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             let searching = !self.search_query.trim().is_empty();
+                            let ext_filter = self.search_query.trim().to_lowercase().starts_with("@ext:");
                             let in_cat = |c: SettingsCategory| {
+                                if ext_filter {
+                                    return c == SettingsCategory::Extensions;
+                                }
                                 searching
                                     || self.category == SettingsCategory::CommonlyUsed
                                     || self.category == c
                             };
 
-                            // 1. Workbench: Color Theme
+                            // --- WORKBENCH SETTINGS ---
                             let theme_mod = active_theme_id != "oxide.dark-modern";
                             if in_cat(SettingsCategory::Workbench)
                                 && setting_matches_query(
@@ -605,14 +862,14 @@ impl SettingsViewState {
                                     theme_mod,
                                 )
                             {
-                                let mut reset_theme = false;
+                                let mut reset = false;
                                 render_setting_card(
                                     ui,
                                     "Workbench:",
                                     "Color Theme",
-                                    "Specifies the color theme used in the workbench (supports built-in Dark/Light Modern and converted .rvx themes).",
+                                    "Specifies the color theme used in the workbench (built-in Dark/Light Modern and converted .rvx themes).",
                                     theme_mod,
-                                    &mut reset_theme,
+                                    &mut reset,
                                     palette,
                                     |ui| {
                                         let mut chosen = active_theme_id.clone();
@@ -621,24 +878,128 @@ impl SettingsViewState {
                                             .selected_text(&active_theme_label)
                                             .show_ui(ui, |ui| {
                                                 for (id, label) in &all_themes {
+                                                    ui.selectable_value(&mut chosen, id.clone(), label);
+                                                }
+                                            });
+                                        if chosen != active_theme_id {
+                                            active_theme_id = chosen.clone();
+                                            workbench.set_active_theme(&chosen);
+                                        }
+                                    },
+                                );
+                                if reset {
+                                    active_theme_id = "oxide.dark-modern".into();
+                                    workbench.set_active_theme("oxide.dark-modern");
+                                }
+                            }
+
+                            let it_mod = prefs.is_modified("workbench.iconTheme");
+                            if in_cat(SettingsCategory::Workbench)
+                                && setting_matches_query(
+                                    "workbench.iconTheme",
+                                    "Workbench: Icon Theme",
+                                    "Specifies the file icon theme used in the workbench.",
+                                    &self.search_query,
+                                    it_mod,
+                                )
+                            {
+                                let mut reset = false;
+                                let cur_it_label = all_icon_themes
+                                    .iter()
+                                    .find(|(id, _)| id == &prefs.icon_theme)
+                                    .map(|(_, l)| l.clone())
+                                    .unwrap_or_else(|| prefs.icon_theme.clone());
+                                render_setting_card(
+                                    ui,
+                                    "Workbench:",
+                                    "Icon Theme",
+                                    "Specifies the file icon theme used in Explorer, Tabs, Search, and Quick Open (supports installed .rvx icon packs).",
+                                    it_mod,
+                                    &mut reset,
+                                    palette,
+                                    |ui| {
+                                        egui::ComboBox::from_id_salt("settings2_icon_theme_combo")
+                                            .width(260.0)
+                                            .selected_text(cur_it_label)
+                                            .show_ui(ui, |ui| {
+                                                for (id, label) in &all_icon_themes {
                                                     ui.selectable_value(
-                                                        &mut chosen,
+                                                        &mut prefs.icon_theme,
                                                         id.clone(),
                                                         label,
                                                     );
                                                 }
                                             });
-                                        if chosen != active_theme_id {
-                                            workbench.set_active_theme(&chosen);
-                                        }
                                     },
                                 );
-                                if reset_theme {
-                                    workbench.set_active_theme("oxide.dark-modern");
+                                if reset {
+                                    prefs.reset_key("workbench.iconTheme");
                                 }
                             }
 
-                            // 2. Editor: Font Size
+                            let sb_mod = prefs.is_modified("workbench.statusBar.visible");
+                            if in_cat(SettingsCategory::Workbench)
+                                && setting_matches_query(
+                                    "workbench.statusBar.visible",
+                                    "Workbench > Status Bar: Visible",
+                                    "Controls the visibility of the status bar at the bottom of the workbench.",
+                                    &self.search_query,
+                                    sb_mod,
+                                )
+                            {
+                                let mut reset = false;
+                                render_setting_card(
+                                    ui,
+                                    "Workbench > Status Bar:",
+                                    "Visible",
+                                    "Controls the visibility of the status bar at the bottom of the workbench.",
+                                    sb_mod,
+                                    &mut reset,
+                                    palette,
+                                    |ui| {
+                                        ui.checkbox(
+                                            &mut prefs.status_bar_visible,
+                                            "Show bottom status bar",
+                                        );
+                                    },
+                                );
+                                if reset {
+                                    prefs.reset_key("workbench.statusBar.visible");
+                                }
+                            }
+
+                            let bc_mod = prefs.is_modified("breadcrumbs.enabled");
+                            if in_cat(SettingsCategory::Workbench)
+                                && setting_matches_query(
+                                    "breadcrumbs.enabled",
+                                    "Breadcrumbs: Enabled",
+                                    "Enable/disable navigation breadcrumbs above the editor.",
+                                    &self.search_query,
+                                    bc_mod,
+                                )
+                            {
+                                let mut reset = false;
+                                render_setting_card(
+                                    ui,
+                                    "Breadcrumbs:",
+                                    "Enabled",
+                                    "Enable or disable file & symbol navigation breadcrumbs above the editor.",
+                                    bc_mod,
+                                    &mut reset,
+                                    palette,
+                                    |ui| {
+                                        ui.checkbox(
+                                            &mut prefs.breadcrumbs_enabled,
+                                            "Show navigation breadcrumbs",
+                                        );
+                                    },
+                                );
+                                if reset {
+                                    prefs.reset_key("breadcrumbs.enabled");
+                                }
+                            }
+
+                            // --- TEXT EDITOR SETTINGS ---
                             let fs_mod = prefs.is_modified("editor.fontSize");
                             if in_cat(SettingsCategory::TextEditor)
                                 && setting_matches_query(
@@ -670,7 +1031,37 @@ impl SettingsViewState {
                                 }
                             }
 
-                            // 3. Editor: Tab Size
+                            let ff_mod = prefs.is_modified("editor.fontFamily");
+                            if in_cat(SettingsCategory::TextEditor)
+                                && setting_matches_query(
+                                    "editor.fontFamily",
+                                    "Editor: Font Family",
+                                    "Controls the font family used in the code editor.",
+                                    &self.search_query,
+                                    ff_mod,
+                                )
+                            {
+                                let mut reset = false;
+                                render_setting_card(
+                                    ui,
+                                    "Editor:",
+                                    "Font Family",
+                                    "Controls the font family used in the code editor.",
+                                    ff_mod,
+                                    &mut reset,
+                                    palette,
+                                    |ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut prefs.font_family)
+                                                .desired_width(320.0),
+                                        );
+                                    },
+                                );
+                                if reset {
+                                    prefs.reset_key("editor.fontFamily");
+                                }
+                            }
+
                             let ts_mod = prefs.is_modified("editor.tabSize");
                             if in_cat(SettingsCategory::TextEditor)
                                 && setting_matches_query(
@@ -707,7 +1098,37 @@ impl SettingsViewState {
                                 }
                             }
 
-                            // 4. Editor: Minimap Enabled
+                            let is_mod = prefs.is_modified("editor.insertSpaces");
+                            if in_cat(SettingsCategory::TextEditor)
+                                && setting_matches_query(
+                                    "editor.insertSpaces",
+                                    "Editor: Insert Spaces",
+                                    "Insert spaces when pressing Tab.",
+                                    &self.search_query,
+                                    is_mod,
+                                )
+                            {
+                                let mut reset = false;
+                                render_setting_card(
+                                    ui,
+                                    "Editor:",
+                                    "Insert Spaces",
+                                    "Insert spaces when pressing Tab.",
+                                    is_mod,
+                                    &mut reset,
+                                    palette,
+                                    |ui| {
+                                        ui.checkbox(
+                                            &mut prefs.insert_spaces,
+                                            "Insert spaces when pressing Tab",
+                                        );
+                                    },
+                                );
+                                if reset {
+                                    prefs.reset_key("editor.insertSpaces");
+                                }
+                            }
+
                             let mm_mod = prefs.is_modified("editor.minimap.enabled");
                             if in_cat(SettingsCategory::TextEditor)
                                 && setting_matches_query(
@@ -739,7 +1160,6 @@ impl SettingsViewState {
                                 }
                             }
 
-                            // 5. Editor: Word Wrap
                             let ww_mod = prefs.is_modified("editor.wordWrap");
                             if in_cat(SettingsCategory::TextEditor)
                                 && setting_matches_query(
@@ -768,7 +1188,6 @@ impl SettingsViewState {
                                 }
                             }
 
-                            // 6. Editor: Line Numbers
                             let ln_mod = prefs.is_modified("editor.lineNumbers");
                             if in_cat(SettingsCategory::TextEditor)
                                 && setting_matches_query(
@@ -797,7 +1216,202 @@ impl SettingsViewState {
                                 }
                             }
 
-                            // 7. SCM: Diff Decorations (Git Gutter)
+                            let fos_mod = prefs.is_modified("editor.formatOnSave");
+                            if in_cat(SettingsCategory::TextEditor)
+                                && setting_matches_query(
+                                    "editor.formatOnSave",
+                                    "Editor: Format On Save",
+                                    "Format a file on save via active LSP or formatter extension.",
+                                    &self.search_query,
+                                    fos_mod,
+                                )
+                            {
+                                let mut reset = false;
+                                render_setting_card(
+                                    ui,
+                                    "Editor:",
+                                    "Format On Save",
+                                    "Format a file on save when an LSP or formatter extension (e.g. Prettier) is active.",
+                                    fos_mod,
+                                    &mut reset,
+                                    palette,
+                                    |ui| {
+                                        ui.checkbox(&mut prefs.format_on_save, "Format file on save");
+                                    },
+                                );
+                                if reset {
+                                    prefs.reset_key("editor.formatOnSave");
+                                }
+                            }
+
+                            let bpc_mod =
+                                prefs.is_modified("editor.bracketPairColorization.enabled");
+                            if in_cat(SettingsCategory::TextEditor)
+                                && setting_matches_query(
+                                    "editor.bracketPairColorization.enabled",
+                                    "Editor > Bracket Pair Colorization: Enabled",
+                                    "Controls whether bracket pair colorization is enabled.",
+                                    &self.search_query,
+                                    bpc_mod,
+                                )
+                            {
+                                let mut reset = false;
+                                render_setting_card(
+                                    ui,
+                                    "Editor > Bracket Pair Colorization:",
+                                    "Enabled",
+                                    "Controls whether bracket pair colorization is enabled.",
+                                    bpc_mod,
+                                    &mut reset,
+                                    palette,
+                                    |ui| {
+                                        ui.checkbox(
+                                            &mut prefs.bracket_pair_colorization,
+                                            "Colorize matching bracket pairs",
+                                        );
+                                    },
+                                );
+                                if reset {
+                                    prefs.reset_key("editor.bracketPairColorization.enabled");
+                                }
+                            }
+
+                            // --- FILES SETTINGS ---
+                            let as_mod = prefs.is_modified("files.autoSave");
+                            if in_cat(SettingsCategory::Files)
+                                && setting_matches_query(
+                                    "files.autoSave",
+                                    "Files: Auto Save",
+                                    "Automatically save dirty files when edited.",
+                                    &self.search_query,
+                                    as_mod,
+                                )
+                            {
+                                let mut reset = false;
+                                render_setting_card(
+                                    ui,
+                                    "Files:",
+                                    "Auto Save",
+                                    "Automatically write edits to disk when modifying open workspace files.",
+                                    as_mod,
+                                    &mut reset,
+                                    palette,
+                                    |ui| {
+                                        ui.checkbox(&mut prefs.auto_save, "Auto Save on edit");
+                                    },
+                                );
+                                if reset {
+                                    prefs.reset_key("files.autoSave");
+                                }
+                            }
+
+                            let eol_mod = prefs.is_modified("files.eol");
+                            if in_cat(SettingsCategory::Files)
+                                && setting_matches_query(
+                                    "files.eol",
+                                    "Files: Eol",
+                                    "The default end of line character.",
+                                    &self.search_query,
+                                    eol_mod,
+                                )
+                            {
+                                let mut reset = false;
+                                render_setting_card(
+                                    ui,
+                                    "Files:",
+                                    "Eol",
+                                    "The default end of line character (`auto`, `\\n`, or `\\r\\n`).",
+                                    eol_mod,
+                                    &mut reset,
+                                    palette,
+                                    |ui| {
+                                        egui::ComboBox::from_id_salt("settings2_eol_combo")
+                                            .width(160.0)
+                                            .selected_text(&prefs.eol)
+                                            .show_ui(ui, |ui| {
+                                                for opt in ["auto", "\n", "\r\n"] {
+                                                    let lbl = match opt {
+                                                        "\n" => "\\n (LF)",
+                                                        "\r\n" => "\\r\\n (CRLF)",
+                                                        _ => "auto",
+                                                    };
+                                                    ui.selectable_value(
+                                                        &mut prefs.eol,
+                                                        opt.to_string(),
+                                                        lbl,
+                                                    );
+                                                }
+                                            });
+                                    },
+                                );
+                                if reset {
+                                    prefs.reset_key("files.eol");
+                                }
+                            }
+
+                            let tw_mod = prefs.is_modified("files.trimTrailingWhitespace");
+                            if in_cat(SettingsCategory::Files)
+                                && setting_matches_query(
+                                    "files.trimTrailingWhitespace",
+                                    "Files: Trim Trailing Whitespace",
+                                    "When enabled, will trim trailing whitespace when saving a file.",
+                                    &self.search_query,
+                                    tw_mod,
+                                )
+                            {
+                                let mut reset = false;
+                                render_setting_card(
+                                    ui,
+                                    "Files:",
+                                    "Trim Trailing Whitespace",
+                                    "When enabled, trims trailing whitespace when saving a file.",
+                                    tw_mod,
+                                    &mut reset,
+                                    palette,
+                                    |ui| {
+                                        ui.checkbox(
+                                            &mut prefs.trim_trailing_whitespace,
+                                            "Trim trailing whitespace on save",
+                                        );
+                                    },
+                                );
+                                if reset {
+                                    prefs.reset_key("files.trimTrailingWhitespace");
+                                }
+                            }
+
+                            let nl_mod = prefs.is_modified("files.insertFinalNewline");
+                            if in_cat(SettingsCategory::Files)
+                                && setting_matches_query(
+                                    "files.insertFinalNewline",
+                                    "Files: Insert Final Newline",
+                                    "When enabled, insert a final newline at the end of the file when saving.",
+                                    &self.search_query,
+                                    nl_mod,
+                                )
+                            {
+                                let mut reset = false;
+                                render_setting_card(
+                                    ui,
+                                    "Files:",
+                                    "Insert Final Newline",
+                                    "When enabled, insert a final newline at the end of the file when saving.",
+                                    nl_mod,
+                                    &mut reset,
+                                    palette,
+                                    |ui| {
+                                        ui.checkbox(
+                                            &mut prefs.insert_final_newline,
+                                            "Insert final newline on save",
+                                        );
+                                    },
+                                );
+                                if reset {
+                                    prefs.reset_key("files.insertFinalNewline");
+                                }
+                            }
+
+                            // --- FEATURES & SCM ---
                             let gg_mod = prefs.is_modified("scm.diffDecorations");
                             if in_cat(SettingsCategory::Features)
                                 && setting_matches_query(
@@ -829,68 +1443,7 @@ impl SettingsViewState {
                                 }
                             }
 
-                            // 8. Breadcrumbs: Enabled
-                            let bc_mod = prefs.is_modified("breadcrumbs.enabled");
-                            if in_cat(SettingsCategory::Workbench)
-                                && setting_matches_query(
-                                    "breadcrumbs.enabled",
-                                    "Breadcrumbs: Enabled",
-                                    "Enable/disable navigation breadcrumbs above the editor.",
-                                    &self.search_query,
-                                    bc_mod,
-                                )
-                            {
-                                let mut reset = false;
-                                render_setting_card(
-                                    ui,
-                                    "Breadcrumbs:",
-                                    "Enabled",
-                                    "Enable or disable file & symbol navigation breadcrumbs above the editor.",
-                                    bc_mod,
-                                    &mut reset,
-                                    palette,
-                                    |ui| {
-                                        ui.checkbox(
-                                            &mut prefs.breadcrumbs_enabled,
-                                            "Show navigation breadcrumbs",
-                                        );
-                                    },
-                                );
-                                if reset {
-                                    prefs.reset_key("breadcrumbs.enabled");
-                                }
-                            }
-
-                            // 9. Files: Auto Save
-                            let as_mod = prefs.is_modified("files.autoSave");
-                            if in_cat(SettingsCategory::Features)
-                                && setting_matches_query(
-                                    "files.autoSave",
-                                    "Files: Auto Save",
-                                    "Automatically save dirty files when edited.",
-                                    &self.search_query,
-                                    as_mod,
-                                )
-                            {
-                                let mut reset = false;
-                                render_setting_card(
-                                    ui,
-                                    "Files:",
-                                    "Auto Save",
-                                    "Automatically write edits to disk when modifying open workspace files.",
-                                    as_mod,
-                                    &mut reset,
-                                    palette,
-                                    |ui| {
-                                        ui.checkbox(&mut prefs.auto_save, "Auto Save on edit");
-                                    },
-                                );
-                                if reset {
-                                    prefs.reset_key("files.autoSave");
-                                }
-                            }
-
-                            // 10. Terminal: Font Size
+                            // --- TERMINAL SETTINGS ---
                             let tfs_mod = prefs.is_modified("terminal.integrated.fontSize");
                             if in_cat(SettingsCategory::Terminal)
                                 && setting_matches_query(
@@ -925,34 +1478,182 @@ impl SettingsViewState {
                                 }
                             }
 
-                            // 11. Extensions summary (when Extensions category selected)
-                            if self.category == SettingsCategory::Extensions && !searching {
-                                let exts = workbench.ext_host.list_extensions();
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Installed .rvx Extensions ({})",
-                                        exts.len()
-                                    ))
-                                    .size(13.5)
-                                    .strong(),
+                            // --- EXTENSIONS SETTINGS (Global + Dynamic `.rvx` `contributes.configuration`) ---
+                            let au_mod = prefs.is_modified("extensions.autoUpdate");
+                            if in_cat(SettingsCategory::Extensions)
+                                && setting_matches_query(
+                                    "extensions.autoUpdate",
+                                    "Extensions: Auto Update",
+                                    "Automatically update installed .rvx extensions.",
+                                    &self.search_query,
+                                    au_mod,
+                                )
+                            {
+                                let mut reset = false;
+                                render_setting_card(
+                                    ui,
+                                    "Extensions:",
+                                    "Auto Update",
+                                    "Controls automatic updating of installed VS Code / Open VSX extensions.",
+                                    au_mod,
+                                    &mut reset,
+                                    palette,
+                                    |ui| {
+                                        ui.checkbox(
+                                            &mut prefs.auto_update_extensions,
+                                            "Automatically update extensions",
+                                        );
+                                    },
                                 );
-                                ui.add_space(6.0);
-                                for ext in exts {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} v{} ({:?})",
-                                            ext.manifest.extension_id,
-                                            ext.manifest.version,
-                                            ext.manifest.execution_tier
-                                        ))
-                                        .size(12.0)
-                                        .color(palette.muted_fg),
-                                    );
+                                if reset {
+                                    prefs.reset_key("extensions.autoUpdate");
+                                }
+                            }
+
+                            if in_cat(SettingsCategory::Extensions) {
+                                let mut pending_set: Vec<(String, Value)> = Vec::new();
+                                let mut pending_reset: Vec<String> = Vec::new();
+
+                                for ext in &installed_exts {
+                                    let schemas = extract_extension_settings(ext);
+                                    for s in schemas {
+                                        let current = store
+                                            .get_effective(&s.key)
+                                            .cloned()
+                                            .unwrap_or_else(|| s.default_value.clone());
+                                        let is_mod = store
+                                            .map_for_scope(self.scope)
+                                            .contains_key(&s.key);
+                                        let matches = if ext_filter {
+                                            let needle = self
+                                                .search_query
+                                                .trim()
+                                                .to_lowercase()
+                                                .trim_start_matches("@ext:")
+                                                .trim()
+                                                .to_string();
+                                            s.extension_id.to_lowercase().contains(&needle)
+                                                || s.key.to_lowercase().contains(&needle)
+                                        } else {
+                                            setting_matches_query(
+                                                &s.key,
+                                                &format!("{}: {}", s.extension_name, s.key),
+                                                &s.description,
+                                                &self.search_query,
+                                                is_mod,
+                                            )
+                                        };
+                                        if !matches {
+                                            continue;
+                                        }
+                                        let mut reset = false;
+                                        let prefix = format!("{}:", s.extension_name);
+                                        render_setting_card(
+                                            ui,
+                                            &prefix,
+                                            &s.key,
+                                            &s.description,
+                                            is_mod,
+                                            &mut reset,
+                                            palette,
+                                            |ui| match &s.kind {
+                                                ExtensionSettingKind::Boolean => {
+                                                    let mut b = current.as_bool().unwrap_or(false);
+                                                    if ui.checkbox(&mut b, "Enabled").changed() {
+                                                        pending_set
+                                                            .push((s.key.clone(), Value::Bool(b)));
+                                                    }
+                                                }
+                                                ExtensionSettingKind::Enum(opts) => {
+                                                    let mut cur_s = current
+                                                        .as_str()
+                                                        .map(ToString::to_string)
+                                                        .unwrap_or_else(|| current.to_string());
+                                                    let before = cur_s.clone();
+                                                    egui::ComboBox::from_id_salt(("ext_cfg", &s.key))
+                                                        .width(240.0)
+                                                        .selected_text(&cur_s)
+                                                        .show_ui(ui, |ui| {
+                                                            for opt in opts {
+                                                                ui.selectable_value(
+                                                                    &mut cur_s,
+                                                                    opt.clone(),
+                                                                    opt,
+                                                                );
+                                                            }
+                                                        });
+                                                    if cur_s != before {
+                                                        pending_set.push((
+                                                            s.key.clone(),
+                                                            Value::String(cur_s),
+                                                        ));
+                                                    }
+                                                }
+                                                ExtensionSettingKind::Number => {
+                                                    let mut num =
+                                                        current.as_f64().unwrap_or(0.0);
+                                                    if ui
+                                                        .add(egui::DragValue::new(&mut num).speed(1.0))
+                                                        .changed()
+                                                    {
+                                                        pending_set.push((
+                                                            s.key.clone(),
+                                                            serde_json::json!(num),
+                                                        ));
+                                                    }
+                                                }
+                                                ExtensionSettingKind::Text => {
+                                                    let mut txt = current
+                                                        .as_str()
+                                                        .map(ToString::to_string)
+                                                        .unwrap_or_else(|| {
+                                                            if current.is_null() {
+                                                                String::new()
+                                                            } else {
+                                                                current.to_string()
+                                                            }
+                                                        });
+                                                    if ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(&mut txt)
+                                                                .desired_width(300.0),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        pending_set.push((
+                                                            s.key.clone(),
+                                                            Value::String(txt),
+                                                        ));
+                                                    }
+                                                }
+                                            },
+                                        );
+                                        if reset {
+                                            pending_reset.push(s.key.clone());
+                                        }
+                                    }
+                                }
+
+                                for (k, v) in pending_set {
+                                    store.set_key(self.scope, k, v, workbench);
+                                    outcome.changed = true;
+                                }
+                                for k in pending_reset {
+                                    store.remove_key(self.scope, &k, workbench);
+                                    outcome.changed = true;
                                 }
                             }
                         });
                 });
             });
+
+        // Auto-persist to dedicated `settings.json` + sync `workbench.config` whenever any setting changes!
+        if *prefs != before_prefs || active_theme_id != initial_theme_id {
+            store.persist_preferences(self.scope, prefs, &active_theme_id, workbench);
+            outcome.changed = true;
+        }
+
+        outcome
     }
 
     /// Renders the VS Code Keyboard Shortcuts Editor (`keybindingsEditor.ts`), returning an
@@ -1014,28 +1715,32 @@ impl SettingsViewState {
                                                     .color(palette.editor_fg),
                                             ),
                                         );
-                                        // Keycap badges (`Ctrl` `+` `Shift` `+` `P`)
-                                        for (pi, part) in row.keys.split('+').enumerate() {
-                                            if pi > 0 {
-                                                ui.label(
-                                                    RichText::new("+")
-                                                        .size(10.5)
-                                                        .color(palette.muted_fg),
-                                                );
-                                            }
-                                            egui::Frame::new()
-                                                .fill(palette.card_bg)
-                                                .stroke(Stroke::new(1.0_f32, palette.input_border))
-                                                .corner_radius(CornerRadius::same(3))
-                                                .inner_margin(Margin::symmetric(5, 1))
-                                                .show(ui, |ui| {
+                                        if !row.keys.is_empty() {
+                                            for (pi, part) in row.keys.split('+').enumerate() {
+                                                if pi > 0 {
                                                     ui.label(
-                                                        RichText::new(part)
-                                                            .monospace()
+                                                        RichText::new("+")
                                                             .size(10.5)
-                                                            .color(palette.editor_fg),
+                                                            .color(palette.muted_fg),
                                                     );
-                                                });
+                                                }
+                                                egui::Frame::new()
+                                                    .fill(palette.card_bg)
+                                                    .stroke(Stroke::new(
+                                                        1.0_f32,
+                                                        palette.input_border,
+                                                    ))
+                                                    .corner_radius(CornerRadius::same(3))
+                                                    .inner_margin(Margin::symmetric(5, 1))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(part)
+                                                                .monospace()
+                                                                .size(10.5)
+                                                                .color(palette.editor_fg),
+                                                        );
+                                                    });
+                                            }
                                         }
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
@@ -1099,11 +1804,16 @@ fn render_setting_card(
                     });
                 }
             });
-            ui.label(
-                RichText::new(description)
-                    .size(11.5)
-                    .color(palette.muted_fg),
-            );
+            if !description.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(description)
+                            .size(11.5)
+                            .color(palette.muted_fg),
+                    )
+                    .wrap(),
+                );
+            }
             ui.add_space(4.0);
             control(ui);
         })
