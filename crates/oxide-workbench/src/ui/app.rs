@@ -6,7 +6,7 @@
 //! - 48px Vector Codicon Activity Bar (2px left active bar, Git/Debug/Ext badges, Account + Settings)
 //! - 245px Primary Sidebar (Explorer with 4 vector actions + pinned bottom Outline & Timeline,
 //!   Search, Source Control, Run & Debug, Live Open VSX Extensions Marketplace)
-//! - 340px Toggleable Secondary Sidebar (`AuxiliaryBarPart`: Oxide Assistant / MCP & Changes panel)
+//! - 340px Toggleable Secondary Sidebar (`AuxiliaryBarPart`: Antigravity, Claude Code & Extension Views)
 //! - Center-contained Bottom Panel (`Problems | Output | Debug Console | Terminal | Ports | Comments`
 //!   with right-side terminal instance switcher)
 //! - 35px Seamless Tab Bar (`Welcome` tab + open file tabs + `Settings` tab), Breadcrumbs,
@@ -26,7 +26,7 @@ use crate::ui::find_widget::FindReplaceWidget;
 use crate::ui::fonts::install_vscode_fonts;
 use crate::ui::icons::{
     activity_bar_icon_button, icon_button, inline_icon, inline_seti_file_icon, paint_code_minimap,
-    paint_codicon, window_control_button, Codicon,
+    paint_codicon, paint_seti_file_icon, window_control_button, Codicon,
 };
 use crate::ui::notifications_center::{convert_eol, detect_eol_label, NotificationCenterState};
 use crate::ui::quick_access::{
@@ -109,6 +109,8 @@ pub struct OxideDesktopApp {
     // Git SCM sidebar state
     git_status_cache: Option<GitRepoStatus>,
     git_commit_message: String,
+    git_staged_expanded: bool,
+    git_changes_expanded: bool,
 
     // Live Open VSX Extensions Marketplace
     marketplace: ExtensionsMarketplaceState,
@@ -183,6 +185,8 @@ impl OxideDesktopApp {
             search_view: SearchViewState::default(),
             git_status_cache: None,
             git_commit_message: String::new(),
+            git_staged_expanded: true,
+            git_changes_expanded: true,
             marketplace: ExtensionsMarketplaceState::default(),
             terminal_ids: Vec::new(),
             active_terminal_id: None,
@@ -2211,17 +2215,57 @@ impl OxideDesktopApp {
                     .color(palette.muted_fg),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
                 if icon_button(
                     ui,
                     Codicon::Refresh,
-                    20.0,
-                    12.0,
+                    22.0,
+                    14.0,
                     "Refresh Git Status",
                     palette.muted_fg,
                     palette.hover_bg,
                 )
                 .clicked()
                 {
+                    self.refresh_git_status();
+                }
+                if icon_button(
+                    ui,
+                    Codicon::Sync,
+                    22.0,
+                    14.0,
+                    "Fetch / Synchronize Changes",
+                    palette.muted_fg,
+                    palette.hover_bg,
+                )
+                .clicked()
+                {
+                    let wb = Arc::clone(&self.workbench);
+                    std::thread::spawn(move || {
+                        if let Ok(g) = wb.git.read() {
+                            if let Some(scm) = g.as_ref() {
+                                let _ = scm.fetch_all();
+                            }
+                        }
+                    });
+                    self.refresh_git_status();
+                }
+                if icon_button(
+                    ui,
+                    Codicon::Plus,
+                    22.0,
+                    14.0,
+                    "Stage All Changes",
+                    palette.muted_fg,
+                    palette.hover_bg,
+                )
+                .clicked()
+                {
+                    if let Ok(guard) = self.workbench.git.read() {
+                        if let Some(scm) = guard.as_ref() {
+                            let _ = scm.stage_all();
+                        }
+                    }
                     self.refresh_git_status();
                 }
             });
@@ -2237,124 +2281,249 @@ impl OxideDesktopApp {
             return;
         };
 
-        ui.horizontal(|ui| {
-            inline_icon(ui, Codicon::SourceControl, 13.0, palette.link_fg);
-            ui.label(
-                RichText::new(format!(
-                    "{} (ahead {} / behind {})",
-                    status.branch, status.ahead, status.behind
-                ))
-                .size(12.0)
-                .strong()
-                .color(palette.link_fg),
-            );
-        });
-        ui.add_space(4.0);
-
-        ui.add(
-            egui::TextEdit::multiline(&mut self.git_commit_message)
-                .desired_rows(2)
-                .desired_width(f32::INFINITY)
-                .hint_text("Message (commit to repository)"),
-        );
-        ui.add_space(4.0);
-
-        ui.horizontal(|ui| {
-            let commit_btn =
-                egui::Button::new(RichText::new("Commit").size(12.0).color(Color32::WHITE))
-                    .fill(palette.button_bg)
-                    .stroke(Stroke::NONE);
-            if ui
-                .add_sized(vec2(ui.available_width() - 78.0, 24.0), commit_btn)
+        // Clickable Branch Row -> opens real VS Code Checkout / Create Branch Popup!
+        let branch_clicked = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
+                inline_icon(ui, Codicon::GitBranch, 14.0, palette.link_fg);
+                let sync_txt = if status.ahead > 0 || status.behind > 0 {
+                    format!("{}  (↓{} ↑{})", status.branch, status.behind, status.ahead)
+                } else {
+                    status.branch.clone()
+                };
+                ui.selectable_label(
+                    false,
+                    RichText::new(sync_txt).size(12.0).color(palette.link_fg),
+                )
+                .on_hover_text("Click to Checkout or Create Branch...")
                 .clicked()
-                && !self.git_commit_message.trim().is_empty()
-            {
-                let res = self
-                    .workbench
-                    .git
-                    .read()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|scm| scm.commit(&self.git_commit_message)));
-                if let Some(Ok(_)) = res {
+            })
+            .inner;
+        if branch_clicked {
+            self.open_git_checkout_popup();
+        }
+        ui.add_space(5.0);
+
+        // Flat VS Code Commit Message Input (`#313131` fill, `#0078D4` focus border)
+        let commit_id = ui.make_persistent_id("oxide_scm_commit_input");
+        let commit_focused = ui.memory(|m| m.has_focus(commit_id));
+        let mut trigger_commit = false;
+        egui::Frame::new()
+            .fill(palette.input_bg)
+            .stroke(Stroke::new(
+                1.0_f32,
+                if commit_focused {
+                    palette.accent
+                } else {
+                    palette.input_border
+                },
+            ))
+            .corner_radius(CornerRadius::same(2))
+            .inner_margin(Margin::symmetric(6, 4))
+            .show(ui, |ui| {
+                let resp = ui.add(
+                    egui::TextEdit::multiline(&mut self.git_commit_message)
+                        .id(commit_id)
+                        .frame(false)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Message (Ctrl+Enter to commit)"),
+                );
+                if resp.has_focus()
+                    && ui.input(|i| i.modifiers.command && i.key_pressed(Key::Enter))
+                {
+                    trigger_commit = true;
+                }
+            });
+        ui.add_space(5.0);
+
+        // Full-width VS Code `#0078D4` Commit Button
+        let commit_btn =
+            egui::Button::new(RichText::new("Commit").size(12.5).color(Color32::WHITE))
+                .fill(palette.button_bg)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(2));
+        if ui
+            .add_sized(vec2(ui.available_width(), 26.0), commit_btn)
+            .clicked()
+        {
+            trigger_commit = true;
+        }
+        if trigger_commit && !self.git_commit_message.trim().is_empty() {
+            let res = self
+                .workbench
+                .git
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|scm| scm.commit(&self.git_commit_message)));
+            match res {
+                Some(Ok(_)) => {
                     self.git_commit_message.clear();
                     if let Ok(mut n) = self.workbench.notifications.write() {
                         n.info("Git commit created.");
                     }
                     self.refresh_git_status();
                 }
-            }
-            if ui
-                .add_sized(vec2(70.0, 24.0), egui::Button::new("Stage All"))
-                .clicked()
-            {
-                if let Ok(guard) = self.workbench.git.read() {
-                    if let Some(scm) = guard.as_ref() {
-                        let _ = scm.stage_all();
+                Some(Err(err)) => {
+                    if let Ok(mut n) = self.workbench.notifications.write() {
+                        n.error(format!("Git commit failed: {err}"));
                     }
                 }
-                self.refresh_git_status();
+                None => {}
             }
-        });
+        }
 
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(format!("CHANGES ({})", status.changes.len()))
-                .size(11.0)
-                .strong()
-                .color(palette.muted_fg),
-        );
+        ui.add_space(8.0);
+
+        let staged_items: Vec<_> = status
+            .changes
+            .iter()
+            .filter(|c| c.staged.is_some())
+            .cloned()
+            .collect();
+        let unstaged_items: Vec<_> = status
+            .changes
+            .iter()
+            .filter(|c| c.unstaged.is_some())
+            .cloned()
+            .collect();
 
         let mut stage_path: Option<String> = None;
         let mut unstage_path: Option<String> = None;
+        let mut discard_path: Option<String> = None;
         let mut open_rel: Option<String> = None;
         let mut diff_rel: Option<String> = None;
 
-        ScrollArea::vertical().show(ui, |ui| {
-            for change in &status.changes {
-                ui.horizontal(|ui| {
-                    let badge = change
-                        .staged
-                        .or(change.unstaged)
-                        .map(|s| s.badge())
-                        .unwrap_or(" ");
-                    let badge_color = match badge {
-                        "M" => Color32::from_rgb(0xE2, 0xC0, 0x8D),
-                        "A" | "?" | "U" => Color32::from_rgb(0x73, 0xC9, 0x91),
-                        "D" => Color32::from_rgb(0xC7, 0x4E, 0x39),
-                        _ => palette.link_fg,
-                    };
-                    if ui
-                        .selectable_label(false, RichText::new(&change.path).size(12.0))
-                        .on_hover_text("Click to open Diff against HEAD")
-                        .clicked()
-                    {
-                        diff_rel = Some(change.path.clone());
+        ScrollArea::vertical()
+            .id_salt("oxide_scm_changes_scroll")
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+
+                // --- Section 1: STAGED CHANGES ---
+                if !staged_items.is_empty() {
+                    let header_clicked = ui
+                        .horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                            let chev = if self.git_staged_expanded {
+                                Codicon::ChevronDown
+                            } else {
+                                Codicon::ChevronRight
+                            };
+                            inline_icon(ui, chev, 12.0, palette.muted_fg);
+                            let r = ui.selectable_label(
+                                false,
+                                RichText::new("STAGED CHANGES")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(palette.muted_fg),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                egui::Frame::new()
+                                    .fill(palette.badge_bg)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(5, 0))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(staged_items.len().to_string())
+                                                .size(10.0)
+                                                .color(palette.badge_fg),
+                                        );
+                                    });
+                            });
+                            r.clicked()
+                        })
+                        .inner;
+                    if header_clicked {
+                        self.git_staged_expanded = !self.git_staged_expanded;
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(badge).monospace().strong().color(badge_color));
-                        if ui
-                            .small_button("Edit")
-                            .on_hover_text("Open File in Editor")
-                            .clicked()
-                        {
-                            open_rel = Some(change.path.clone());
+                    if self.git_staged_expanded {
+                        for change in &staged_items {
+                            let badge = change.staged.map(|s| s.badge()).unwrap_or(" ");
+                            render_scm_change_row(
+                                ui,
+                                palette,
+                                &change.path,
+                                badge,
+                                true,
+                                &mut diff_rel,
+                                &mut open_rel,
+                                &mut stage_path,
+                                &mut unstage_path,
+                                &mut discard_path,
+                            );
                         }
-                        if change.staged.is_some() && ui.small_button("-").clicked() {
-                            unstage_path = Some(change.path.clone());
+                    }
+                    ui.add_space(6.0);
+                }
+
+                // --- Section 2: CHANGES ---
+                let ch_header_clicked = ui
+                    .horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                        let chev = if self.git_changes_expanded {
+                            Codicon::ChevronDown
+                        } else {
+                            Codicon::ChevronRight
+                        };
+                        inline_icon(ui, chev, 12.0, palette.muted_fg);
+                        let r = ui.selectable_label(
+                            false,
+                            RichText::new("CHANGES")
+                                .size(11.0)
+                                .strong()
+                                .color(palette.muted_fg),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            egui::Frame::new()
+                                .fill(palette.badge_bg)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(5, 0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(unstaged_items.len().to_string())
+                                            .size(10.0)
+                                            .color(palette.badge_fg),
+                                    );
+                                });
+                        });
+                        r.clicked()
+                    })
+                    .inner;
+                if ch_header_clicked {
+                    self.git_changes_expanded = !self.git_changes_expanded;
+                }
+                if self.git_changes_expanded {
+                    if unstaged_items.is_empty() && staged_items.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Working tree clean.")
+                                .size(12.0)
+                                .color(palette.muted_fg),
+                        );
+                    } else {
+                        for change in &unstaged_items {
+                            let badge = change.unstaged.map(|s| s.badge()).unwrap_or(" ");
+                            render_scm_change_row(
+                                ui,
+                                palette,
+                                &change.path,
+                                badge,
+                                false,
+                                &mut diff_rel,
+                                &mut open_rel,
+                                &mut stage_path,
+                                &mut unstage_path,
+                                &mut discard_path,
+                            );
                         }
-                        if change.unstaged.is_some() && ui.small_button("+").clicked() {
-                            stage_path = Some(change.path.clone());
-                        }
-                    });
-                });
-            }
-        });
+                    }
+                }
+            });
 
         if let Some(rel) = diff_rel {
             let full = status.root.join(rel);
             self.open_git_diff_for_file(&full);
         }
-
         if let Some(p) = stage_path {
             if let Ok(g) = self.workbench.git.read() {
                 if let Some(scm) = g.as_ref() {
@@ -2370,6 +2539,28 @@ impl OxideDesktopApp {
                 }
             }
             self.refresh_git_status();
+        }
+        if let Some(p) = discard_path {
+            let res = self
+                .workbench
+                .git
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|scm| scm.discard_file(&p)));
+            match res {
+                Some(Ok(())) => {
+                    if let Ok(mut n) = self.workbench.notifications.write() {
+                        n.info(format!("Discarded changes in {p}"));
+                    }
+                    self.refresh_git_status();
+                }
+                Some(Err(err)) => {
+                    if let Ok(mut n) = self.workbench.notifications.write() {
+                        n.error(format!("Discard failed: {err}"));
+                    }
+                }
+                None => {}
+            }
         }
         if let Some(rel) = open_rel {
             let full = status.root.join(rel);
@@ -2390,7 +2581,7 @@ impl OxideDesktopApp {
 
         let adapters = self.workbench.debug.list_adapter_types();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Adapter:").size(11.5));
+            ui.label(RichText::new("Adapter:").size(12.0).color(palette.muted_fg));
             egui::ComboBox::from_id_salt("oxide_dap_adapter_combo")
                 .selected_text(&self.debug_adapter_type)
                 .show_ui(ui, |ui| {
@@ -2400,19 +2591,41 @@ impl OxideDesktopApp {
                 });
         });
 
-        ui.add(
-            egui::TextEdit::singleline(&mut self.debug_program_input)
-                .hint_text("Program binary or script path...")
-                .desired_width(f32::INFINITY),
-        );
+        ui.add_space(4.0);
+        egui::Frame::new()
+            .fill(palette.input_bg)
+            .stroke(Stroke::new(1.0_f32, palette.input_border))
+            .corner_radius(CornerRadius::same(2))
+            .inner_margin(Margin::symmetric(6, 3))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.debug_program_input)
+                        .frame(false)
+                        .hint_text("Program binary or script path...")
+                        .desired_width(f32::INFINITY),
+                );
+            });
+        ui.add_space(5.0);
 
         let snap = self.workbench.debug.snapshot();
         ui.horizontal(|ui| {
-            let start_btn =
-                egui::Button::new(RichText::new("Start").size(11.5).color(Color32::WHITE))
-                    .fill(palette.button_bg)
-                    .stroke(Stroke::NONE);
-            if ui.add(start_btn).clicked() && !self.debug_program_input.trim().is_empty() {
+            ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+            let start_btn = egui::Button::new(
+                RichText::new("Run and Debug")
+                    .size(12.0)
+                    .color(Color32::WHITE),
+            )
+            .fill(palette.button_bg)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(2));
+            if ui
+                .add_sized(
+                    vec2((ui.available_width() - 96.0).max(90.0), 24.0),
+                    start_btn,
+                )
+                .clicked()
+                && !self.debug_program_input.trim().is_empty()
+            {
                 let wb = Arc::clone(&self.workbench);
                 let root = self.workspace_root();
                 let cfg = LaunchConfiguration {
@@ -2431,14 +2644,34 @@ impl OxideDesktopApp {
                     }
                 });
             }
-            if ui.button("Stop").clicked() {
+            if icon_button(
+                ui,
+                Codicon::DebugStop,
+                24.0,
+                14.0,
+                "Stop Debugging",
+                Color32::from_rgb(0xF1, 0x4C, 0x4C),
+                palette.hover_bg,
+            )
+            .clicked()
+            {
                 let wb = Arc::clone(&self.workbench);
                 self.rt_handle.spawn(async move {
                     wb.debug.stop_active_session().await;
                 });
             }
             if let DebugSessionStatus::Stopped { thread_id, .. } = snap.status {
-                if ui.small_button("Cont").clicked() {
+                if icon_button(
+                    ui,
+                    Codicon::DebugContinue,
+                    24.0,
+                    14.0,
+                    "Continue (F5)",
+                    Color32::from_rgb(0x73, 0xC9, 0x91),
+                    palette.hover_bg,
+                )
+                .clicked()
+                {
                     let wb = Arc::clone(&self.workbench);
                     self.rt_handle.spawn(async move {
                         if let Some(c) = wb.debug.active_client().await {
@@ -2446,7 +2679,17 @@ impl OxideDesktopApp {
                         }
                     });
                 }
-                if ui.small_button("Over").clicked() {
+                if icon_button(
+                    ui,
+                    Codicon::DebugStepOver,
+                    24.0,
+                    14.0,
+                    "Step Over (F10)",
+                    palette.link_fg,
+                    palette.hover_bg,
+                )
+                .clicked()
+                {
                     let wb = Arc::clone(&self.workbench);
                     self.rt_handle.spawn(async move {
                         if let Some(c) = wb.debug.active_client().await {
@@ -2457,35 +2700,48 @@ impl OxideDesktopApp {
             }
         });
 
+        ui.add_space(4.0);
         ui.label(
             RichText::new(format!("Status: {:?}", snap.status))
-                .size(11.0)
+                .size(11.5)
                 .color(palette.link_fg),
         );
         ui.separator();
 
-        ui.label(
-            RichText::new("BREAKPOINTS")
-                .size(11.0)
-                .strong()
-                .color(palette.muted_fg),
-        );
         ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.debug_bp_line_input)
-                    .desired_width(48.0)
-                    .hint_text("Line"),
+            ui.label(
+                RichText::new("BREAKPOINTS")
+                    .size(11.0)
+                    .strong()
+                    .color(palette.muted_fg),
             );
-            if ui.small_button("+ Add on Active File").clicked() {
-                if let (Some(uri), Ok(line)) = (
-                    self.active_editor_uri.clone(),
-                    self.debug_bp_line_input.trim().parse::<u32>(),
-                ) {
-                    if line > 0 {
-                        self.workbench.debug.add_breakpoint(uri, line, None);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_button(
+                    ui,
+                    Codicon::Plus,
+                    20.0,
+                    13.0,
+                    "Add Breakpoint at Line in Active File",
+                    palette.muted_fg,
+                    palette.hover_bg,
+                )
+                .clicked()
+                {
+                    if let (Some(uri), Ok(line)) = (
+                        self.active_editor_uri.clone(),
+                        self.debug_bp_line_input.trim().parse::<u32>(),
+                    ) {
+                        if line > 0 {
+                            self.workbench.debug.add_breakpoint(uri, line, None);
+                        }
                     }
                 }
-            }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.debug_bp_line_input)
+                        .desired_width(44.0)
+                        .hint_text("Line"),
+                );
+            });
         });
 
         let bps = self.workbench.debug.list_breakpoints();
@@ -2493,18 +2749,24 @@ impl OxideDesktopApp {
         let mut remove_bp: Option<String> = None;
         for bp in bps {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
                 let mut en = bp.enabled;
                 if ui.checkbox(&mut en, "").changed() {
                     toggle_bp = Some(bp.id.clone());
                 }
                 let fname = bp.uri.path().rsplit('/').next().unwrap_or("file");
-                ui.label(RichText::new(format!("{fname}:{}", bp.line)).size(11.5));
+                inline_seti_file_icon(ui, fname, 14.0);
+                ui.label(
+                    RichText::new(format!("{fname}:{}", bp.line))
+                        .size(12.0)
+                        .color(palette.editor_fg),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if icon_button(
                         ui,
                         Codicon::CloseX,
                         18.0,
-                        10.0,
+                        12.0,
                         "Remove Breakpoint",
                         palette.muted_fg,
                         palette.hover_bg,
@@ -2627,25 +2889,37 @@ impl OxideDesktopApp {
                             palette.hover_bg,
                         );
                         if active_panel == PanelTab::Terminal {
-                            if ui
-                                .small_button("Kill")
-                                .on_hover_text("Kill Active Terminal")
-                                .clicked()
+                            if icon_button(
+                                ui,
+                                Codicon::Trash,
+                                22.0,
+                                14.0,
+                                "Kill Active Terminal",
+                                palette.muted_fg,
+                                palette.hover_bg,
+                            )
+                            .clicked()
                             {
                                 self.kill_active_terminal();
                             }
-                            if ui
-                                .small_button("Clear")
-                                .on_hover_text("Clear Active Terminal")
-                                .clicked()
+                            if icon_button(
+                                ui,
+                                Codicon::ClearAll,
+                                22.0,
+                                14.0,
+                                "Clear Active Terminal",
+                                palette.muted_fg,
+                                palette.hover_bg,
+                            )
+                            .clicked()
                             {
                                 self.clear_active_terminal();
                             }
                             if icon_button(
                                 ui,
                                 Codicon::Plus,
-                                20.0,
-                                12.0,
+                                22.0,
+                                14.0,
                                 "New Terminal",
                                 palette.muted_fg,
                                 palette.hover_bg,
@@ -2800,7 +3074,17 @@ impl OxideDesktopApp {
                                             ui.selectable_value(&mut chosen, name.clone(), name);
                                         }
                                     });
-                                if ui.small_button("Clear").clicked() {
+                                if icon_button(
+                                    ui,
+                                    Codicon::ClearAll,
+                                    22.0,
+                                    14.0,
+                                    "Clear Output Channel",
+                                    palette.muted_fg,
+                                    palette.hover_bg,
+                                )
+                                .clicked()
+                                {
                                     if let Ok(mut o) = self.workbench.output_channels.write() {
                                         o.clear(&chosen);
                                     }
@@ -3326,7 +3610,9 @@ impl OxideDesktopApp {
                                     "open" => self.open_file_quick_open(),
                                     "explorer" => self.switch_activity(ActivityView::Explorer),
                                     "git" => self.switch_activity(ActivityView::SourceControl),
-                                    "remote" => self.open_command_palette(),
+                                    "remote" => {
+                                        self.status_pick.open(StatusQuickPick::RemoteWindow)
+                                    }
                                     _ => {}
                                 }
                             }
@@ -3355,6 +3641,8 @@ impl OxideDesktopApp {
 
                             let clicked = cols[0]
                                 .horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                                    inline_seti_file_icon(ui, &name, 16.0);
                                     let r = ui.selectable_label(
                                         false,
                                         RichText::new(&name).size(12.5).color(palette.link_fg),
@@ -4932,11 +5220,22 @@ impl OxideDesktopApp {
             .default_width(600.0)
             .min_width(600.0)
             .show(ctx, |ui| {
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.quick_access_query)
-                        .hint_text("Search files by name (type > commands, : line, @ symbol, # workspace, ? help)")
-                        .desired_width(f32::INFINITY),
-                );
+                let input_id = ui.make_persistent_id("oxide_quick_access_input");
+                let resp = egui::Frame::new()
+                    .fill(palette.input_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.accent))
+                    .corner_radius(CornerRadius::same(2))
+                    .inner_margin(Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.quick_access_query)
+                                .id(input_id)
+                                .frame(false)
+                                .hint_text("Search files by name (type > commands, : line, @ symbol, # workspace, ? help)")
+                                .desired_width(f32::INFINITY),
+                        )
+                    })
+                    .inner;
                 if self.quick_access_focus {
                     resp.request_focus();
                     self.quick_access_focus = false;
@@ -4989,8 +5288,37 @@ impl OxideDesktopApp {
                                     palette.hover_bg,
                                 );
                             }
+                            let icon_center = pos2(rect.min.x + 14.0, rect.center().y);
+                            if item.id.starts_with("file:") {
+                                paint_seti_file_icon(ui.painter(), icon_center, &item.label, 17.0);
+                            } else {
+                                let icon = if item.label.starts_with("[fn]") {
+                                    Codicon::SymbolMethod
+                                } else if item.label.starts_with("[struct]") {
+                                    Codicon::SymbolStruct
+                                } else if item.label.starts_with("[enum]") {
+                                    Codicon::SymbolEnum
+                                } else if item.label.starts_with("[trait]") {
+                                    Codicon::SymbolInterface
+                                } else if item.id.starts_with("gotoline:") {
+                                    Codicon::GoToFile
+                                } else {
+                                    Codicon::ChevronRight
+                                };
+                                let icol = if is_sel {
+                                    Color32::WHITE
+                                } else {
+                                    palette.muted_fg
+                                };
+                                paint_codicon(
+                                    ui.painter(),
+                                    Rect::from_center_size(icon_center, vec2(14.0, 14.0)),
+                                    icon,
+                                    icol,
+                                );
+                            }
                             ui.painter().text(
-                                pos2(rect.min.x + 8.0, rect.center().y),
+                                pos2(rect.min.x + 28.0, rect.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 &item.label,
                                 FontId::proportional(12.5),
@@ -5029,6 +5357,188 @@ impl OxideDesktopApp {
     fn render_notifications(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
         self.notifications_center
             .render(ctx, &self.workbench, palette);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_scm_change_row(
+    ui: &mut egui::Ui,
+    palette: &ResolvedUiPalette,
+    rel_path: &str,
+    badge: &str,
+    is_staged: bool,
+    diff_rel: &mut Option<String>,
+    open_rel: &mut Option<String>,
+    stage_path: &mut Option<String>,
+    unstage_path: &mut Option<String>,
+    discard_path: &mut Option<String>,
+) {
+    let badge_color = match badge {
+        "M" => Color32::from_rgb(0xE2, 0xC0, 0x8D),
+        "A" | "?" | "U" => Color32::from_rgb(0x73, 0xC9, 0x91),
+        "D" => Color32::from_rgb(0xC7, 0x4E, 0x39),
+        _ => palette.link_fg,
+    };
+
+    let (file_name, folder_hint) = match rel_path.rsplit_once('/') {
+        Some((dir, name)) => (name, Some(dir)),
+        None => (rel_path, None),
+    };
+
+    let row_w = ui.available_width();
+    let (row_rect, row_resp) = ui.allocate_exact_size(vec2(row_w, 22.0), Sense::click());
+    let hovered = row_resp.hovered()
+        || ui
+            .ctx()
+            .pointer_hover_pos()
+            .is_some_and(|p| row_rect.contains(p));
+    if hovered {
+        ui.painter()
+            .rect_filled(row_rect, CornerRadius::same(3), palette.hover_bg);
+    }
+
+    // Seti File Icon on left
+    paint_seti_file_icon(
+        ui.painter(),
+        pos2(row_rect.min.x + 12.0, row_rect.center().y),
+        file_name,
+        16.0,
+    );
+
+    // Status letter on far right
+    ui.painter().text(
+        pos2(row_rect.max.x - 10.0, row_rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        badge,
+        FontId::monospace(11.0),
+        badge_color,
+    );
+
+    // Hover action Codicons right next to the badge (Open File, Discard, Stage / Unstage)
+    let actions_w = if hovered { 64.0 } else { 20.0 };
+    if hovered {
+        let mut x = row_rect.max.x - 22.0;
+        let cy = row_rect.center().y;
+
+        // Stage (+) or Unstage (CloseX)
+        let stage_r = Rect::from_center_size(pos2(x - 8.0, cy), vec2(18.0, 18.0));
+        let stage_resp = ui.interact(
+            stage_r,
+            ui.id().with(("scm_stage", is_staged, rel_path)),
+            Sense::click(),
+        );
+        if stage_resp.hovered() {
+            ui.painter()
+                .rect_filled(stage_r, CornerRadius::same(3), palette.selection_bg);
+        }
+        paint_codicon(
+            ui.painter(),
+            Rect::from_center_size(stage_r.center(), vec2(13.0, 13.0)),
+            if is_staged {
+                Codicon::CloseX
+            } else {
+                Codicon::Plus
+            },
+            palette.editor_fg,
+        );
+        let stage_tip = if is_staged {
+            "Unstage Changes"
+        } else {
+            "Stage Changes"
+        };
+        if stage_resp.on_hover_text(stage_tip).clicked() {
+            if is_staged {
+                *unstage_path = Some(rel_path.to_string());
+            } else {
+                *stage_path = Some(rel_path.to_string());
+            }
+        }
+        x -= 19.0;
+
+        // Discard Changes (only for unstaged tracked changes)
+        if !is_staged && badge != "?" && badge != "U" {
+            let disc_r = Rect::from_center_size(pos2(x - 8.0, cy), vec2(18.0, 18.0));
+            let disc_resp = ui.interact(
+                disc_r,
+                ui.id().with(("scm_discard", rel_path)),
+                Sense::click(),
+            );
+            if disc_resp.hovered() {
+                ui.painter()
+                    .rect_filled(disc_r, CornerRadius::same(3), palette.selection_bg);
+            }
+            paint_codicon(
+                ui.painter(),
+                Rect::from_center_size(disc_r.center(), vec2(13.0, 13.0)),
+                Codicon::Discard,
+                palette.editor_fg,
+            );
+            if disc_resp.on_hover_text("Discard Changes").clicked() {
+                *discard_path = Some(rel_path.to_string());
+            }
+            x -= 19.0;
+        }
+
+        // Open File
+        let open_r = Rect::from_center_size(pos2(x - 8.0, cy), vec2(18.0, 18.0));
+        let open_resp = ui.interact(
+            open_r,
+            ui.id().with(("scm_open", is_staged, rel_path)),
+            Sense::click(),
+        );
+        if open_resp.hovered() {
+            ui.painter()
+                .rect_filled(open_r, CornerRadius::same(3), palette.selection_bg);
+        }
+        paint_codicon(
+            ui.painter(),
+            Rect::from_center_size(open_r.center(), vec2(13.0, 13.0)),
+            Codicon::GoToFile,
+            palette.editor_fg,
+        );
+        if open_resp.on_hover_text("Open File").clicked() {
+            *open_rel = Some(rel_path.to_string());
+        }
+    }
+
+    // Clipped filename + muted folder hint
+    let text_clip = Rect::from_min_max(
+        pos2(row_rect.min.x + 24.0, row_rect.min.y),
+        pos2(
+            (row_rect.max.x - actions_w).max(row_rect.min.x + 40.0),
+            row_rect.max.y,
+        ),
+    );
+    let clipped = ui.painter().with_clip_rect(text_clip);
+    let name_galley = clipped.layout_no_wrap(
+        file_name.to_string(),
+        FontId::proportional(12.5),
+        badge_color,
+    );
+    let name_w = name_galley.size().x;
+    clipped.galley(
+        pos2(
+            text_clip.min.x,
+            row_rect.center().y - name_galley.size().y * 0.5,
+        ),
+        name_galley,
+        badge_color,
+    );
+    if let Some(dir) = folder_hint {
+        clipped.text(
+            pos2(text_clip.min.x + name_w + 6.0, row_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            dir,
+            FontId::proportional(11.0),
+            palette.muted_fg,
+        );
+    }
+
+    if row_resp
+        .on_hover_text(format!("{rel_path} — Click to open Diff against HEAD"))
+        .clicked()
+    {
+        *diff_rel = Some(rel_path.to_string());
     }
 }
 
