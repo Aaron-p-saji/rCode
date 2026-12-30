@@ -253,7 +253,8 @@ impl ResolvedUiPalette {
         }
     }
 
-    /// Configures `egui` with crisp flat VS Code Dark Modern styling (zero default bulky borders).
+    /// Configures `egui` with crisp flat VS Code Dark Modern styling (`Segoe UI` 13px metrics,
+    /// flat `#1F1F1F` popups, floating thin scrollbars, `#0078D4` focus outlines).
     pub fn apply_to_egui(&self, ctx: &egui::Context) {
         let mut visuals = if self.is_light {
             Visuals::light()
@@ -261,18 +262,26 @@ impl ResolvedUiPalette {
             Visuals::dark()
         };
         visuals.panel_fill = self.editor_bg;
-        visuals.window_fill = self.sidebar_bg;
+        visuals.window_fill = self.widget_bg;
         visuals.window_stroke = Stroke::new(1.0_f32, self.input_border);
-        visuals.window_corner_radius = CornerRadius::same(6);
+        visuals.window_corner_radius = CornerRadius::same(5);
+        visuals.menu_corner_radius = CornerRadius::same(5);
+        visuals.popup_shadow = egui::Shadow {
+            offset: [0, 4],
+            blur: 14,
+            spread: 0,
+            color: Color32::from_black_alpha(120),
+        };
         visuals.extreme_bg_color = self.input_bg;
         visuals.faint_bg_color = self.sidebar_bg;
         visuals.override_text_color = Some(self.editor_fg);
-        visuals.selection.bg_fill = self.accent.gamma_multiply(0.35);
+        visuals.selection.bg_fill = self.accent.gamma_multiply(0.38);
         visuals.selection.stroke = Stroke::new(1.0_f32, self.accent);
 
         visuals.widgets.noninteractive.bg_fill = Color32::TRANSPARENT;
+        visuals.widgets.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, self.border);
-        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(3);
+        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(2);
 
         visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
         visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
@@ -286,15 +295,42 @@ impl ResolvedUiPalette {
 
         visuals.widgets.active.bg_fill = self.selection_bg;
         visuals.widgets.active.weak_bg_fill = self.selection_bg;
-        visuals.widgets.active.bg_stroke = Stroke::NONE;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, self.accent);
         visuals.widgets.active.corner_radius = CornerRadius::same(3);
+
+        visuals.widgets.open.bg_fill = self.hover_bg;
+        visuals.widgets.open.weak_bg_fill = self.hover_bg;
+        visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, self.accent);
+        visuals.widgets.open.corner_radius = CornerRadius::same(3);
 
         ctx.set_visuals(visuals);
 
         let mut style = (*ctx.style()).clone();
-        style.spacing.item_spacing = egui::vec2(6.0, 3.0);
-        style.spacing.button_padding = egui::vec2(6.0, 3.0);
-        style.spacing.scroll.bar_width = 7.0;
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, FontId::proportional(13.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, FontId::proportional(12.5));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, FontId::proportional(11.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Monospace, FontId::monospace(13.0));
+        style.spacing.item_spacing = egui::vec2(5.0, 2.0);
+        style.spacing.button_padding = egui::vec2(6.0, 2.5);
+        style.spacing.menu_margin = egui::Margin::symmetric(5, 5);
+        style.spacing.scroll = egui::style::ScrollStyle {
+            floating: true,
+            bar_width: 8.0,
+            handle_min_length: 24.0,
+            bar_inner_margin: 2.0,
+            bar_outer_margin: 2.0,
+            floating_width: 5.0,
+            floating_allocated_width: 0.0,
+            ..style.spacing.scroll
+        };
         ctx.set_style(style);
     }
 }
