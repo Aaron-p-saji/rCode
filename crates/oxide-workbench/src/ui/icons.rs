@@ -398,7 +398,7 @@ pub fn window_control_button(
     resp
 }
 
-/// Authentic 48x48 VS Code Activity Bar button with 24px official Codicon, 2px left active bar & badge.
+/// Authentic 48x48 (or 38x38 compact) VS Code Activity Bar button with official Codicon, 2px left active bar & badge.
 pub fn activity_bar_icon_button(
     ui: &mut Ui,
     icon: Codicon,
@@ -407,7 +407,9 @@ pub fn activity_bar_icon_button(
     badge_count: usize,
     palette: &ResolvedUiPalette,
 ) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
+    let sz = ui.available_width().clamp(36.0, 48.0);
+    let glyph_sz = (sz * 0.5).clamp(18.0, 24.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(sz, sz), Sense::click());
     let painter = ui.painter();
 
     if selected {
@@ -421,7 +423,7 @@ pub fn activity_bar_icon_button(
         palette.activity_bar_inactive_fg
     };
 
-    let glyph_rect = Rect::from_center_size(rect.center(), vec2(24.0, 24.0));
+    let glyph_rect = Rect::from_center_size(rect.center(), vec2(glyph_sz, glyph_sz));
     paint_codicon(painter, glyph_rect, icon, fg);
 
     if badge_count > 0 {
