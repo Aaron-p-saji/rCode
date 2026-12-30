@@ -234,6 +234,33 @@ impl ExtensionHostSupervisor {
             .unwrap_or_default()
     }
 
+    /// Unregisters an installed extension from the Extension Host Supervisor (live uninstall).
+    pub fn unregister_extension(&self, extension_id: &str) -> bool {
+        let removed = self
+            .extensions
+            .write()
+            .map(|mut m| {
+                if m.remove(extension_id).is_some() {
+                    true
+                } else {
+                    let key = m
+                        .keys()
+                        .find(|k| k.eq_ignore_ascii_case(extension_id))
+                        .cloned();
+                    key.is_some_and(|k| m.remove(&k).is_some())
+                }
+            })
+            .unwrap_or(false);
+        if removed {
+            if let Ok(mut idx) = self.activation_index.write() {
+                for ids in idx.values_mut() {
+                    ids.retain(|id| !id.eq_ignore_ascii_case(extension_id));
+                }
+            }
+        }
+        removed
+    }
+
     fn backend_for_tier(&self, tier: ExecutionTier) -> Arc<dyn ExtensionRuntimeBackend> {
         match tier {
             ExecutionTier::Tier0Declarative => Arc::clone(&self.tier0),

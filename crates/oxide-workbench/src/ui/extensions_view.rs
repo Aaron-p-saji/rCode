@@ -1,24 +1,29 @@
-//! Live Open VSX Extensions Marketplace Sidebar & Audit Inspector (`T082` / ADR-0018).
+//! Live Open VSX Extensions Marketplace Sidebar with Real Extension Icon Images & Detail Tab Integration
+//! modeled on `microsoft/vscode/src/vs/workbench/contrib/extensions/browser/extensionsList.ts`.
 //!
 //! Provides authentic VS Code Extensions Marketplace UX:
-//! - Live asynchronous Open VSX search + one-click category discovery chips
-//! - Rich extension cards with monogram avatar, download count, version & description
+//! - 300ms debounced Open VSX search (ZERO "Find" button!) + slim `#0078D4` animated progress bar
+//! - Asynchronous PNG/JPEG extension icon decoding (`image` crate -> `egui::TextureHandle` cache)
+//!   loading both local `.rvx` payload icons (`package.json` `"icon"`) and Open VSX `files.icon` URLs
+//! - Click any Installed or Marketplace row to open the full `Extension: <Name> ×` README/Details tab
 //! - Concurrent 1-click **Install** (`.vsix` -> `.rvx` conversion + live Workbench mount)
-//! - Collapsible **INSTALLED** section with Tier badges, **Activate**, **Apply Theme**,
-//!   and a full `.rvx` Capability & Security Audit modal.
+//! - Clean 68px/72px clipped rows matching `extensionsList.ts` & `extension.css` (never widens sidebar!)
 
+use crate::ui::extension_detail::local_extension_icon_path;
 use crate::ui::icons::{icon_button, paint_codicon, Codicon};
+use crate::ui::settings_store::SettingsStore;
 use crate::ui::theme_bridge::ResolvedUiPalette;
 use crate::OxideWorkbench;
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Rect, RichText,
-    ScrollArea, Sense, Stroke, Ui,
+    pos2, vec2, Align, Align2, Color32, ColorImage, CornerRadius, FontId, Key, Layout, Margin,
+    Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Ui,
 };
 use oxide_ext_converter::{
     ConvertedExtension, ExecutionTier, ExtensionHandler, PullRequest, RegistrySearchItem,
 };
 use oxide_ext_host::{ExtensionState, LoadedExtension};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -34,7 +39,23 @@ enum InstallOutcome {
     Failed(String, String),
 }
 
-/// Stateful controller for the live VS Code Extensions Marketplace sidebar.
+enum CachedIcon {
+    Pending,
+    Ready(TextureHandle),
+    Fallback,
+}
+
+/// High-level action emitted by [`ExtensionsMarketplaceState::render_sidebar`] for `OxideDesktopApp`.
+#[derive(Debug, Default)]
+pub struct ExtensionSidebarOutcome {
+    pub activate_id: Option<String>,
+    pub open_installed_detail: Option<String>,
+    pub open_marketplace_detail: Option<RegistrySearchItem>,
+    pub open_gear_menu: Option<(String, Pos2)>,
+    pub apply_color_theme: Option<String>,
+}
+
+/// Stateful controller for the live VS Code Extensions Marketplace sidebar & real icon texture cache.
 pub struct ExtensionsMarketplaceState {
     pub search_query: String,
     pub last_searched: String,
@@ -46,6 +67,9 @@ pub struct ExtensionsMarketplaceState {
     search_rx: Option<mpsc::Receiver<SearchOutcome>>,
     install_tx: mpsc::Sender<InstallOutcome>,
     install_rx: mpsc::Receiver<InstallOutcome>,
+    icon_tx: mpsc::Sender<(String, Option<ColorImage>)>,
+    icon_rx: mpsc::Receiver<(String, Option<ColorImage>)>,
+    icons: HashMap<String, CachedIcon>,
     initialized_featured: bool,
     debounce_deadline: Option<Instant>,
 }
@@ -53,6 +77,7 @@ pub struct ExtensionsMarketplaceState {
 impl Default for ExtensionsMarketplaceState {
     fn default() -> Self {
         let (install_tx, install_rx) = mpsc::channel();
+        let (icon_tx, icon_rx) = mpsc::channel();
         Self {
             search_query: String::new(),
             last_searched: String::new(),
@@ -64,6 +89,9 @@ impl Default for ExtensionsMarketplaceState {
             search_rx: None,
             install_tx,
             install_rx,
+            icon_tx,
+            icon_rx,
+            icons: HashMap::new(),
             initialized_featured: false,
             debounce_deadline: None,
         }
@@ -72,7 +100,21 @@ impl Default for ExtensionsMarketplaceState {
 
 impl ExtensionsMarketplaceState {
     pub fn has_pending_work(&self) -> bool {
-        self.search_in_flight || !self.installing_ids.is_empty() || self.debounce_deadline.is_some()
+        self.search_in_flight
+            || !self.installing_ids.is_empty()
+            || self.debounce_deadline.is_some()
+            || self
+                .icons
+                .values()
+                .any(|v| matches!(v, CachedIcon::Pending))
+    }
+
+    /// Returns the decoded GPU texture for an extension's real PNG/JPEG icon, if loaded.
+    pub fn get_icon(&self, extension_id: &str) -> Option<&TextureHandle> {
+        match self.icons.get(&extension_id.to_ascii_lowercase()) {
+            Some(CachedIcon::Ready(tex)) => Some(tex),
+            _ => None,
+        }
     }
 
     /// Schedules a debounced marketplace query (300ms after last keystroke — zero Find button).
@@ -104,7 +146,7 @@ impl ExtensionsMarketplaceState {
             trimmed
         };
         rt.spawn(async move {
-            let outcome = match h.search(&q, 18, None).await {
+            let outcome = match h.search(&q, 20, None).await {
                 Ok(items) => SearchOutcome::Results(items),
                 Err(err) => SearchOutcome::Error(err.to_string()),
             };
@@ -135,8 +177,64 @@ impl ExtensionsMarketplaceState {
         });
     }
 
-    /// Drains background search & install completions on each frame.
-    pub fn poll(&mut self, workbench: &Arc<OxideWorkbench>) {
+    /// Queues asynchronous decoding of a local `.rvx` extension's `"icon"` image file.
+    pub fn ensure_local_icon(
+        &mut self,
+        extension_id: &str,
+        rvx_dir: PathBuf,
+        rt: &tokio::runtime::Handle,
+    ) {
+        let key = extension_id.to_ascii_lowercase();
+        if self.icons.contains_key(&key) {
+            return;
+        }
+        self.icons.insert(key.clone(), CachedIcon::Pending);
+        let tx = self.icon_tx.clone();
+        rt.spawn_blocking(move || {
+            let decoded = local_extension_icon_path(&rvx_dir)
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|bytes| decode_icon_bytes(&bytes));
+            let _ = tx.send((key, decoded));
+        });
+    }
+
+    /// Queues asynchronous fetching & decoding of an Open VSX extension icon URL.
+    pub fn ensure_remote_icon(
+        &mut self,
+        extension_id: &str,
+        icon_url: &str,
+        handler: &Arc<ExtensionHandler>,
+        rt: &tokio::runtime::Handle,
+    ) {
+        let key = extension_id.to_ascii_lowercase();
+        if self.icons.contains_key(&key) {
+            return;
+        }
+        self.icons.insert(key.clone(), CachedIcon::Pending);
+        let tx = self.icon_tx.clone();
+        let h = Arc::clone(handler);
+        let url = icon_url.to_string();
+        rt.spawn(async move {
+            let decoded = match h.fetch_asset_bytes(&url).await {
+                Ok(bytes) => decode_icon_bytes(&bytes),
+                Err(_) => None,
+            };
+            let _ = tx.send((key, decoded));
+        });
+    }
+
+    /// Drains background search, install, and icon texture completions on each frame.
+    pub fn poll(&mut self, ctx: &egui::Context, workbench: &Arc<OxideWorkbench>) {
+        // Upload decoded PNG/JPEG extension icons into GPU textures
+        while let Ok((key, maybe_img)) = self.icon_rx.try_recv() {
+            if let Some(img) = maybe_img {
+                let tex = ctx.load_texture(format!("ext_icon_{key}"), img, TextureOptions::LINEAR);
+                self.icons.insert(key, CachedIcon::Ready(tex));
+            } else {
+                self.icons.insert(key, CachedIcon::Fallback);
+            }
+        }
+
         if let Some(rx) = &self.search_rx {
             if let Ok(outcome) = rx.try_recv() {
                 self.search_in_flight = false;
@@ -162,6 +260,8 @@ impl ExtensionsMarketplaceState {
                     let tier = short_tier_label(converted.manifest.execution_tier);
                     match workbench.mount_converted_extension(&converted) {
                         Ok(()) => {
+                            // Clear any fallback cache entry so local `.rvx` icon loads fresh
+                            self.icons.remove(&ext_id.to_ascii_lowercase());
                             if let Ok(mut n) = workbench.notifications.write() {
                                 n.info(format!("Installed {ext_id} ({tier}) in {ms} ms"));
                             }
@@ -183,7 +283,8 @@ impl ExtensionsMarketplaceState {
         }
     }
 
-    /// Renders the complete VS Code Extensions Marketplace sidebar.
+    /// Renders the complete VS Code Extensions Marketplace sidebar with real icon images & detail triggers.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_sidebar(
         &mut self,
         ui: &mut Ui,
@@ -191,8 +292,11 @@ impl ExtensionsMarketplaceState {
         workbench: &Arc<OxideWorkbench>,
         handler: &Arc<ExtensionHandler>,
         rt: &tokio::runtime::Handle,
-        on_activate: &mut Option<String>,
-    ) {
+        settings_store: &SettingsStore,
+        active_detail_id: Option<&str>,
+    ) -> ExtensionSidebarOutcome {
+        let mut outcome = ExtensionSidebarOutcome::default();
+
         if !self.initialized_featured && self.search_results.is_empty() && !self.search_in_flight {
             self.initialized_featured = true;
             self.trigger_search("theme".into(), handler, rt);
@@ -314,7 +418,7 @@ impl ExtensionsMarketplaceState {
         // Slim 2px `#0078D4` animated search progress bar (identical to VS Code!)
         if self.search_in_flight {
             let (bar_r, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 2.0), egui::Sense::hover());
+                ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
             let t = (ui.input(|i| i.time) * 1.6) % 1.0;
             let seg_w = bar_r.width() * 0.34;
             let x0 = bar_r.min.x + (bar_r.width() + seg_w) * t as f32 - seg_w;
@@ -331,11 +435,11 @@ impl ExtensionsMarketplaceState {
         ui.horizontal_wrapped(|ui| {
             for (label, query) in [
                 ("Themes", "theme"),
+                ("Icons", "icon"),
                 ("Rust", "rust"),
                 ("Python", "python"),
                 ("Prettier", "prettier"),
                 ("Git", "git"),
-                ("Icons", "icon"),
             ] {
                 let active = self.last_searched.eq_ignore_ascii_case(query);
                 let chip = egui::Button::new(RichText::new(label).size(10.5).color(if active {
@@ -393,6 +497,18 @@ impl ExtensionsMarketplaceState {
         ui.add_space(6.0);
 
         let installed = workbench.ext_host.list_extensions();
+        // Trigger local `.rvx` icon decoding for every installed extension
+        for ext in &installed {
+            self.ensure_local_icon(&ext.manifest.extension_id, ext.rvx_dir.clone(), rt);
+        }
+        // Trigger remote Open VSX icon decoding for every visible marketplace item
+        let mp_snapshot = self.search_results.clone();
+        for item in &mp_snapshot {
+            if let Some(url) = item.icon_url() {
+                self.ensure_remote_icon(&item.extension_id(), url, handler, rt);
+            }
+        }
+
         let installed_ids: HashSet<String> = installed
             .iter()
             .map(|e| e.manifest.extension_id.to_ascii_lowercase())
@@ -425,9 +541,23 @@ impl ExtensionsMarketplaceState {
                     } else {
                         let mut sorted = installed.clone();
                         sorted
-                            .sort_by(|a, b| a.manifest.extension_id.cmp(&b.manifest.extension_id));
+                            .sort_by(|a, b| a.manifest.display_name.cmp(&b.manifest.display_name));
                         for ext in &sorted {
-                            self.render_installed_card(ui, palette, workbench, ext, on_activate);
+                            let is_disabled =
+                                settings_store.is_extension_disabled(&ext.manifest.extension_id);
+                            let is_selected = active_detail_id.is_some_and(|id| {
+                                id.eq_ignore_ascii_case(&ext.manifest.extension_id)
+                            });
+                            let tex = self.get_icon(&ext.manifest.extension_id);
+                            render_installed_row(
+                                ui,
+                                palette,
+                                ext,
+                                is_disabled,
+                                is_selected,
+                                tex,
+                                &mut outcome,
+                            );
                         }
                     }
                 });
@@ -436,9 +566,9 @@ impl ExtensionsMarketplaceState {
 
                 // --- Section 2: MARKETPLACE RESULTS ---
                 let mp_header = if self.search_in_flight {
-                    "OPEN VSX MARKETPLACE (Searching...)".to_string()
+                    "MARKETPLACE (Searching...)".to_string()
                 } else {
-                    format!("OPEN VSX MARKETPLACE ({})", self.search_results.len())
+                    format!("MARKETPLACE ({})", mp_snapshot.len())
                 };
                 egui::CollapsingHeader::new(
                     RichText::new(mp_header)
@@ -466,21 +596,34 @@ impl ExtensionsMarketplaceState {
                                     .color(palette.muted_fg),
                             );
                         });
-                    } else if self.search_results.is_empty() {
+                    } else if mp_snapshot.is_empty() {
                         ui.label(
                             RichText::new("Type a keyword to search Open VSX.")
                                 .size(11.5)
                                 .color(palette.muted_fg),
                         );
                     } else {
-                        for item in &self.search_results {
+                        for item in &mp_snapshot {
                             let ext_id = item.extension_id();
                             let already = installed_ids.contains(&ext_id.to_ascii_lowercase());
                             let busy = self.installing_ids.contains(&ext_id);
-                            if let Some(req) =
-                                render_marketplace_card(ui, palette, item, already, busy)
-                            {
+                            let is_selected =
+                                active_detail_id.is_some_and(|id| id.eq_ignore_ascii_case(&ext_id));
+                            let tex = self.get_icon(&ext_id);
+                            let (inst, open_detail) = render_marketplace_row(
+                                ui,
+                                palette,
+                                item,
+                                already,
+                                busy,
+                                is_selected,
+                                tex,
+                            );
+                            if let Some(req) = inst {
                                 install_request = Some(req);
+                            }
+                            if open_detail {
+                                outcome.open_marketplace_detail = Some(item.clone());
                             }
                         }
                     }
@@ -490,233 +633,10 @@ impl ExtensionsMarketplaceState {
         if let Some(id) = install_request {
             self.trigger_install(id, handler, rt);
         }
+        outcome
     }
 
-    /// Flat 68px VS Code installed extension row modeled on
-    /// `microsoft/vscode/src/vs/workbench/contrib/extensions/browser/extensionsList.ts`.
-    /// Strictly clipped to `ui.available_width()` so it NEVER widens the sidebar!
-    fn render_installed_card(
-        &mut self,
-        ui: &mut Ui,
-        palette: &ResolvedUiPalette,
-        workbench: &Arc<OxideWorkbench>,
-        ext: &LoadedExtension,
-        on_activate: &mut Option<String>,
-    ) {
-        let ext_id = &ext.manifest.extension_id;
-        let row_w = ui.available_width().max(140.0);
-        let (row_rect, row_resp) = ui.allocate_exact_size(vec2(row_w, 68.0), Sense::hover());
-
-        let hovered = row_resp.hovered()
-            || ui
-                .ctx()
-                .pointer_hover_pos()
-                .is_some_and(|p| row_rect.contains(p));
-        if hovered {
-            ui.painter()
-                .rect_filled(row_rect, CornerRadius::same(3), palette.hover_bg);
-        }
-        // Subtle bottom hairline separator
-        ui.painter().line_segment(
-            [
-                pos2(row_rect.min.x + 6.0, row_rect.max.y),
-                pos2(row_rect.max.x - 6.0, row_rect.max.y),
-            ],
-            Stroke::new(1.0_f32, palette.border.gamma_multiply(0.55)),
-        );
-
-        // Left 34x34 monogram avatar
-        let avatar_rect = Rect::from_min_size(
-            pos2(row_rect.min.x + 4.0, row_rect.center().y - 17.0),
-            vec2(34.0, 34.0),
-        );
-        paint_monogram_avatar_in(ui.painter(), avatar_rect, &ext.manifest.publisher);
-
-        let text_left = avatar_rect.max.x + 8.0;
-        let right_edge = row_rect.max.x - 10.0;
-
-        // Line 1: Bold Display Name (left, clipped) + Version (right)
-        let ver_str = format!("v{}", ext.manifest.version);
-        let ver_w = 46.0_f32;
-        ui.painter().text(
-            pos2(right_edge, row_rect.min.y + 13.0),
-            Align2::RIGHT_CENTER,
-            &ver_str,
-            FontId::proportional(10.5),
-            palette.muted_fg,
-        );
-        let title_clip = Rect::from_min_max(
-            pos2(text_left, row_rect.min.y + 3.0),
-            pos2(
-                (right_edge - ver_w).max(text_left + 20.0),
-                row_rect.min.y + 23.0,
-            ),
-        );
-        ui.painter().with_clip_rect(title_clip).text(
-            pos2(text_left, row_rect.min.y + 13.0),
-            Align2::LEFT_CENTER,
-            &ext.manifest.display_name,
-            FontId::proportional(12.5),
-            palette.editor_fg,
-        );
-
-        // Line 2: Extension ID + Execution Tier (single-line clipped)
-        let sub_clip = Rect::from_min_max(
-            pos2(text_left, row_rect.min.y + 23.0),
-            pos2(right_edge, row_rect.min.y + 40.0),
-        );
-        ui.painter().with_clip_rect(sub_clip).text(
-            pos2(text_left, row_rect.min.y + 31.0),
-            Align2::LEFT_CENTER,
-            format!(
-                "{} · {}",
-                ext_id,
-                short_tier_label(ext.manifest.execution_tier)
-            ),
-            FontId::proportional(11.0),
-            palette.muted_fg,
-        );
-
-        // Line 3: Status/Actions row (Activate / Apply Theme / Audit Gear — always inside right_edge!)
-        let row3_y = row_rect.min.y + 52.0;
-
-        // Far-right Audit gear button (exact VS Code extension manage gear!)
-        let gear_r = Rect::from_center_size(pos2(right_edge - 10.0, row3_y), vec2(20.0, 20.0));
-        let gear_resp = ui.interact(
-            gear_r,
-            ui.id().with(("ext_audit_gear", ext_id)),
-            Sense::click(),
-        );
-        if gear_resp.hovered() {
-            ui.painter()
-                .rect_filled(gear_r, CornerRadius::same(3), palette.selection_bg);
-        }
-        paint_codicon(
-            ui.painter(),
-            Rect::from_center_size(gear_r.center(), vec2(13.0, 13.0)),
-            Codicon::Settings,
-            palette.muted_fg,
-        );
-        if gear_resp
-            .on_hover_text("Inspect .rvx Capability & Security Audit")
-            .clicked()
-        {
-            self.inspected_ext_id = Some(ext_id.clone());
-        }
-
-        let mut action_right = gear_r.min.x - 4.0;
-
-        // Optional 1-click Apply Theme pill
-        if let Some(first_theme) = ext.contributes.themes.first() {
-            let theme_w = 50.0_f32;
-            if action_right - theme_w > text_left + 44.0 {
-                let tr = Rect::from_min_max(
-                    pos2(action_right - theme_w, row3_y - 9.0),
-                    pos2(action_right, row3_y + 9.0),
-                );
-                let tresp = ui.interact(
-                    tr,
-                    ui.id().with(("ext_apply_theme", ext_id)),
-                    Sense::click(),
-                );
-                let bg = if tresp.hovered() {
-                    palette.button_hover_bg
-                } else {
-                    palette.hover_bg
-                };
-                ui.painter().rect_filled(tr, CornerRadius::same(2), bg);
-                ui.painter().text(
-                    tr.center(),
-                    Align2::CENTER_CENTER,
-                    "Theme",
-                    FontId::proportional(10.5),
-                    palette.editor_fg,
-                );
-                if tresp
-                    .on_hover_text(format!("Apply Color Theme: {}", first_theme.label))
-                    .clicked()
-                {
-                    let theme_id = first_theme.id.as_deref().unwrap_or(&first_theme.label);
-                    workbench.set_active_theme(theme_id);
-                }
-                action_right = tr.min.x - 4.0;
-            }
-        }
-
-        // Left status or Activate pill
-        match &ext.state {
-            ExtensionState::Active => {
-                paint_codicon(
-                    ui.painter(),
-                    Rect::from_center_size(pos2(text_left + 6.0, row3_y), vec2(12.0, 12.0)),
-                    Codicon::Check,
-                    Color32::from_rgb(0x4E, 0xC9, 0xB0),
-                );
-                ui.painter().text(
-                    pos2(text_left + 16.0, row3_y),
-                    Align2::LEFT_CENTER,
-                    "Active",
-                    FontId::proportional(10.5),
-                    Color32::from_rgb(0x4E, 0xC9, 0xB0),
-                );
-            }
-            ExtensionState::Failed(msg) => {
-                let fail_r = Rect::from_min_max(
-                    pos2(text_left, row3_y - 9.0),
-                    pos2((text_left + 58.0).min(action_right), row3_y + 9.0),
-                );
-                paint_codicon(
-                    ui.painter(),
-                    Rect::from_center_size(pos2(text_left + 6.0, row3_y), vec2(12.0, 12.0)),
-                    Codicon::ErrorCircle,
-                    Color32::from_rgb(0xF1, 0x4C, 0x4C),
-                );
-                ui.painter().text(
-                    pos2(text_left + 16.0, row3_y),
-                    Align2::LEFT_CENTER,
-                    "Failed",
-                    FontId::proportional(10.5),
-                    Color32::from_rgb(0xF1, 0x4C, 0x4C),
-                );
-                let _ = ui
-                    .interact(
-                        fail_r,
-                        ui.id().with(("ext_fail_tip", ext_id)),
-                        Sense::hover(),
-                    )
-                    .on_hover_text(msg);
-            }
-            _ => {
-                let act_r = Rect::from_min_max(
-                    pos2(text_left, row3_y - 9.0),
-                    pos2((text_left + 56.0).min(action_right), row3_y + 9.0),
-                );
-                let aresp = ui.interact(
-                    act_r,
-                    ui.id().with(("ext_activate", ext_id)),
-                    Sense::click(),
-                );
-                let bg = if aresp.hovered() {
-                    palette.button_hover_bg
-                } else {
-                    palette.button_bg
-                };
-                ui.painter().rect_filled(act_r, CornerRadius::same(2), bg);
-                ui.painter().text(
-                    act_r.center(),
-                    Align2::CENTER_CENTER,
-                    "Activate",
-                    FontId::proportional(10.5),
-                    Color32::WHITE,
-                );
-                if aresp.clicked() {
-                    *on_activate = Some(ext_id.clone());
-                }
-            }
-        }
-    }
-
-    /// Renders the Capability & Security Audit Inspector Modal when an extension's `Audit` button is clicked.
+    /// Renders the Capability & Security Audit Inspector Modal when triggered directly.
     pub fn render_audit_modal(
         &mut self,
         ctx: &egui::Context,
@@ -770,16 +690,6 @@ impl ExtensionsMarketplaceState {
                         caps.native_replacements
                     ));
                 }
-                if !ext.manifest.activation_events.is_empty() {
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!(
-                            "Activation Events: {}",
-                            ext.manifest.activation_events.join(", ")
-                        ))
-                        .small(),
-                    );
-                }
                 ui.separator();
                 ui.label(
                     RichText::new(format!("SHA-256: {}", ext.manifest.vsix_sha256))
@@ -794,15 +704,190 @@ impl ExtensionsMarketplaceState {
     }
 }
 
-/// Authentic 72px VS Code Extension List Row (`extensionsList.ts` `EXTENSION_LIST_ELEMENT_HEIGHT = 72`).
-/// Strictly constrained to `ui.available_width()` with exact rect clipping — NEVER expands sidebar width!
-fn render_marketplace_card(
+/// Authentic 68px VS Code Installed Extension Row (`extensionsList.ts` — real icon image + Gear menu + click opens README!).
+#[allow(clippy::too_many_arguments)]
+fn render_installed_row(
+    ui: &mut Ui,
+    palette: &ResolvedUiPalette,
+    ext: &LoadedExtension,
+    is_disabled: bool,
+    is_selected: bool,
+    icon_tex: Option<&TextureHandle>,
+    outcome: &mut ExtensionSidebarOutcome,
+) {
+    let ext_id = &ext.manifest.extension_id;
+    let row_w = ui.available_width().max(140.0);
+    let (row_rect, row_resp) = ui.allocate_exact_size(vec2(row_w, 68.0), Sense::click());
+
+    let hovered = row_resp.hovered()
+        || ui
+            .ctx()
+            .pointer_hover_pos()
+            .is_some_and(|p| row_rect.contains(p));
+    if is_selected {
+        ui.painter()
+            .rect_filled(row_rect, CornerRadius::same(3), palette.selection_bg);
+    } else if hovered {
+        ui.painter()
+            .rect_filled(row_rect, CornerRadius::same(3), palette.hover_bg);
+    }
+    ui.painter().line_segment(
+        [
+            pos2(row_rect.min.x + 6.0, row_rect.max.y),
+            pos2(row_rect.max.x - 6.0, row_rect.max.y),
+        ],
+        Stroke::new(1.0_f32, palette.border.gamma_multiply(0.45)),
+    );
+
+    // Left 38x38 real extension icon image (or crisp monogram fallback)
+    let icon_rect = Rect::from_min_size(
+        pos2(row_rect.min.x + 4.0, row_rect.center().y - 19.0),
+        vec2(38.0, 38.0),
+    );
+    let tint = if is_disabled {
+        Color32::from_white_alpha(120)
+    } else {
+        Color32::WHITE
+    };
+    if let Some(tex) = icon_tex {
+        ui.painter().image(
+            tex.id(),
+            icon_rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            tint,
+        );
+    } else {
+        paint_monogram_avatar_in(ui.painter(), icon_rect, &ext.manifest.publisher);
+    }
+
+    let text_left = icon_rect.max.x + 10.0;
+    let right_edge = row_rect.max.x - 10.0;
+    let title_col = if is_disabled {
+        palette.muted_fg
+    } else if is_selected {
+        Color32::WHITE
+    } else {
+        palette.editor_fg
+    };
+
+    // Line 1: Bold Display Name + right-aligned version/status
+    let ver_str = if is_disabled {
+        "Disabled".to_string()
+    } else {
+        format!("v{}", ext.manifest.version)
+    };
+    let ver_w = 52.0_f32;
+    ui.painter().text(
+        pos2(right_edge, row_rect.min.y + 14.0),
+        Align2::RIGHT_CENTER,
+        &ver_str,
+        FontId::proportional(10.5),
+        palette.muted_fg,
+    );
+    let title_clip = Rect::from_min_max(
+        pos2(text_left, row_rect.min.y + 3.0),
+        pos2(
+            (right_edge - ver_w).max(text_left + 20.0),
+            row_rect.min.y + 24.0,
+        ),
+    );
+    ui.painter().with_clip_rect(title_clip).text(
+        pos2(text_left, row_rect.min.y + 14.0),
+        Align2::LEFT_CENTER,
+        &ext.manifest.display_name,
+        FontId::proportional(12.5),
+        title_col,
+    );
+
+    // Line 2: Subtitle (`publisher.ext · Tier`)
+    let sub_clip = Rect::from_min_max(
+        pos2(text_left, row_rect.min.y + 24.0),
+        pos2(right_edge, row_rect.min.y + 42.0),
+    );
+    ui.painter().with_clip_rect(sub_clip).text(
+        pos2(text_left, row_rect.min.y + 33.0),
+        Align2::LEFT_CENTER,
+        format!(
+            "{} · {}",
+            ext.manifest.extension_id,
+            short_tier_label(ext.manifest.execution_tier)
+        ),
+        FontId::proportional(11.0),
+        palette.muted_fg,
+    );
+
+    // Line 3: Verified Publisher on left + Manage Gear (`⚙`) on right!
+    let row3_y = row_rect.min.y + 53.0;
+    let gear_r = Rect::from_center_size(pos2(right_edge - 10.0, row3_y), vec2(22.0, 22.0));
+    let gear_resp = ui.interact(
+        gear_r,
+        ui.id().with(("ext_manage_gear", ext_id)),
+        Sense::click(),
+    );
+    if gear_resp.hovered() {
+        ui.painter()
+            .rect_filled(gear_r, CornerRadius::same(3), palette.selection_bg);
+    }
+    paint_codicon(
+        ui.painter(),
+        Rect::from_center_size(gear_r.center(), vec2(14.0, 14.0)),
+        Codicon::Settings,
+        if gear_resp.hovered() {
+            Color32::WHITE
+        } else {
+            palette.muted_fg
+        },
+    );
+
+    let gear_clicked = gear_resp
+        .on_hover_text("Manage Extension (Enable, Disable, Uninstall, Settings...)")
+        .clicked();
+    if gear_clicked {
+        outcome.open_gear_menu = Some((ext_id.clone(), pos2(gear_r.max.x, gear_r.max.y)));
+    }
+
+    // Verified publisher + status indicator on bottom-left
+    let status_dot_col = match &ext.state {
+        ExtensionState::Active if !is_disabled => Color32::from_rgb(0x4E, 0xC9, 0xB0),
+        ExtensionState::Failed(_) => Color32::from_rgb(0xF1, 0x4C, 0x4C),
+        _ => Color32::from_rgb(0x37, 0x94, 0xFF),
+    };
+    paint_codicon(
+        ui.painter(),
+        Rect::from_center_size(pos2(text_left + 6.0, row3_y), vec2(12.0, 12.0)),
+        Codicon::PassFilled,
+        status_dot_col,
+    );
+    let pub_clip = Rect::from_min_max(
+        pos2(text_left + 16.0, row3_y - 10.0),
+        pos2((gear_r.min.x - 6.0).max(text_left + 20.0), row3_y + 10.0),
+    );
+    ui.painter().with_clip_rect(pub_clip).text(
+        pos2(text_left + 16.0, row3_y),
+        Align2::LEFT_CENTER,
+        &ext.manifest.publisher,
+        FontId::proportional(11.0),
+        palette.muted_fg,
+    );
+
+    // Clicking anywhere on the row (outside the gear button) opens the full Extension Detail/README tab!
+    if row_resp.clicked() && !gear_clicked {
+        outcome.open_installed_detail = Some(ext_id.clone());
+    }
+}
+
+/// Authentic 72px VS Code Marketplace Extension Row (`extensionsList.ts`) with real icon image,
+/// verified publisher badge, download count, Install button, and click-to-open README tab!
+#[allow(clippy::too_many_arguments)]
+fn render_marketplace_row(
     ui: &mut Ui,
     palette: &ResolvedUiPalette,
     item: &RegistrySearchItem,
     already_installed: bool,
     installing: bool,
-) -> Option<String> {
+    is_selected: bool,
+    icon_tex: Option<&TextureHandle>,
+) -> (Option<String>, bool) {
     let mut install_clicked = None;
     let ext_id = item.extension_id();
     let title = item
@@ -813,14 +898,17 @@ fn render_marketplace_card(
     let desc = item.description.as_deref().unwrap_or("");
 
     let row_w = ui.available_width().max(140.0);
-    let (row_rect, row_resp) = ui.allocate_exact_size(vec2(row_w, 72.0), Sense::hover());
+    let (row_rect, row_resp) = ui.allocate_exact_size(vec2(row_w, 72.0), Sense::click());
 
     let hovered = row_resp.hovered()
         || ui
             .ctx()
             .pointer_hover_pos()
             .is_some_and(|p| row_rect.contains(p));
-    if hovered {
+    if is_selected {
+        ui.painter()
+            .rect_filled(row_rect, CornerRadius::same(3), palette.selection_bg);
+    } else if hovered {
         ui.painter()
             .rect_filled(row_rect, CornerRadius::same(3), palette.hover_bg);
     }
@@ -829,20 +917,29 @@ fn render_marketplace_card(
             pos2(row_rect.min.x + 6.0, row_rect.max.y),
             pos2(row_rect.max.x - 6.0, row_rect.max.y),
         ],
-        Stroke::new(1.0_f32, palette.border.gamma_multiply(0.55)),
+        Stroke::new(1.0_f32, palette.border.gamma_multiply(0.45)),
     );
 
-    // Left 36x36 rounded monogram avatar
-    let avatar_rect = Rect::from_min_size(
-        pos2(row_rect.min.x + 4.0, row_rect.center().y - 18.0),
-        vec2(36.0, 36.0),
+    // Left 38x38 real extension icon image (or crisp monogram fallback while loading)
+    let icon_rect = Rect::from_min_size(
+        pos2(row_rect.min.x + 4.0, row_rect.center().y - 19.0),
+        vec2(38.0, 38.0),
     );
-    paint_monogram_avatar_in(ui.painter(), avatar_rect, &item.namespace);
+    if let Some(tex) = icon_tex {
+        ui.painter().image(
+            tex.id(),
+            icon_rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        paint_monogram_avatar_in(ui.painter(), icon_rect, &item.namespace);
+    }
 
-    let text_left = avatar_rect.max.x + 8.0;
+    let text_left = icon_rect.max.x + 10.0;
     let right_edge = row_rect.max.x - 10.0;
 
-    // Line 1 (Header): Clipped Title + right-aligned CloudDownload + Count
+    // Line 1: Bold Display Name + right-aligned Downloads
     let dl_txt = format_downloads(item.download_count);
     let dl_galley =
         ui.painter()
@@ -850,37 +947,41 @@ fn render_marketplace_card(
     let dl_w = dl_galley.size().x;
     let dl_x = right_edge - dl_w;
     ui.painter().galley(
-        pos2(dl_x, row_rect.min.y + 13.0 - dl_galley.size().y * 0.5),
+        pos2(dl_x, row_rect.min.y + 14.0 - dl_galley.size().y * 0.5),
         dl_galley,
         palette.muted_fg,
     );
     paint_codicon(
         ui.painter(),
-        Rect::from_center_size(pos2(dl_x - 8.0, row_rect.min.y + 13.0), vec2(11.0, 11.0)),
+        Rect::from_center_size(pos2(dl_x - 8.0, row_rect.min.y + 14.0), vec2(11.0, 11.0)),
         Codicon::CloudDownload,
         palette.muted_fg,
     );
 
     let title_clip = Rect::from_min_max(
         pos2(text_left, row_rect.min.y + 3.0),
-        pos2((dl_x - 18.0).max(text_left + 16.0), row_rect.min.y + 23.0),
+        pos2((dl_x - 18.0).max(text_left + 16.0), row_rect.min.y + 24.0),
     );
     ui.painter().with_clip_rect(title_clip).text(
-        pos2(text_left, row_rect.min.y + 13.0),
+        pos2(text_left, row_rect.min.y + 14.0),
         Align2::LEFT_CENTER,
         title,
         FontId::proportional(12.5),
-        palette.editor_fg,
+        if is_selected {
+            Color32::WHITE
+        } else {
+            palette.editor_fg
+        },
     );
 
-    // Line 2 (Description): Single-line clipped description (matching `.description.ellipsis`)
+    // Line 2: Single-line clipped description
     if !desc.is_empty() {
         let desc_clip = Rect::from_min_max(
-            pos2(text_left, row_rect.min.y + 23.0),
-            pos2(right_edge, row_rect.min.y + 42.0),
+            pos2(text_left, row_rect.min.y + 24.0),
+            pos2(right_edge, row_rect.min.y + 43.0),
         );
         ui.painter().with_clip_rect(desc_clip).text(
-            pos2(text_left, row_rect.min.y + 32.0),
+            pos2(text_left, row_rect.min.y + 33.0),
             Align2::LEFT_CENTER,
             desc,
             FontId::proportional(11.0),
@@ -888,8 +989,8 @@ fn render_marketplace_card(
         );
     }
 
-    // Line 3 (Footer): Clipped Publisher on left + crisp Install / Installed pill on right
-    let row3_y = row_rect.min.y + 54.0;
+    // Line 3: Verified Publisher on left + Install / Installed button on right
+    let row3_y = row_rect.min.y + 55.0;
     let action_w: f32 = if already_installed {
         66.0
     } else if installing {
@@ -897,21 +998,33 @@ fn render_marketplace_card(
     } else {
         48.0
     };
+
+    let mut pub_x = text_left;
+    if item.verified {
+        paint_codicon(
+            ui.painter(),
+            Rect::from_center_size(pos2(pub_x + 6.0, row3_y), vec2(12.0, 12.0)),
+            Codicon::PassFilled,
+            Color32::from_rgb(0x37, 0x94, 0xFF),
+        );
+        pub_x += 16.0;
+    }
     let pub_clip = Rect::from_min_max(
-        pos2(text_left, row3_y - 10.0),
+        pos2(pub_x, row3_y - 10.0),
         pos2(
-            (right_edge - action_w - 6.0).max(text_left + 16.0),
+            (right_edge - action_w - 6.0).max(pub_x + 16.0),
             row3_y + 10.0,
         ),
     );
     ui.painter().with_clip_rect(pub_clip).text(
-        pos2(text_left, row3_y),
+        pos2(pub_x, row3_y),
         Align2::LEFT_CENTER,
         &item.namespace,
-        FontId::proportional(10.5),
+        FontId::proportional(11.0),
         palette.muted_fg,
     );
 
+    let mut action_btn_clicked = false;
     if already_installed {
         paint_codicon(
             ui.painter(),
@@ -962,23 +1075,29 @@ fn render_marketplace_card(
             .clicked()
         {
             install_clicked = Some(ext_id.clone());
+            action_btn_clicked = true;
         }
     }
 
-    if !desc.is_empty() && row_resp.hovered() {
-        let on_action = ui
-            .ctx()
-            .pointer_hover_pos()
-            .is_some_and(|p| p.y >= row3_y - 11.0 && p.x >= right_edge - action_w - 4.0);
-        if !on_action {
-            let _ = row_resp.on_hover_text(format!("{title} ({ext_id})\n{desc}"));
-        }
-    }
-
-    install_clicked
+    let open_detail = row_resp.clicked() && !action_btn_clicked;
+    (install_clicked, open_detail)
 }
 
-fn paint_monogram_avatar_in(painter: &egui::Painter, rect: Rect, publisher: &str) {
+/// Decodes raw PNG or JPEG bytes into an `egui::ColorImage` (downscaled cleanly if > 128px).
+pub fn decode_icon_bytes(bytes: &[u8]) -> Option<ColorImage> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let resized = if img.width() > 128 || img.height() > 128 {
+        img.thumbnail(128, 128)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
+/// Paints a crisp rounded monogram avatar fallback when an extension has no icon image yet.
+pub fn paint_monogram_avatar_in(painter: &egui::Painter, rect: Rect, publisher: &str) {
     let hash = publisher
         .bytes()
         .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
@@ -996,12 +1115,13 @@ fn paint_monogram_avatar_in(painter: &egui::Painter, rect: Rect, publisher: &str
         .take(2)
         .collect::<String>()
         .to_ascii_uppercase();
-    painter.rect_filled(rect, CornerRadius::same(4), bg);
+    let font_sz = (rect.height() * 0.34).clamp(11.0, 28.0);
+    painter.rect_filled(rect, CornerRadius::same(6), bg);
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
         if initials.is_empty() { "OX" } else { &initials },
-        FontId::proportional(12.0),
+        FontId::proportional(font_sz),
         Color32::WHITE,
     );
 }
@@ -1067,5 +1187,20 @@ mod tests {
             truncate_ellipsis("very-long-publisher.super-long-extension-name", 16),
             "very-long-pub..."
         );
+    }
+
+    #[test]
+    fn decodes_valid_png_icon_bytes_into_rgba_color_image() {
+        // Minimal valid 1x1 red PNG
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
+            let mut cursor = std::io::Cursor::new(&mut png_bytes);
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut cursor, image::ImageFormat::Png)
+                .expect("encode png");
+        }
+        let decoded = decode_icon_bytes(&png_bytes).expect("decode valid png");
+        assert_eq!(decoded.size, [4, 4]);
     }
 }

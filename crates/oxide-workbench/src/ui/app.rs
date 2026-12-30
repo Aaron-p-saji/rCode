@@ -21,6 +21,7 @@ use crate::ui::editor_widgets::{
     SuggestWidgetState,
 };
 use crate::ui::explorer_view::ExplorerViewState;
+use crate::ui::extension_detail::ExtensionDetailTabState;
 use crate::ui::extensions_view::ExtensionsMarketplaceState;
 use crate::ui::find_widget::FindReplaceWidget;
 use crate::ui::fonts::install_vscode_fonts;
@@ -60,6 +61,7 @@ enum ActiveCenterTab {
     Settings,
     Keybindings,
     Diff,
+    ExtensionDetail,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -82,6 +84,7 @@ pub struct OxideDesktopApp {
     split_editor_buffer: String,
     pinned_tabs: std::collections::HashSet<Uri>,
     active_diff: Option<DiffDocument>,
+    active_ext_detail: Option<ExtensionDetailTabState>,
     diff_mode: DiffDisplayMode,
     untitled_counter: usize,
     center_mode: ActiveCenterTab,
@@ -196,6 +199,7 @@ impl OxideDesktopApp {
             split_editor_buffer: String::new(),
             pinned_tabs: std::collections::HashSet::new(),
             active_diff: None,
+            active_ext_detail: None,
             diff_mode: DiffDisplayMode::SideBySide,
             untitled_counter: 1,
             center_mode,
@@ -1424,6 +1428,14 @@ impl OxideDesktopApp {
                         ActiveCenterTab::Welcome
                     };
                 }
+                ActiveCenterTab::ExtensionDetail => {
+                    self.active_ext_detail = None;
+                    self.center_mode = if self.active_editor_uri.is_some() {
+                        ActiveCenterTab::File
+                    } else {
+                        ActiveCenterTab::Welcome
+                    };
+                }
                 ActiveCenterTab::File => {
                     if let Some(uri) = self.active_editor_uri.clone() {
                         self.workbench.close_document(&uri);
@@ -2266,8 +2278,11 @@ impl OxideDesktopApp {
                             .show(ui, |ui| self.render_debug_panel(ui, palette));
                     }
                     ActivityView::Extensions => {
-                        let mut activate_req: Option<String> = None;
-                        egui::Frame::new()
+                        let active_det_id = self
+                            .active_ext_detail
+                            .as_ref()
+                            .map(|d| d.extension_id.clone());
+                        let ext_outcome = egui::Frame::new()
                             .inner_margin(Margin::symmetric(8, 8))
                             .show(ui, |ui| {
                                 self.marketplace.render_sidebar(
@@ -2276,11 +2291,31 @@ impl OxideDesktopApp {
                                     &self.workbench,
                                     &self.handler,
                                     &self.rt_handle,
-                                    &mut activate_req,
-                                );
-                            });
-                        if let Some(id) = activate_req {
+                                    &self.settings_store,
+                                    active_det_id.as_deref(),
+                                )
+                            })
+                            .inner;
+                        if let Some(id) = ext_outcome.activate_id {
                             self.activate_extension_async(id);
+                        }
+                        if let Some(id) = ext_outcome.open_installed_detail {
+                            self.open_installed_extension_detail(&id);
+                        }
+                        if let Some(item) = ext_outcome.open_marketplace_detail {
+                            self.open_marketplace_extension_detail(&item);
+                        }
+                        if let Some((id, _anchor)) = ext_outcome.open_gear_menu {
+                            self.open_installed_extension_detail(&id);
+                        }
+                        if let Some(theme_id) = ext_outcome.apply_color_theme {
+                            self.workbench.set_active_theme(&theme_id);
+                            self.settings_store.set_key(
+                                SettingsScope::User,
+                                "workbench.colorTheme",
+                                serde_json::Value::String(theme_id),
+                                &self.workbench,
+                            );
                         }
                     }
                     ActivityView::Custom(_) => {}
@@ -4121,6 +4156,161 @@ impl OxideDesktopApp {
         }
     }
 
+    fn open_installed_extension_detail(&mut self, ext_id: &str) {
+        if let Some(ext) = self
+            .workbench
+            .ext_host
+            .list_extensions()
+            .into_iter()
+            .find(|e| e.manifest.extension_id.eq_ignore_ascii_case(ext_id))
+        {
+            self.marketplace.ensure_local_icon(
+                &ext.manifest.extension_id,
+                ext.rvx_dir.clone(),
+                &self.rt_handle,
+            );
+            self.active_ext_detail = Some(ExtensionDetailTabState::from_installed(&ext));
+            self.center_mode = ActiveCenterTab::ExtensionDetail;
+        }
+    }
+
+    fn open_marketplace_extension_detail(
+        &mut self,
+        item: &oxide_ext_converter::RegistrySearchItem,
+    ) {
+        let ext_id = item.extension_id();
+        if let Some(url) = item.icon_url() {
+            self.marketplace
+                .ensure_remote_icon(&ext_id, url, &self.handler, &self.rt_handle);
+        }
+        let installed = self
+            .workbench
+            .ext_host
+            .list_extensions()
+            .into_iter()
+            .find(|e| e.manifest.extension_id.eq_ignore_ascii_case(&ext_id));
+        self.active_ext_detail = Some(ExtensionDetailTabState::from_marketplace(
+            item,
+            installed.as_ref(),
+            &self.handler,
+            &self.rt_handle,
+        ));
+        self.center_mode = ActiveCenterTab::ExtensionDetail;
+    }
+
+    fn uninstall_extension_live(&mut self, ext_id: &str) {
+        let _ = self.handler.remove_installed(ext_id);
+        self.workbench.ext_host.unregister_extension(ext_id);
+        self.settings_store.set_extension_disabled(
+            ext_id,
+            SettingsScope::User,
+            false,
+            &self.workbench,
+        );
+        self.settings_store.set_extension_disabled(
+            ext_id,
+            SettingsScope::Workspace,
+            false,
+            &self.workbench,
+        );
+        if let Ok(mut n) = self.workbench.notifications.write() {
+            n.info(format!("Uninstalled extension '{ext_id}'."));
+        }
+    }
+
+    fn render_extension_detail_tab(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        palette: &ResolvedUiPalette,
+    ) {
+        let Some(mut detail) = self.active_ext_detail.take() else {
+            return;
+        };
+        let installing = self
+            .marketplace
+            .installing_ids
+            .contains(&detail.extension_id);
+        let icon_tex = self.marketplace.get_icon(&detail.extension_id).cloned();
+        let outcome = detail.render(
+            ui,
+            palette,
+            &self.workbench,
+            &self.settings_store,
+            self.prefs.auto_update_extensions,
+            installing,
+            icon_tex.as_ref(),
+        );
+        self.active_ext_detail = Some(detail);
+
+        if let Some(id) = outcome.install_id {
+            self.marketplace
+                .trigger_install(id, &self.handler, &self.rt_handle);
+        }
+        if let Some(id) = outcome.uninstall_id {
+            self.uninstall_extension_live(&id);
+        }
+        if let Some(id) = outcome.activate_id {
+            self.activate_extension_async(id);
+        }
+        if let Some((id, disabled)) = outcome.set_disabled {
+            self.settings_store.set_extension_disabled(
+                &id,
+                SettingsScope::User,
+                disabled,
+                &self.workbench,
+            );
+            if let Ok(mut n) = self.workbench.notifications.write() {
+                n.info(if disabled {
+                    format!("Disabled '{id}' (saved to settings.json).")
+                } else {
+                    format!("Enabled '{id}' (saved to settings.json).")
+                });
+            }
+        }
+        if let Some(tid) = outcome.apply_color_theme {
+            self.workbench.set_active_theme(&tid);
+            self.settings_store.set_key(
+                SettingsScope::User,
+                "workbench.colorTheme",
+                serde_json::Value::String(tid),
+                &self.workbench,
+            );
+        }
+        if let Some(itid) = outcome.apply_icon_theme {
+            self.active_icon_theme = itid.clone();
+            self.prefs.icon_theme = itid.clone();
+            self.settings_store.set_key(
+                SettingsScope::User,
+                "workbench.iconTheme",
+                serde_json::Value::String(itid),
+                &self.workbench,
+            );
+        }
+        if let Some(ext_id) = outcome.open_extension_settings {
+            self.settings_view.filter_for_extension(&ext_id);
+            self.settings_tab_open = true;
+            self.center_mode = ActiveCenterTab::Settings;
+        }
+        if let Some(au) = outcome.toggle_auto_update {
+            self.prefs.auto_update_extensions = au;
+            self.settings_store.set_key(
+                SettingsScope::User,
+                "extensions.autoUpdate",
+                serde_json::Value::Bool(au),
+                &self.workbench,
+            );
+        }
+        if let Some(txt) = outcome.copy_text {
+            ctx.copy_text(txt);
+        }
+        if let Some(msg) = outcome.notify_info {
+            if let Ok(mut n) = self.workbench.notifications.write() {
+                n.info(msg);
+            }
+        }
+    }
+
     fn render_keybindings_tab(&mut self, ui: &mut egui::Ui, palette: &ResolvedUiPalette) {
         if let Some(cmd_id) = self.settings_view.render_keybindings(ui, palette) {
             self.execute_quick_pick_item(QuickPickItem {
@@ -4173,6 +4363,8 @@ impl OxideDesktopApp {
                 let mut close_keybindings = false;
                 let mut select_diff = false;
                 let mut close_diff = false;
+                let mut select_ext_detail = false;
+                let mut close_ext_detail = false;
 
                 egui::Frame::new()
                     .fill(palette.tab_inactive_bg)
@@ -4579,6 +4771,73 @@ impl OxideDesktopApp {
                                 );
                             }
 
+                            // Extension Detail / README Tab (`Extension: <Name> ×`)
+                            if let Some(ext_det) = &self.active_ext_detail {
+                                let is_active =
+                                    self.center_mode == ActiveCenterTab::ExtensionDetail;
+                                let fill = if is_active {
+                                    palette.tab_active_bg
+                                } else {
+                                    palette.tab_inactive_bg
+                                };
+                                let tab_title = format!("Extension: {}", ext_det.display_name);
+                                let frame_resp = egui::Frame::new()
+                                    .fill(fill)
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                                            inline_icon(
+                                                ui,
+                                                Codicon::Extensions,
+                                                12.0,
+                                                palette.link_fg,
+                                            );
+                                            if ui
+                                                .selectable_label(
+                                                    false,
+                                                    RichText::new(&tab_title).size(12.5).color(
+                                                        if is_active {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            palette.muted_fg
+                                                        },
+                                                    ),
+                                                )
+                                                .clicked()
+                                            {
+                                                select_ext_detail = true;
+                                            }
+                                            if icon_button(
+                                                ui,
+                                                Codicon::CloseX,
+                                                16.0,
+                                                9.0,
+                                                "Close Extension Page",
+                                                palette.muted_fg,
+                                                palette.hover_bg,
+                                            )
+                                            .clicked()
+                                            {
+                                                close_ext_detail = true;
+                                            }
+                                        });
+                                    })
+                                    .response;
+                                let tr = frame_resp.rect;
+                                if is_active {
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_max(tr.min, pos2(tr.max.x, tr.min.y + 1.5)),
+                                        0.0,
+                                        palette.accent,
+                                    );
+                                }
+                                ui.painter().line_segment(
+                                    [tr.right_top(), tr.right_bottom()],
+                                    Stroke::new(1.0_f32, palette.tab_border),
+                                );
+                            }
+
                             // Right-aligned Editor Group Actions (`SplitRight`, `MoreDots`)
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.add_space(6.0);
@@ -4682,6 +4941,19 @@ impl OxideDesktopApp {
                         };
                     }
                 }
+                if select_ext_detail {
+                    self.center_mode = ActiveCenterTab::ExtensionDetail;
+                }
+                if close_ext_detail {
+                    self.active_ext_detail = None;
+                    if self.center_mode == ActiveCenterTab::ExtensionDetail {
+                        self.center_mode = if self.active_editor_uri.is_some() {
+                            ActiveCenterTab::File
+                        } else {
+                            ActiveCenterTab::Welcome
+                        };
+                    }
+                }
                 if let Some(uri) = close_uri {
                     self.pinned_tabs.remove(&uri);
                     self.workbench.close_document(&uri);
@@ -4741,6 +5013,10 @@ impl OxideDesktopApp {
                 match self.center_mode {
                     ActiveCenterTab::Settings => {
                         self.render_settings_tab(ui, palette);
+                        return;
+                    }
+                    ActiveCenterTab::ExtensionDetail => {
+                        self.render_extension_detail_tab(ctx, ui, palette);
                         return;
                     }
                     ActiveCenterTab::Keybindings => {
@@ -6349,7 +6625,7 @@ fn handle_frameless_window_resize(ctx: &egui::Context, is_maximized: bool) {
 
 impl eframe::App for OxideDesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.marketplace.poll(&self.workbench);
+        self.marketplace.poll(ctx, &self.workbench);
 
         // When minimized on Windows (`SW_MINIMIZE`), client size collapses to 0x0.
         // Return early so egui never clamps/corrupts persisted SidePanel widths or wastes GPU cycles.
@@ -6425,7 +6701,12 @@ impl eframe::App for OxideDesktopApp {
             .render_audit_modal(ctx, &palette, &self.workbench);
         self.render_notifications(ctx, &palette);
 
-        if self.marketplace.has_pending_work() {
+        if self.marketplace.has_pending_work()
+            || self
+                .active_ext_detail
+                .as_ref()
+                .is_some_and(|d| d.loading_remote)
+        {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
     }
