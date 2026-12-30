@@ -1,12 +1,14 @@
 //! Floating In-Editor Find & Replace Widget modeled on
 //! `microsoft/vscode/src/vs/editor/contrib/find/browser/findWidget.ts`.
 
+use crate::contrib::search::build_replace_string_with_case_preserved;
 use crate::ui::icons::{icon_button, paint_codicon, Codicon};
 use crate::ui::theme_bridge::ResolvedUiPalette;
 use egui::{
     pos2, vec2, Align, Color32, CornerRadius, Key, Layout, Margin, Order, Pos2, RichText, Sense,
     Stroke,
 };
+use memchr::{memchr_iter, memmem};
 use regex::RegexBuilder;
 
 /// A single match range (byte offsets + 1-based line/column) in the active editor buffer.
@@ -39,10 +41,11 @@ pub struct FindReplaceWidget {
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub use_regex: bool,
+    pub preserve_case: bool,
     pub regex_error: Option<String>,
     pub matches: Vec<FindMatch>,
     pub current_index: usize,
-    last_signature: (String, bool, bool, bool, usize),
+    last_signature: (String, bool, bool, bool, usize, u64),
 }
 
 impl FindReplaceWidget {
@@ -86,7 +89,7 @@ impl FindReplaceWidget {
             .map_err(|e| e.to_string())
     }
 
-    /// Recomputes all matches if the query, flags, or text length changed (or when forced).
+    /// Recomputes all matches if the query, flags, or text content hash changed (or when forced).
     pub fn sync_matches(&mut self, text: &str, force: bool) {
         let sig = (
             self.query.clone(),
@@ -94,6 +97,7 @@ impl FindReplaceWidget {
             self.whole_word,
             self.use_regex,
             text.len(),
+            fast_content_fingerprint(text.as_bytes()),
         );
         if !force && self.last_signature == sig {
             return;
@@ -102,49 +106,73 @@ impl FindReplaceWidget {
         self.recompute(text);
     }
 
-    /// Unconditionally recomputes every match range and 1-based line/col coordinate.
+    /// Unconditionally recomputes every match range and 1-based line/col coordinate using
+    /// SIMD `memchr`/`memmem` fast-paths for literal searches and DFA `regex` for patterns.
     pub fn recompute(&mut self, text: &str) {
         self.matches.clear();
         self.regex_error = None;
-        let re = match self.build_regex() {
-            Ok(Some(r)) => r,
-            Ok(None) => {
-                self.current_index = 0;
-                return;
-            }
-            Err(err) => {
-                self.regex_error = Some(err);
-                self.current_index = 0;
-                return;
-            }
-        };
-
-        // Precompute newline byte indices for O(log L) line lookup
-        let mut line_starts = vec![0usize];
-        for (i, b) in text.bytes().enumerate() {
-            if b == b'\n' {
-                line_starts.push(i + 1);
-            }
+        if self.query.is_empty() {
+            self.current_index = 0;
+            return;
         }
 
-        for m in re.find_iter(text) {
-            if m.start() == m.end() {
-                continue;
-            }
-            let line_idx = match line_starts.binary_search(&m.start()) {
+        // SIMD-vectorized newline byte indexing for O(log L) line lookup
+        let mut line_starts = vec![0usize];
+        for pos in memchr_iter(b'\n', text.as_bytes()) {
+            line_starts.push(pos + 1);
+        }
+
+        let push_match = |matches: &mut Vec<FindMatch>, start: usize, end: usize| {
+            let line_idx = match line_starts.binary_search(&start) {
                 Ok(idx) => idx,
                 Err(idx) => idx.saturating_sub(1),
             };
             let line_start = line_starts.get(line_idx).copied().unwrap_or(0);
-            let col = text[line_start..m.start()].chars().count() as u32 + 1;
-            self.matches.push(FindMatch {
-                start: m.start(),
-                end: m.end(),
+            let col = text[line_start..start].chars().count() as u32 + 1;
+            matches.push(FindMatch {
+                start,
+                end,
                 line: line_idx as u32 + 1,
                 col,
             });
-            if self.matches.len() >= 19_999 {
-                break;
+        };
+
+        // Fast SIMD `memmem` literal path when case-sensitive and not regex (scans GB/s!)
+        if !self.use_regex && self.case_sensitive {
+            let needle = self.query.as_bytes();
+            let bytes = text.as_bytes();
+            for start in memmem::find_iter(bytes, needle) {
+                let end = start + needle.len();
+                if self.whole_word && !is_word_boundary_span(text, start, end) {
+                    continue;
+                }
+                push_match(&mut self.matches, start, end);
+                if self.matches.len() >= 19_999 {
+                    break;
+                }
+            }
+        } else {
+            let re = match self.build_regex() {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    self.current_index = 0;
+                    return;
+                }
+                Err(err) => {
+                    self.regex_error = Some(err);
+                    self.current_index = 0;
+                    return;
+                }
+            };
+
+            for m in re.find_iter(text) {
+                if m.start() == m.end() {
+                    continue;
+                }
+                push_match(&mut self.matches, m.start(), m.end());
+                if self.matches.len() >= 19_999 {
+                    break;
+                }
             }
         }
 
@@ -181,20 +209,23 @@ impl FindReplaceWidget {
         if m.end > text.len() || !text.is_char_boundary(m.start) || !text.is_char_boundary(m.end) {
             return false;
         }
-        let replacement = if self.use_regex {
+        let matched_slice = &text[m.start..m.end];
+        let mut replacement = if self.use_regex {
             let norm = normalize_vscode_regex_replacement(&self.replace_text);
             match self.build_regex() {
-                Ok(Some(re)) => re
-                    .replace(&text[m.start..m.end], norm.as_str())
-                    .into_owned(),
+                Ok(Some(re)) => re.replace(matched_slice, norm.as_str()).into_owned(),
                 _ => self.replace_text.clone(),
             }
         } else {
             self.replace_text.clone()
         };
+        if self.preserve_case {
+            replacement = build_replace_string_with_case_preserved(matched_slice, &replacement);
+        }
         text.replace_range(m.start..m.end, &replacement);
         self.recompute(text);
         self.last_signature.4 = text.len();
+        self.last_signature.5 = fast_content_fingerprint(text.as_bytes());
         true
     }
 
@@ -207,9 +238,24 @@ impl FindReplaceWidget {
         let Ok(Some(re)) = self.build_regex() else {
             return 0;
         };
-        let replaced = if self.use_regex {
-            let norm = normalize_vscode_regex_replacement(&self.replace_text);
-            re.replace_all(text, norm.as_str()).into_owned()
+        let norm_regex = self
+            .use_regex
+            .then(|| normalize_vscode_regex_replacement(&self.replace_text));
+        let replaced = if self.preserve_case {
+            re.replace_all(text, |caps: &regex::Captures| {
+                let matched = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                let expanded = if let Some(nr) = &norm_regex {
+                    let mut buf = String::new();
+                    caps.expand(nr, &mut buf);
+                    buf
+                } else {
+                    self.replace_text.clone()
+                };
+                build_replace_string_with_case_preserved(matched, &expanded)
+            })
+            .into_owned()
+        } else if let Some(nr) = &norm_regex {
+            re.replace_all(text, nr.as_str()).into_owned()
         } else {
             re.replace_all(text, regex::NoExpand(self.replace_text.as_str()))
                 .into_owned()
@@ -217,6 +263,7 @@ impl FindReplaceWidget {
         *text = replaced;
         self.recompute(text);
         self.last_signature.4 = text.len();
+        self.last_signature.5 = fast_content_fingerprint(text.as_bytes());
         count
     }
 
@@ -368,6 +415,8 @@ impl FindReplaceWidget {
                                     if changed {
                                         self.recompute(text);
                                         self.last_signature.4 = text.len();
+                                        self.last_signature.5 =
+                                            fast_content_fingerprint(text.as_bytes());
                                         outcome.jump_to_line =
                                             self.matches.get(self.current_index).map(|m| m.line);
                                     }
@@ -459,23 +508,35 @@ impl FindReplaceWidget {
                                             .corner_radius(CornerRadius::same(2))
                                             .inner_margin(Margin::symmetric(4, 2))
                                             .show(ui, |ui| {
-                                                let resp = ui.add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut self.replace_text,
-                                                    )
-                                                    .frame(false)
-                                                    .desired_width(204.0)
-                                                    .hint_text("Replace"),
-                                                );
-                                                if self.focus_replace {
-                                                    resp.request_focus();
-                                                    self.focus_replace = false;
-                                                }
-                                                if resp.has_focus()
-                                                    && ui.input(|i| i.key_pressed(Key::Enter))
-                                                {
-                                                    enter_replace = true;
-                                                }
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+                                                    let resp = ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.replace_text,
+                                                        )
+                                                        .frame(false)
+                                                        .desired_width(182.0)
+                                                        .hint_text("Replace"),
+                                                    );
+                                                    if self.focus_replace {
+                                                        resp.request_focus();
+                                                        self.focus_replace = false;
+                                                    }
+                                                    if resp.has_focus()
+                                                        && ui.input(|i| i.key_pressed(Key::Enter))
+                                                    {
+                                                        enter_replace = true;
+                                                    }
+                                                    if option_toggle_icon(
+                                                        ui,
+                                                        Codicon::PreserveCase,
+                                                        "Preserve Case (Alt+P)",
+                                                        self.preserve_case,
+                                                        palette,
+                                                    ) {
+                                                        self.preserve_case = !self.preserve_case;
+                                                    }
+                                                });
                                             });
 
                                         if (icon_button(
@@ -606,6 +667,42 @@ fn normalize_vscode_regex_replacement(raw: &str) -> String {
     out
 }
 
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn is_word_boundary_span(text: &str, start: usize, end: usize) -> bool {
+    let left_ok = text[..start]
+        .chars()
+        .next_back()
+        .map(|c| !is_word_char(c))
+        .unwrap_or(true);
+    let right_ok = text[end..]
+        .chars()
+        .next()
+        .map(|c| !is_word_char(c))
+        .unwrap_or(true);
+    left_ok && right_ok
+}
+
+fn fast_content_fingerprint(bytes: &[u8]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut h = FNV_OFFSET ^ (bytes.len() as u64);
+    let step = (bytes.len() / 512).max(1);
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(FNV_PRIME);
+        i += step;
+    }
+    if let Some(&last) = bytes.last() {
+        h ^= last as u64;
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
 /// Ensures layout direction import stays utilized cleanly.
 #[allow(dead_code)]
 fn _keep_layout_alignment() -> (Align, Layout) {
@@ -695,5 +792,28 @@ mod tests {
         }];
         assert_eq!(find_match_highlight_at(4, &m, Some(0)), Some(true));
         assert_eq!(find_match_highlight_at(1, &m, Some(0)), None);
+    }
+
+    #[test]
+    fn find_widget_preserve_case_and_same_length_sync_work() {
+        let mut fw = FindReplaceWidget::default();
+        let mut text = "FOO Foo foo foo-bar".to_string();
+        fw.query = "foo".into();
+        fw.replace_text = "baz".into();
+        fw.preserve_case = true;
+        fw.sync_matches(&text, false);
+        assert_eq!(fw.matches.len(), 4);
+        assert_eq!(fw.replace_all(&mut text), 4);
+        assert_eq!(text, "BAZ Baz baz baz-bar");
+
+        // Same-length text edit triggers refresh cleanly via content fingerprint
+        fw.preserve_case = false;
+        fw.query = "abc".into();
+        let s1 = "xxx abc xxx";
+        fw.sync_matches(s1, false);
+        assert_eq!(fw.matches.len(), 1);
+        let s2 = "abc xxx abc"; // exact same byte length (11)
+        fw.sync_matches(s2, false);
+        assert_eq!(fw.matches.len(), 2);
     }
 }

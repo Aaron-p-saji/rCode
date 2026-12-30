@@ -382,6 +382,7 @@ impl SearchViewState {
                                     q.case_sensitive = self.case_sensitive;
                                     q.whole_word = self.whole_word;
                                     q.use_regex = self.use_regex;
+                                    q.preserve_case = self.preserve_case;
                                     match WorkspaceSearchService::replace_all(
                                         workspace_root,
                                         &q,
