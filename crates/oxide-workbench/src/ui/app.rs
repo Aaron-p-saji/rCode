@@ -22,8 +22,9 @@ use crate::ui::editor_widgets::{
 use crate::ui::explorer_view::ExplorerViewState;
 use crate::ui::extensions_view::ExtensionsMarketplaceState;
 use crate::ui::find_widget::FindReplaceWidget;
+use crate::ui::fonts::install_vscode_fonts;
 use crate::ui::icons::{
-    activity_bar_icon_button, file_type_badge, icon_button, inline_icon, paint_code_minimap,
+    activity_bar_icon_button, icon_button, inline_icon, inline_seti_file_icon, paint_code_minimap,
     paint_codicon, window_control_button, Codicon,
 };
 use crate::ui::notifications_center::{
@@ -3887,7 +3888,6 @@ impl OxideDesktopApp {
                                 } else {
                                     palette.tab_inactive_bg
                                 };
-                                let (badge, badge_col) = file_type_badge(&tab.label);
                                 let frame_resp = egui::Frame::new()
                                     .fill(fill)
                                     .inner_margin(Margin::symmetric(10, 8))
@@ -3895,20 +3895,14 @@ impl OxideDesktopApp {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
                                             if is_pinned {
-                                                ui.label(
-                                                    RichText::new("P")
-                                                        .monospace()
-                                                        .size(9.0)
-                                                        .color(palette.accent),
+                                                inline_icon(
+                                                    ui,
+                                                    Codicon::Pinned,
+                                                    12.0,
+                                                    palette.accent,
                                                 );
                                             }
-                                            ui.label(
-                                                RichText::new(badge)
-                                                    .monospace()
-                                                    .size(10.0)
-                                                    .strong()
-                                                    .color(badge_col),
-                                            );
+                                            inline_seti_file_icon(ui, &tab.label, 16.0);
                                             let lbl_resp = ui.selectable_label(
                                                 false,
                                                 RichText::new(&tab.label).size(12.5).color(
@@ -4855,14 +4849,7 @@ impl OxideDesktopApp {
                                     .inner_margin(Margin::symmetric(10, 4))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            let (sb, sc) = file_type_badge(&split_name);
-                                            ui.label(
-                                                RichText::new(sb)
-                                                    .monospace()
-                                                    .size(9.5)
-                                                    .strong()
-                                                    .color(sc),
-                                            );
+                                            inline_seti_file_icon(ui, &split_name, 16.0);
                                             ui.label(
                                                 RichText::new(&split_name)
                                                     .size(12.0)
@@ -5416,6 +5403,13 @@ pub fn launch_desktop_app(
     };
 
     let app = OxideDesktopApp::new(workbench, handler, rt_handle);
-    eframe::run_native("OxideCode", options, Box::new(move |_cc| Ok(Box::new(app))))
-        .map_err(|e| e.to_string())
+    eframe::run_native(
+        "OxideCode",
+        options,
+        Box::new(move |cc| {
+            install_vscode_fonts(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|e| e.to_string())
 }
