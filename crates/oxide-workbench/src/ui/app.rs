@@ -2031,7 +2031,7 @@ impl OxideDesktopApp {
             });
     }
 
-    /// 245px Primary Sidebar (`sidebarPart.ts`).
+    /// 245px Primary Sidebar (`microsoft/vscode/src/vs/workbench/browser/parts/sidebar/sidebarPart.ts`).
     fn render_primary_sidebar(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
         let (visible, active_view) = self
             .workbench
@@ -2043,55 +2043,71 @@ impl OxideDesktopApp {
             return;
         }
 
+        let max_w = (ctx.screen_rect().width() * 0.45).max(260.0);
         SidePanel::left("oxide_primary_sidebar")
             .resizable(true)
-            .default_width(245.0)
-            .min_width(185.0)
+            .default_width(250.0)
+            .width_range(170.0..=max_w)
             .frame(
                 egui::Frame::new()
                     .fill(palette.sidebar_bg)
                     .inner_margin(Margin::symmetric(0, 0)),
             )
             .show(ctx, |ui| {
-                let rect = ui.max_rect();
+                // Lock the SidePanel's min_rect strictly to its current user-dragged bounds and
+                // render children in an isolated clipped child UI so switching between Explorer,
+                // Search, Source Control, Debug, and Extensions NEVER auto-resizes sidebar width!
+                let panel_rect = ui.max_rect();
+                ui.allocate_exact_size(panel_rect.size(), Sense::hover());
                 ui.painter().line_segment(
-                    [rect.right_top(), rect.right_bottom()],
+                    [panel_rect.right_top(), panel_rect.right_bottom()],
                     Stroke::new(1.0_f32, palette.border),
                 );
 
-                match active_view {
-                    ActivityView::Explorer => self.render_explorer_panel(ctx, ui, palette),
-                    ActivityView::Search => self.render_search_panel(ctx, ui, palette),
-                    ActivityView::SourceControl => {
-                        egui::Frame::new()
-                            .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| self.render_git_panel(ui, palette));
-                    }
-                    ActivityView::RunAndDebug => {
-                        egui::Frame::new()
-                            .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| self.render_debug_panel(ui, palette));
-                    }
-                    ActivityView::Extensions => {
-                        let mut activate_req: Option<String> = None;
-                        egui::Frame::new()
-                            .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                self.marketplace.render_sidebar(
-                                    ui,
-                                    palette,
-                                    &self.workbench,
-                                    &self.handler,
-                                    &self.rt_handle,
-                                    &mut activate_req,
-                                );
-                            });
-                        if let Some(id) = activate_req {
-                            self.activate_extension_async(id);
+                ui.allocate_new_ui(
+                    UiBuilder::new()
+                        .max_rect(panel_rect)
+                        .layout(Layout::top_down(Align::Min)),
+                    |ui| {
+                        ui.set_clip_rect(panel_rect);
+                        ui.set_max_width(panel_rect.width());
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+
+                        match active_view {
+                            ActivityView::Explorer => self.render_explorer_panel(ctx, ui, palette),
+                            ActivityView::Search => self.render_search_panel(ctx, ui, palette),
+                            ActivityView::SourceControl => {
+                                egui::Frame::new()
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .show(ui, |ui| self.render_git_panel(ui, palette));
+                            }
+                            ActivityView::RunAndDebug => {
+                                egui::Frame::new()
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .show(ui, |ui| self.render_debug_panel(ui, palette));
+                            }
+                            ActivityView::Extensions => {
+                                let mut activate_req: Option<String> = None;
+                                egui::Frame::new()
+                                    .inner_margin(Margin::symmetric(8, 8))
+                                    .show(ui, |ui| {
+                                        self.marketplace.render_sidebar(
+                                            ui,
+                                            palette,
+                                            &self.workbench,
+                                            &self.handler,
+                                            &self.rt_handle,
+                                            &mut activate_req,
+                                        );
+                                    });
+                                if let Some(id) = activate_req {
+                                    self.activate_extension_async(id);
+                                }
+                            }
+                            ActivityView::Custom(_) => {}
                         }
-                    }
-                    ActivityView::Custom(_) => {}
-                }
+                    },
+                );
             });
     }
 
@@ -2170,19 +2186,31 @@ impl OxideDesktopApp {
 
         let root = self.workspace_root();
         let mut outcome = Default::default();
+        let max_w = (ctx.screen_rect().width() * 0.45).max(280.0);
         SidePanel::right("oxide_secondary_sidebar")
             .resizable(true)
             .default_width(340.0)
-            .min_width(240.0)
+            .width_range(220.0..=max_w)
             .frame(
                 egui::Frame::new()
                     .fill(palette.sidebar_bg)
                     .inner_margin(Margin::same(0)),
             )
             .show(ctx, |ui| {
-                outcome = self
-                    .auxiliary_bar
-                    .render(ui, ctx, palette, &self.workbench, &root);
+                let panel_rect = ui.max_rect();
+                ui.allocate_exact_size(panel_rect.size(), Sense::hover());
+                ui.allocate_new_ui(
+                    UiBuilder::new()
+                        .max_rect(panel_rect)
+                        .layout(Layout::top_down(Align::Min)),
+                    |ui| {
+                        ui.set_clip_rect(panel_rect);
+                        ui.set_max_width(panel_rect.width());
+                        outcome =
+                            self.auxiliary_bar
+                                .render(ui, ctx, palette, &self.workbench, &root);
+                    },
+                );
             });
 
         if outcome.close_bar {
@@ -2839,10 +2867,11 @@ impl OxideDesktopApp {
             .map(|d| d.counts())
             .unwrap_or((0, 0));
 
+        let max_h = (ctx.screen_rect().height() * 0.65).max(180.0);
         TopBottomPanel::bottom("oxide_bottom_panel")
             .resizable(true)
             .default_height(230.0)
-            .min_height(120.0)
+            .height_range(120.0..=max_h)
             .frame(
                 egui::Frame::new()
                     .fill(palette.panel_bg)
