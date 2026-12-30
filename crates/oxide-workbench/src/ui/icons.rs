@@ -163,6 +163,8 @@ pub enum Codicon {
     CommentDiscussion,
     Plus,
     SplitRight,
+    Book,
+    OpenPreview,
     MoreDots,
     CaseSensitive,
     WholeWord,
@@ -274,6 +276,8 @@ impl Codicon {
             Self::CommentDiscussion => 0xEAC7,  // comment-discussion
             Self::Plus => 0xEA60,               // plus
             Self::SplitRight => 0xEB56,         // split-horizontal
+            Self::Book => 0xEAA4,               // book
+            Self::OpenPreview => 0xEB28,        // open-preview
             Self::MoreDots => 0xEA7C,           // ellipsis
             Self::CaseSensitive => 0xEAB1,      // case-sensitive
             Self::WholeWord => 0xEB7E,          // whole-word
@@ -541,6 +545,7 @@ pub fn file_type_badge(filename: &str) -> (&'static str, Color32) {
         "json" | "jsonc" => ("{}", Color32::from_rgb(0xCB, 0xCB, 0x41)),
         "toml" => ("TM", Color32::from_rgb(0x9C, 0x42, 0x21)),
         "md" | "markdown" => ("MD", Color32::from_rgb(0x51, 0x9A, 0xBA)),
+        "mdx" => ("MDX", Color32::from_rgb(0xF9, 0xAC, 0x00)),
         "py" => ("PY", Color32::from_rgb(0x35, 0x72, 0xA5)),
         "html" | "htm" => ("<>", Color32::from_rgb(0xE3, 0x4C, 0x26)),
         "css" | "scss" => ("#", Color32::from_rgb(0x56, 0x3D, 0x7C)),

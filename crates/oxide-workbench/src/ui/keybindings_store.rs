@@ -935,6 +935,20 @@ pub const BUILTIN_VSCODE_KEYBINDINGS: &[BuiltinKeybindingSpec] = &[
         when: None,
         category: "Display & Views",
     },
+    BuiltinKeybindingSpec {
+        command_id: "markdown.showPreview",
+        label: "Markdown / MDX: Open Preview",
+        keys: "Ctrl+Shift+V",
+        when: None,
+        category: "Display & Views",
+    },
+    BuiltinKeybindingSpec {
+        command_id: "markdown.showPreviewToSide",
+        label: "Markdown / MDX: Open Preview to the Side",
+        keys: "Ctrl+K V",
+        when: None,
+        category: "Display & Views",
+    },
     // --- Debug (8) ---
     BuiltinKeybindingSpec {
         command_id: "editor.debug.action.toggleBreakpoint",
