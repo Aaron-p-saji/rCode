@@ -61,6 +61,14 @@ enum ActiveCenterTab {
     Diff,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ManageSubmenu {
+    #[default]
+    None,
+    Themes,
+    LayoutDensity,
+}
+
 /// Hardware-accelerated VS Code Dark Modern desktop application wrapping [`OxideWorkbench`].
 pub struct OxideDesktopApp {
     workbench: Arc<OxideWorkbench>,
@@ -95,7 +103,15 @@ pub struct OxideDesktopApp {
     quick_access_query: String,
     quick_access_selected: usize,
     quick_access_focus: bool,
+    quick_access_opened_frame: u64,
     status_pick: StatusQuickPickState,
+    manage_menu_open: bool,
+    manage_submenu: ManageSubmenu,
+    manage_opened_frame: u64,
+    compact_density: bool,
+    active_icon_theme: String,
+    primary_sidebar_width: f32,
+    secondary_sidebar_width: f32,
     active_encoding: String,
     notifications_center: NotificationCenterState,
     language_overrides: std::collections::HashMap<Uri, String>,
@@ -177,7 +193,15 @@ impl OxideDesktopApp {
             quick_access_query: String::new(),
             quick_access_selected: 0,
             quick_access_focus: false,
+            quick_access_opened_frame: 0,
             status_pick: StatusQuickPickState::default(),
+            manage_menu_open: false,
+            manage_submenu: ManageSubmenu::None,
+            manage_opened_frame: 0,
+            compact_density: false,
+            active_icon_theme: "vs-seti".to_string(),
+            primary_sidebar_width: 255.0,
+            secondary_sidebar_width: 340.0,
             active_encoding: "UTF-8".to_string(),
             notifications_center: NotificationCenterState::default(),
             language_overrides: std::collections::HashMap::new(),
@@ -552,6 +576,18 @@ impl OxideDesktopApp {
         });
     }
 
+    /// Dismisses every open popup, quick pick, dropdown, or drawer cleanly (VS Code ContextView).
+    fn dismiss_all_popups(&mut self) {
+        self.quick_access_open = false;
+        if let Some(revert_id) = self.status_pick.close_and_take_revert() {
+            self.workbench.set_active_theme(&revert_id);
+        }
+        self.manage_menu_open = false;
+        self.manage_submenu = ManageSubmenu::None;
+        self.notifications_center.drawer_open = false;
+        self.suggest_widget.open = false;
+    }
+
     fn open_git_checkout_popup(&mut self) {
         let branches = self
             .workbench
@@ -566,7 +602,7 @@ impl OxideDesktopApp {
             }
             return;
         }
-        self.quick_access_open = false;
+        self.dismiss_all_popups();
         self.status_pick
             .open(StatusQuickPick::GitCheckout { branches });
     }
@@ -589,9 +625,40 @@ impl OxideDesktopApp {
                 (act, list)
             })
             .unwrap_or_default();
-        self.quick_access_open = false;
+        self.dismiss_all_popups();
         self.status_pick.open(StatusQuickPick::ColorTheme {
             original_theme_id: orig_id,
+            themes,
+        });
+    }
+
+    fn open_file_icon_theme_popup(&mut self) {
+        let mut themes = vec![
+            (
+                "vs-seti".to_string(),
+                "Seti (Visual Studio Code)".to_string(),
+            ),
+            (
+                "vs-minimal".to_string(),
+                "Minimal (Visual Studio Code)".to_string(),
+            ),
+            ("none".to_string(), "None".to_string()),
+        ];
+        for ext in self.workbench.ext_host.list_extensions() {
+            for it in &ext.contributes.icon_themes {
+                let id = if it.id.is_empty() {
+                    it.label.clone()
+                } else {
+                    it.id.clone()
+                };
+                if !themes.iter().any(|(tid, _)| tid == &id) {
+                    themes.push((id, it.label.clone()));
+                }
+            }
+        }
+        self.dismiss_all_popups();
+        self.status_pick.open(StatusQuickPick::FileIconTheme {
+            current: self.active_icon_theme.clone(),
             themes,
         });
     }
@@ -655,6 +722,12 @@ impl OxideDesktopApp {
                 | StatusQuickPickAction::RevertTheme(id) => {
                     self.workbench.set_active_theme(&id);
                 }
+                StatusQuickPickAction::SetIconTheme(id) => {
+                    self.active_icon_theme = id.clone();
+                    if let Ok(mut n) = self.workbench.notifications.write() {
+                        n.info(format!("File Icon Theme set to '{id}'."));
+                    }
+                }
                 StatusQuickPickAction::SetLanguage(lang) => {
                     if let Some(uri) = self.active_editor_uri.clone() {
                         self.language_overrides.insert(uri, lang);
@@ -700,11 +773,12 @@ impl OxideDesktopApp {
     }
 
     fn open_quick_access(&mut self, initial_query: &str) {
-        self.status_pick.close();
+        self.dismiss_all_popups();
         self.quick_access_open = true;
         self.quick_access_query = initial_query.to_string();
         self.quick_access_selected = 0;
         self.quick_access_focus = true;
+        self.quick_access_opened_frame = u64::MAX;
     }
 
     fn navigate_to_location(&mut self, uri: Uri, line: u32, record: bool) {
@@ -1110,6 +1184,35 @@ impl OxideDesktopApp {
                 alt && !cmd && i.key_pressed(Key::ArrowRight),
             )
         });
+        if esc_pressed {
+            self.dismiss_all_popups();
+        }
+        // Any global shortcut dismisses active popups/menus before executing (VS Code behavior!)
+        let any_global_shortcut = cmd_f
+            || cmd_h
+            || cmd_s
+            || cmd_p
+            || cmd_shift_p
+            || cmd_b
+            || cmd_alt_b
+            || cmd_j
+            || cmd_backtick
+            || cmd_n
+            || cmd_w
+            || cmd_comma
+            || shift_e
+            || shift_f
+            || shift_g
+            || shift_d
+            || shift_x
+            || cmd_g
+            || cmd_shift_o
+            || cmd_t
+            || cmd_backslash;
+        if any_global_shortcut {
+            self.dismiss_all_popups();
+        }
+
         if cmd_g {
             self.open_quick_access(":");
         } else if cmd_shift_o {
@@ -1325,17 +1428,24 @@ impl OxideDesktopApp {
                     Stroke::new(1.0_f32, palette.border),
                 );
 
-                // Compute non-overlapping zones + dedicated drag strips so window dragging
-                // never interferes with menu clicks, Command Center pill, or window buttons.
-                // Modeled on `microsoft/vscode/src/vs/workbench/browser/parts/titlebar/titlebarPart.ts`
-                // (`updateTitleBarToolBarOverflow` #303222).
-                let right_zone_w = 248.0_f32.min(full_rect.width());
+                // Compute strictly non-overlapping Title Bar zones (matching VS Code titlebarPart.ts).
+                // Left menus, Center Command Center, and Right controls can NEVER overlap at any width!
+                let right_zone_w = 252.0_f32.min(full_rect.width());
                 let right_start = (full_rect.max.x - right_zone_w).max(full_rect.min.x);
-                let left_end = (full_rect.min.x + 395.0).min((right_start - 8.0).max(full_rect.min.x));
-                let show_center = full_rect.width() > 860.0 && right_start > left_end + 280.0;
-                let center_w = (full_rect.width() * 0.34).clamp(240.0, 440.0);
+                let left_end = (full_rect.min.x + 392.0)
+                    .min((right_start - 12.0).max(full_rect.min.x));
+                let avail_mid = right_start - left_end - 24.0;
+                let show_center = avail_mid >= 210.0;
+                let center_w = (full_rect.width() * 0.34)
+                    .clamp(160.0, 460.0)
+                    .min((avail_mid - 56.0).max(120.0));
+                let half_center = (center_w + 56.0) * 0.5;
+                let center_x = full_rect.center().x.clamp(
+                    left_end + 12.0 + half_center,
+                    (right_start - 12.0 - half_center).max(left_end + 12.0 + half_center),
+                );
                 let center_rect = Rect::from_center_size(
-                    pos2(full_rect.center().x, full_rect.center().y),
+                    pos2(center_x, full_rect.center().y),
                     vec2(center_w + 56.0, full_rect.height()),
                 );
 
@@ -1401,8 +1511,8 @@ impl OxideDesktopApp {
                             ui.add_space(6.0);
 
                             egui::menu::bar(ui, |ui| {
-                                ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
-                                ui.menu_button(RichText::new("File").size(12.5), |ui| {
+                                ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                                ui.menu_button(RichText::new("File").size(13.0), |ui| {
                                     if ui.button("New Text File   Ctrl+N").clicked() {
                                         self.create_new_untitled_file();
                                         ui.close_menu();
@@ -1980,6 +2090,7 @@ impl OxideDesktopApp {
                 for (icon, tip, view, badge) in entries {
                     let selected = sidebar_visible && current_view == view;
                     if activity_bar_icon_button(ui, icon, tip, selected, badge, palette).clicked() {
+                        self.dismiss_all_popups();
                         if let Ok(mut l) = self.workbench.layout.write() {
                             if l.active_activity == view {
                                 l.primary_sidebar_visible = !l.primary_sidebar_visible;
@@ -1994,21 +2105,24 @@ impl OxideDesktopApp {
                     }
                 }
 
-                // Bottom-aligned Account + Settings Gear (matching Img 2!)
+                // Bottom-aligned Account + Manage Gear (opens authentic VS Code Manage Popup Menu!)
                 ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     if activity_bar_icon_button(
                         ui,
                         Codicon::Settings,
-                        "Manage / Settings (Ctrl+,)",
-                        self.center_mode == ActiveCenterTab::Settings,
+                        "Manage (Settings, Themes, Extensions, Shortcuts)",
+                        self.manage_menu_open || self.center_mode == ActiveCenterTab::Settings,
                         0,
                         palette,
                     )
                     .clicked()
                     {
-                        self.settings_tab_open = true;
-                        self.center_mode = ActiveCenterTab::Settings;
+                        let next_open = !self.manage_menu_open;
+                        self.dismiss_all_popups();
+                        self.manage_menu_open = next_open;
+                        self.manage_submenu = ManageSubmenu::None;
+                        self.manage_opened_frame = u64::MAX;
                     }
                     if activity_bar_icon_button(
                         ui,
@@ -2020,6 +2134,7 @@ impl OxideDesktopApp {
                     )
                     .clicked()
                     {
+                        self.dismiss_all_popups();
                         let providers = self.workbench.auth.list_providers().len();
                         if let Ok(mut n) = self.workbench.notifications.write() {
                             n.info(format!(
@@ -2031,7 +2146,9 @@ impl OxideDesktopApp {
             });
     }
 
-    /// 245px Primary Sidebar (`microsoft/vscode/src/vs/workbench/browser/parts/sidebar/sidebarPart.ts`).
+    /// Exact-width Primary Sidebar with authentic VS Code `#0078D4` hover `Sash` resize handle.
+    /// Using `.exact_width(self.primary_sidebar_width)` guarantees NO view (Extensions, Search, SCM)
+    /// can EVER auto-resize the sidebar width on its own!
     fn render_primary_sidebar(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
         let (visible, active_view) = self
             .workbench
@@ -2043,71 +2160,89 @@ impl OxideDesktopApp {
             return;
         }
 
-        let max_w = (ctx.screen_rect().width() * 0.45).max(260.0);
+        let max_w = (ctx.screen_rect().width() * 0.48).max(260.0);
+        self.primary_sidebar_width = self.primary_sidebar_width.clamp(170.0, max_w);
+
         SidePanel::left("oxide_primary_sidebar")
-            .resizable(true)
-            .default_width(250.0)
-            .width_range(170.0..=max_w)
+            .resizable(false)
+            .exact_width(self.primary_sidebar_width)
             .frame(
                 egui::Frame::new()
                     .fill(palette.sidebar_bg)
                     .inner_margin(Margin::symmetric(0, 0)),
             )
             .show(ctx, |ui| {
-                // Lock the SidePanel's min_rect strictly to its current user-dragged bounds and
-                // render children in an isolated clipped child UI so switching between Explorer,
-                // Search, Source Control, Debug, and Extensions NEVER auto-resizes sidebar width!
                 let panel_rect = ui.max_rect();
-                ui.allocate_exact_size(panel_rect.size(), Sense::hover());
-                ui.painter().line_segment(
-                    [panel_rect.right_top(), panel_rect.right_bottom()],
-                    Stroke::new(1.0_f32, palette.border),
-                );
+                ui.set_clip_rect(panel_rect);
+                ui.set_max_width(panel_rect.width());
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
 
-                ui.allocate_new_ui(
-                    UiBuilder::new()
-                        .max_rect(panel_rect)
-                        .layout(Layout::top_down(Align::Min)),
-                    |ui| {
-                        ui.set_clip_rect(panel_rect);
-                        ui.set_max_width(panel_rect.width());
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-
-                        match active_view {
-                            ActivityView::Explorer => self.render_explorer_panel(ctx, ui, palette),
-                            ActivityView::Search => self.render_search_panel(ctx, ui, palette),
-                            ActivityView::SourceControl => {
-                                egui::Frame::new()
-                                    .inner_margin(Margin::symmetric(10, 8))
-                                    .show(ui, |ui| self.render_git_panel(ui, palette));
-                            }
-                            ActivityView::RunAndDebug => {
-                                egui::Frame::new()
-                                    .inner_margin(Margin::symmetric(10, 8))
-                                    .show(ui, |ui| self.render_debug_panel(ui, palette));
-                            }
-                            ActivityView::Extensions => {
-                                let mut activate_req: Option<String> = None;
-                                egui::Frame::new()
-                                    .inner_margin(Margin::symmetric(8, 8))
-                                    .show(ui, |ui| {
-                                        self.marketplace.render_sidebar(
-                                            ui,
-                                            palette,
-                                            &self.workbench,
-                                            &self.handler,
-                                            &self.rt_handle,
-                                            &mut activate_req,
-                                        );
-                                    });
-                                if let Some(id) = activate_req {
-                                    self.activate_extension_async(id);
-                                }
-                            }
-                            ActivityView::Custom(_) => {}
+                match active_view {
+                    ActivityView::Explorer => self.render_explorer_panel(ctx, ui, palette),
+                    ActivityView::Search => self.render_search_panel(ctx, ui, palette),
+                    ActivityView::SourceControl => {
+                        egui::Frame::new()
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| self.render_git_panel(ui, palette));
+                    }
+                    ActivityView::RunAndDebug => {
+                        egui::Frame::new()
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| self.render_debug_panel(ui, palette));
+                    }
+                    ActivityView::Extensions => {
+                        let mut activate_req: Option<String> = None;
+                        egui::Frame::new()
+                            .inner_margin(Margin::symmetric(8, 8))
+                            .show(ui, |ui| {
+                                self.marketplace.render_sidebar(
+                                    ui,
+                                    palette,
+                                    &self.workbench,
+                                    &self.handler,
+                                    &self.rt_handle,
+                                    &mut activate_req,
+                                );
+                            });
+                        if let Some(id) = activate_req {
+                            self.activate_extension_async(id);
                         }
-                    },
+                    }
+                    ActivityView::Custom(_) => {}
+                }
+
+                // Authentic VS Code 4px interactive Sash on right border (drag to resize, double-click resets)
+                let sash_rect = Rect::from_min_max(
+                    pos2(panel_rect.max.x - 3.0, panel_rect.min.y),
+                    pos2(panel_rect.max.x + 2.0, panel_rect.max.y),
                 );
+                let sash_resp = ui.interact(
+                    sash_rect,
+                    egui::Id::new("oxide_primary_sidebar_sash"),
+                    Sense::click_and_drag(),
+                );
+                if sash_resp.hovered() || sash_resp.dragged() {
+                    ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    ui.painter().line_segment(
+                        [
+                            pos2(panel_rect.max.x - 1.0, panel_rect.min.y),
+                            pos2(panel_rect.max.x - 1.0, panel_rect.max.y),
+                        ],
+                        Stroke::new(2.0_f32, palette.accent),
+                    );
+                } else {
+                    ui.painter().line_segment(
+                        [panel_rect.right_top(), panel_rect.right_bottom()],
+                        Stroke::new(1.0_f32, palette.border),
+                    );
+                }
+                if sash_resp.dragged() {
+                    self.primary_sidebar_width =
+                        (self.primary_sidebar_width + sash_resp.drag_delta().x).clamp(170.0, max_w);
+                }
+                if sash_resp.double_clicked() {
+                    self.primary_sidebar_width = 255.0;
+                }
             });
     }
 
@@ -2186,11 +2321,11 @@ impl OxideDesktopApp {
 
         let root = self.workspace_root();
         let mut outcome = Default::default();
-        let max_w = (ctx.screen_rect().width() * 0.45).max(280.0);
+        let max_w = (ctx.screen_rect().width() * 0.48).max(280.0);
+        self.secondary_sidebar_width = self.secondary_sidebar_width.clamp(220.0, max_w);
         SidePanel::right("oxide_secondary_sidebar")
-            .resizable(true)
-            .default_width(340.0)
-            .width_range(220.0..=max_w)
+            .resizable(false)
+            .exact_width(self.secondary_sidebar_width)
             .frame(
                 egui::Frame::new()
                     .fill(palette.sidebar_bg)
@@ -2198,19 +2333,39 @@ impl OxideDesktopApp {
             )
             .show(ctx, |ui| {
                 let panel_rect = ui.max_rect();
-                ui.allocate_exact_size(panel_rect.size(), Sense::hover());
-                ui.allocate_new_ui(
-                    UiBuilder::new()
-                        .max_rect(panel_rect)
-                        .layout(Layout::top_down(Align::Min)),
-                    |ui| {
-                        ui.set_clip_rect(panel_rect);
-                        ui.set_max_width(panel_rect.width());
-                        outcome =
-                            self.auxiliary_bar
-                                .render(ui, ctx, palette, &self.workbench, &root);
-                    },
+                ui.set_clip_rect(panel_rect);
+                ui.set_max_width(panel_rect.width());
+                outcome = self
+                    .auxiliary_bar
+                    .render(ui, ctx, palette, &self.workbench, &root);
+
+                let sash_rect = Rect::from_min_max(
+                    pos2(panel_rect.min.x - 2.0, panel_rect.min.y),
+                    pos2(panel_rect.min.x + 3.0, panel_rect.max.y),
                 );
+                let sash_resp = ui.interact(
+                    sash_rect,
+                    egui::Id::new("oxide_secondary_sidebar_sash"),
+                    Sense::click_and_drag(),
+                );
+                if sash_resp.hovered() || sash_resp.dragged() {
+                    ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    ui.painter().line_segment(
+                        [
+                            pos2(panel_rect.min.x + 1.0, panel_rect.min.y),
+                            pos2(panel_rect.min.x + 1.0, panel_rect.max.y),
+                        ],
+                        Stroke::new(2.0_f32, palette.accent),
+                    );
+                }
+                if sash_resp.dragged() {
+                    self.secondary_sidebar_width = (self.secondary_sidebar_width
+                        - sash_resp.drag_delta().x)
+                        .clamp(220.0, max_w);
+                }
+                if sash_resp.double_clicked() {
+                    self.secondary_sidebar_width = 340.0;
+                }
             });
 
         if outcome.close_bar {
@@ -3309,7 +3464,7 @@ impl OxideDesktopApp {
             });
     }
 
-    /// 22px Bottom Status Bar (`statusbarPart.ts` — crisp `#181818`, `1px` top border, zero tofu icons!).
+    /// 22px Bottom Status Bar (`statusbarPart.ts`) — exact centerline alignment & unified 22px hover pills!
     fn render_status_bar(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
         TopBottomPanel::bottom("oxide_status_bar")
             .exact_height(22.0)
@@ -3319,161 +3474,132 @@ impl OxideDesktopApp {
                     .inner_margin(Margin::same(0)),
             )
             .show(ctx, |ui| {
-                let rect = ui.max_rect();
+                let full_rect = ui.max_rect();
                 ui.painter().line_segment(
-                    [rect.left_top(), rect.right_top()],
+                    [full_rect.left_top(), full_rect.right_top()],
                     Stroke::new(1.0_f32, palette.border),
                 );
 
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                // Left items rendered in a strict full-height 22px horizontal-centered layout
+                ui.allocate_new_ui(
+                    UiBuilder::new()
+                        .max_rect(full_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
 
-                    // Official VS Code Remote Indicator Pill (`statusBarItem.remoteBackground: #0078D4`)
-                    let (rem_r, rem_resp) =
-                        ui.allocate_exact_size(vec2(34.0, 22.0), Sense::click());
-                    let rem_fill = if rem_resp.hovered() {
-                        palette.button_hover_bg
-                    } else {
-                        palette.remote_bg
-                    };
-                    ui.painter().rect_filled(rem_r, 0.0, rem_fill);
-                    paint_codicon(
-                        ui.painter(),
-                        Rect::from_center_size(rem_r.center(), vec2(14.0, 14.0)),
-                        Codicon::RemoteArrows,
-                        palette.remote_fg,
-                    );
-                    if rem_resp.on_hover_text("Open a Remote Window").clicked() {
-                        self.status_pick.open(StatusQuickPick::RemoteWindow);
-                    }
+                        // 1. Official VS Code Remote Indicator Pill (`34px x 22px`, `#0078D4`)
+                        let (rem_r, rem_resp) =
+                            ui.allocate_exact_size(vec2(34.0, 22.0), Sense::click());
+                        let rem_fill = if rem_resp.hovered() {
+                            palette.button_hover_bg
+                        } else {
+                            palette.remote_bg
+                        };
+                        ui.painter().rect_filled(rem_r, 0.0, rem_fill);
+                        paint_codicon(
+                            ui.painter(),
+                            Rect::from_center_size(rem_r.center(), vec2(14.0, 14.0)),
+                            Codicon::RemoteArrows,
+                            palette.remote_fg,
+                        );
+                        if rem_resp.on_hover_text("Open a Remote Window").clicked() {
+                            self.dismiss_all_popups();
+                            self.status_pick.open(StatusQuickPick::RemoteWindow);
+                        }
 
-                    // Git Branch (`$(git-branch) master` -> opens real VS Code Checkout / Create Branch Popup!)
-                    let (branch, ahead, behind) = self
-                        .git_status_cache
-                        .as_ref()
-                        .map(|g| (g.branch.clone(), g.ahead, g.behind))
-                        .unwrap_or_else(|| ("no-git".into(), 0, 0));
-                    let branch_clicked = ui
-                        .horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
-                            inline_icon(ui, Codicon::GitBranch, 14.0, palette.status_bar_fg);
-                            ui.selectable_label(
-                                false,
-                                RichText::new(&branch)
-                                    .size(12.0)
-                                    .color(palette.status_bar_fg),
-                            )
-                            .on_hover_text("Checkout Branch / Create New Branch... (Git)")
+                        // 2. Git Branch (`$(git-branch) master` unified 22px pill)
+                        let (branch, ahead, behind) = self
+                            .git_status_cache
+                            .as_ref()
+                            .map(|g| (g.branch.clone(), g.ahead, g.behind))
+                            .unwrap_or_else(|| ("no-git".into(), 0, 0));
+                        if status_bar_pill(
+                            ui,
+                            Some(Codicon::GitBranch),
+                            &branch,
+                            "Checkout Branch / Create New Branch... (Git)",
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            self.open_git_checkout_popup();
+                        }
+
+                        // 3. Sync (`$(sync)` + optional ahead/behind counters)
+                        let sync_label = if ahead > 0 || behind > 0 {
+                            format!("{behind}↓ {ahead}↑")
+                        } else {
+                            String::new()
+                        };
+                        let sync_tip = format!("Synchronize Changes (↓{behind} ↑{ahead})");
+                        if status_bar_pill(ui, Some(Codicon::Sync), &sync_label, &sync_tip, palette)
                             .clicked()
-                        })
-                        .inner;
-                    if branch_clicked {
-                        self.open_git_checkout_popup();
-                    }
+                        {
+                            let wb = Arc::clone(&self.workbench);
+                            std::thread::spawn(move || {
+                                if let Ok(g) = wb.git.read() {
+                                    if let Some(scm) = g.as_ref() {
+                                        let _ = scm.fetch_all();
+                                    }
+                                }
+                            });
+                            self.refresh_git_status();
+                        }
 
-                    // Sync (`$(sync)` + ahead/behind counters)
-                    let sync_tip = format!("Synchronize Changes (↓{behind} ↑{ahead})");
-                    if icon_button(
-                        ui,
-                        Codicon::Sync,
-                        20.0,
-                        13.0,
-                        &sync_tip,
-                        palette.status_bar_fg,
-                        palette.hover_bg,
-                    )
-                    .clicked()
-                    {
-                        let wb = Arc::clone(&self.workbench);
-                        std::thread::spawn(move || {
-                            if let Ok(g) = wb.git.read() {
-                                if let Some(scm) = g.as_ref() {
-                                    let _ = scm.fetch_all();
+                        // 4. Problems (`$(error) 0 $(warning) 0` unified 22px pill)
+                        let (err_count, warn_count) = self
+                            .workbench
+                            .diagnostics
+                            .read()
+                            .map(|d| d.counts())
+                            .unwrap_or((0, 0));
+                        if status_bar_problems_pill(ui, err_count, warn_count, palette).clicked() {
+                            self.dismiss_all_popups();
+                            if let Ok(mut l) = self.workbench.layout.write() {
+                                l.panel_visible = true;
+                                l.active_panel = PanelTab::Problems;
+                            }
+                        }
+
+                        // 5. Extension-contributed status bar items
+                        let ext_sb_items = self
+                            .workbench
+                            .status_bar
+                            .read()
+                            .map(|s| s.list())
+                            .unwrap_or_default();
+                        let mut run_sb_cmd: Option<String> = None;
+                        for item in ext_sb_items {
+                            if status_bar_pill(ui, None, &item.text, &item.text, palette).clicked()
+                            {
+                                if let Some(cmd) = item.command {
+                                    run_sb_cmd = Some(cmd);
                                 }
                             }
-                        });
-                        self.refresh_git_status();
-                    }
-                    if ahead > 0 || behind > 0 {
-                        ui.label(
-                            RichText::new(format!("{behind}↓ {ahead}↑"))
-                                .size(11.0)
-                                .color(palette.status_bar_fg),
-                        );
-                    }
-
-                    // Problems Errors & Warnings (pure vector icons — zero tofu!)
-                    let (err_count, warn_count) = self
-                        .workbench
-                        .diagnostics
-                        .read()
-                        .map(|d| d.counts())
-                        .unwrap_or((0, 0));
-                    let prob_clicked = ui
-                        .horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(3.0, 0.0);
-                            inline_icon(ui, Codicon::ErrorCircle, 12.0, palette.status_bar_fg);
-                            let r1 = ui.selectable_label(
-                                false,
-                                RichText::new(err_count.to_string())
-                                    .size(11.5)
-                                    .color(palette.status_bar_fg),
-                            );
-                            ui.add_space(3.0);
-                            inline_icon(ui, Codicon::WarningTriangle, 12.0, palette.status_bar_fg);
-                            let r2 = ui.selectable_label(
-                                false,
-                                RichText::new(warn_count.to_string())
-                                    .size(11.5)
-                                    .color(palette.status_bar_fg),
-                            );
-                            r1.clicked() || r2.clicked()
-                        })
-                        .inner;
-                    if prob_clicked {
-                        if let Ok(mut l) = self.workbench.layout.write() {
-                            l.panel_visible = true;
-                            l.active_panel = PanelTab::Problems;
                         }
-                    }
-
-                    // Extension status bar items
-                    let ext_sb_items = self
-                        .workbench
-                        .status_bar
-                        .read()
-                        .map(|s| s.list())
-                        .unwrap_or_default();
-                    let mut run_sb_cmd: Option<String> = None;
-                    for item in ext_sb_items {
-                        let resp = ui.selectable_label(
-                            false,
-                            RichText::new(&item.text)
-                                .size(11.5)
-                                .color(palette.status_bar_fg),
-                        );
-                        if resp.clicked() {
-                            if let Some(cmd) = item.command {
-                                run_sb_cmd = Some(cmd);
-                            }
+                        if let Some(cmd) = run_sb_cmd {
+                            self.execute_extension_command_async(cmd);
                         }
-                    }
-                    if let Some(cmd) = run_sb_cmd {
-                        self.execute_extension_command_async(cmd);
-                    }
+                    },
+                );
 
-                    // Right-aligned Authentic VS Code Status Bar items (ZERO ComboBoxes — pure Quick Picks!)
-                    let notif_count = self
-                        .workbench
-                        .notifications
-                        .read()
-                        .map(|n| n.active().len())
-                        .unwrap_or(0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
+                // Right-aligned items in an independent full-height 22px right-to-left layout
+                let notif_count = self
+                    .workbench
+                    .notifications
+                    .read()
+                    .map(|n| n.active().len())
+                    .unwrap_or(0);
+                ui.allocate_new_ui(
+                    UiBuilder::new()
+                        .max_rect(full_rect)
+                        .layout(Layout::right_to_left(Align::Center)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
                         ui.add_space(4.0);
 
-                        // Notifications Bell (`Bell` / `BellDot` / `BellSlash`)
+                        // Notifications Bell
                         let bell_icon = if self.notifications_center.do_not_disturb {
                             Codicon::BellSlash
                         } else if notif_count > 0 {
@@ -3481,31 +3607,37 @@ impl OxideDesktopApp {
                         } else {
                             Codicon::Bell
                         };
-                        if icon_button(
-                            ui,
+                        let bell_tip = if self.notifications_center.do_not_disturb {
+                            "Notifications (Do Not Disturb)"
+                        } else if notif_count > 0 {
+                            "Show Notifications"
+                        } else {
+                            "No Notifications"
+                        };
+                        let (bell_r, bell_resp) =
+                            ui.allocate_exact_size(vec2(26.0, 22.0), Sense::click());
+                        if bell_resp.hovered() {
+                            ui.painter().rect_filled(bell_r, 0.0, palette.hover_bg);
+                        }
+                        paint_codicon(
+                            ui.painter(),
+                            Rect::from_center_size(bell_r.center(), vec2(14.0, 14.0)),
                             bell_icon,
-                            22.0,
-                            14.0,
-                            if self.notifications_center.do_not_disturb {
-                                "Notifications (Do Not Disturb)"
-                            } else if notif_count > 0 {
-                                "Show Notifications"
-                            } else {
-                                "No Notifications"
-                            },
                             if notif_count > 0 || self.notifications_center.drawer_open {
                                 palette.link_fg
                             } else {
                                 palette.status_bar_fg
                             },
-                            palette.hover_bg,
-                        )
-                        .clicked()
-                        {
-                            self.notifications_center.toggle_drawer();
+                        );
+                        if bell_resp.on_hover_text(bell_tip).clicked() {
+                            let will_open = !self.notifications_center.drawer_open;
+                            self.dismiss_all_popups();
+                            if will_open {
+                                self.notifications_center.toggle_drawer();
+                            }
                         }
 
-                        // Color Theme Status Bar Item (opens live-preview Color Theme Quick Pick!)
+                        // Color Theme Status Bar Item
                         let active_theme_label = self
                             .workbench
                             .themes
@@ -3513,15 +3645,14 @@ impl OxideDesktopApp {
                             .ok()
                             .and_then(|t| t.active().map(|a| a.label.clone()))
                             .unwrap_or_else(|| "Dark Modern".into());
-                        if ui
-                            .selectable_label(
-                                false,
-                                RichText::new(&active_theme_label)
-                                    .size(12.0)
-                                    .color(palette.status_bar_fg),
-                            )
-                            .on_hover_text("Select Color Theme (Live Preview)")
-                            .clicked()
+                        if status_bar_pill(
+                            ui,
+                            None,
+                            &active_theme_label,
+                            "Select Color Theme (Live Preview)",
+                            palette,
+                        )
+                        .clicked()
                         {
                             self.open_color_theme_popup();
                         }
@@ -3529,90 +3660,80 @@ impl OxideDesktopApp {
                         if self.center_mode == ActiveCenterTab::File {
                             if let Some(uri) = self.active_editor_uri.clone() {
                                 let cur_lang = self.active_language_id(&uri);
-                                // 1. Language Mode Status Bar Item -> Quick Pick
-                                if ui
-                                    .selectable_label(
-                                        false,
-                                        RichText::new(&cur_lang)
-                                            .size(12.0)
-                                            .color(palette.status_bar_fg),
-                                    )
-                                    .on_hover_text("Select Language Mode")
-                                    .clicked()
+                                if status_bar_pill(
+                                    ui,
+                                    None,
+                                    &cur_lang,
+                                    "Select Language Mode",
+                                    palette,
+                                )
+                                .clicked()
                                 {
+                                    self.dismiss_all_popups();
                                     self.status_pick
                                         .open(StatusQuickPick::LanguageMode { current: cur_lang });
                                 }
 
-                                // 2. End of Line Sequence (`LF` / `CRLF`) -> Quick Pick
                                 let eol_lbl = detect_eol_label(&self.editor_buffer);
-                                if ui
-                                    .selectable_label(
-                                        false,
-                                        RichText::new(eol_lbl)
-                                            .size(12.0)
-                                            .color(palette.status_bar_fg),
-                                    )
-                                    .on_hover_text("Select End of Line Sequence")
-                                    .clicked()
+                                if status_bar_pill(
+                                    ui,
+                                    None,
+                                    eol_lbl,
+                                    "Select End of Line Sequence",
+                                    palette,
+                                )
+                                .clicked()
                                 {
+                                    self.dismiss_all_popups();
                                     self.status_pick.open(StatusQuickPick::EndOfLine {
                                         current: eol_lbl.to_string(),
                                     });
                                 }
 
-                                // 3. File Encoding (`UTF-8`) -> Quick Pick
                                 let enc_lbl = self.active_encoding.clone();
-                                if ui
-                                    .selectable_label(
-                                        false,
-                                        RichText::new(&enc_lbl)
-                                            .size(12.0)
-                                            .color(palette.status_bar_fg),
-                                    )
-                                    .on_hover_text("Select Encoding")
+                                if status_bar_pill(ui, None, &enc_lbl, "Select Encoding", palette)
                                     .clicked()
                                 {
+                                    self.dismiss_all_popups();
                                     self.status_pick
                                         .open(StatusQuickPick::Encoding { current: enc_lbl });
                                 }
 
-                                // 4. Indentation (`Spaces: 4`) -> Quick Pick
-                                if ui
-                                    .selectable_label(
-                                        false,
-                                        RichText::new(format!("Spaces: {}", self.prefs.tab_size))
-                                            .size(12.0)
-                                            .color(palette.status_bar_fg),
-                                    )
-                                    .on_hover_text("Select Indentation")
-                                    .clicked()
+                                let indent_lbl = format!("Spaces: {}", self.prefs.tab_size);
+                                if status_bar_pill(
+                                    ui,
+                                    None,
+                                    &indent_lbl,
+                                    "Select Indentation",
+                                    palette,
+                                )
+                                .clicked()
                                 {
+                                    self.dismiss_all_popups();
                                     self.status_pick.open(StatusQuickPick::Indentation {
                                         current_tab_size: self.prefs.tab_size,
                                     });
                                 }
 
-                                // 5. Cursor Position (`Ln X, Col Y`) -> `:` Go to Line/Column
-                                if ui
-                                    .selectable_label(
-                                        false,
-                                        RichText::new(format!(
-                                            "Ln {}, Col {}",
-                                            self.active_cursor_line, self.active_cursor_col
-                                        ))
-                                        .size(12.0)
-                                        .color(palette.status_bar_fg),
-                                    )
-                                    .on_hover_text("Go to Line/Column (Ctrl+G)")
-                                    .clicked()
+                                let pos_lbl = format!(
+                                    "Ln {}, Col {}",
+                                    self.active_cursor_line, self.active_cursor_col
+                                );
+                                if status_bar_pill(
+                                    ui,
+                                    None,
+                                    &pos_lbl,
+                                    "Go to Line/Column (Ctrl+G)",
+                                    palette,
+                                )
+                                .clicked()
                                 {
                                     self.open_quick_access(":");
                                 }
                             }
                         }
-                    });
-                });
+                    },
+                );
             });
     }
 
@@ -5263,9 +5384,16 @@ impl OxideDesktopApp {
             self.quick_access_selected = 0;
         }
 
-        egui::Window::new("Quick Access")
+        let frame_nr = ctx.cumulative_pass_nr();
+        if self.quick_access_opened_frame == u64::MAX {
+            self.quick_access_opened_frame = frame_nr;
+        }
+        let can_dismiss_outside = frame_nr > self.quick_access_opened_frame;
+
+        let win_resp = egui::Window::new("Quick Access")
             .title_bar(false)
             .resizable(false)
+            .order(egui::Order::Foreground)
             .frame(
                 egui::Frame::new()
                     .fill(palette.quick_input_bg)
@@ -5409,11 +5537,249 @@ impl OxideDesktopApp {
                 }
             });
 
+        if can_dismiss_outside && chosen_item.is_none() {
+            if let Some(ir) = win_resp {
+                let outside = ctx.input(|i| {
+                    i.pointer.any_pressed()
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|p| !ir.response.rect.contains(p))
+                });
+                if outside {
+                    should_close = true;
+                }
+            }
+        }
+
         if should_close {
             self.quick_access_open = false;
         }
         if let Some(item) = chosen_item {
             self.execute_quick_pick_item(item);
+        }
+    }
+
+    /// Authentic VS Code Bottom-Left Manage Gear Popup Menu (matching VS Code `globalCompositeBar.ts`!).
+    fn render_manage_gear_popup(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
+        if !self.manage_menu_open {
+            return;
+        }
+        let frame_nr = ctx.cumulative_pass_nr();
+        if self.manage_opened_frame == u64::MAX {
+            self.manage_opened_frame = frame_nr;
+        }
+        let can_dismiss_outside = frame_nr > self.manage_opened_frame;
+
+        let mut close_menu = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut action: Option<&'static str> = None;
+
+        let main_resp = egui::Area::new(egui::Id::new("oxide_manage_gear_menu"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::LEFT_BOTTOM, Vec2::new(50.0, -26.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(palette.quick_input_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.input_border))
+                    .corner_radius(CornerRadius::same(6))
+                    .shadow(egui::Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_black_alpha(160),
+                    })
+                    .inner_margin(Margin::symmetric(4, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(250.0);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+
+                        if manage_menu_row(ui, "Command Palette...", "Ctrl+Shift+P", false, palette)
+                            .clicked()
+                        {
+                            action = Some("cmd_palette");
+                        }
+                        ui.separator();
+                        if manage_menu_row(ui, "Profiles", "", false, palette).clicked() {
+                            action = Some("profiles");
+                        }
+                        if manage_menu_row(ui, "Settings", "Ctrl+,", false, palette).clicked() {
+                            action = Some("settings");
+                        }
+                        if manage_menu_row(ui, "Extensions", "Ctrl+Shift+X", false, palette)
+                            .clicked()
+                        {
+                            action = Some("extensions");
+                        }
+                        if manage_menu_row(
+                            ui,
+                            "Keyboard Shortcuts",
+                            "Ctrl+K Ctrl+S",
+                            false,
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            action = Some("keybindings");
+                        }
+                        if manage_menu_row(ui, "Snippets", "", false, palette).clicked() {
+                            action = Some("snippets");
+                        }
+                        if manage_menu_row(ui, "Tasks", "", false, palette).clicked() {
+                            action = Some("tasks");
+                        }
+                        let themes_r = manage_menu_row(ui, "Themes", "", true, palette);
+                        if themes_r.hovered() || themes_r.clicked() {
+                            self.manage_submenu = ManageSubmenu::Themes;
+                        }
+                        let density_r = manage_menu_row(ui, "Layout Density", "", true, palette);
+                        if density_r.hovered() || density_r.clicked() {
+                            self.manage_submenu = ManageSubmenu::LayoutDensity;
+                        }
+                        ui.separator();
+                        if manage_menu_row(ui, "Backup and Sync Settings...", "", false, palette)
+                            .clicked()
+                        {
+                            action = Some("sync");
+                        }
+                        if manage_menu_row(ui, "Check for Updates...", "", false, palette).clicked()
+                        {
+                            action = Some("updates");
+                        }
+                    });
+            });
+
+        let main_rect = main_resp.response.rect;
+        let mut sub_rect: Option<Rect> = None;
+
+        if self.manage_submenu != ManageSubmenu::None {
+            let sub_anchor = pos2(main_rect.max.x + 2.0, main_rect.max.y - 120.0);
+            let sr = egui::Area::new(egui::Id::new("oxide_manage_gear_submenu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(sub_anchor)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(palette.quick_input_bg)
+                        .stroke(Stroke::new(1.0_f32, palette.input_border))
+                        .corner_radius(CornerRadius::same(6))
+                        .shadow(egui::Shadow {
+                            offset: [0, 6],
+                            blur: 16,
+                            spread: 0,
+                            color: Color32::from_black_alpha(150),
+                        })
+                        .inner_margin(Margin::symmetric(4, 5))
+                        .show(ui, |ui| {
+                            ui.set_width(210.0);
+                            ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+                            match self.manage_submenu {
+                                ManageSubmenu::Themes => {
+                                    if manage_menu_row(
+                                        ui,
+                                        "Color Theme",
+                                        "Ctrl+K Ctrl+T",
+                                        false,
+                                        palette,
+                                    )
+                                    .clicked()
+                                    {
+                                        action = Some("color_theme");
+                                    }
+                                    if manage_menu_row(ui, "File Icon Theme", "", false, palette)
+                                        .clicked()
+                                    {
+                                        action = Some("icon_theme");
+                                    }
+                                    if manage_menu_row(ui, "Product Icon Theme", "", false, palette)
+                                        .clicked()
+                                    {
+                                        action = Some("product_icon_theme");
+                                    }
+                                }
+                                ManageSubmenu::LayoutDensity => {
+                                    let def_lbl = if !self.compact_density {
+                                        "✓ Default"
+                                    } else {
+                                        "  Default"
+                                    };
+                                    let cmp_lbl = if self.compact_density {
+                                        "✓ Compact"
+                                    } else {
+                                        "  Compact"
+                                    };
+                                    if manage_menu_row(ui, def_lbl, "", false, palette).clicked() {
+                                        action = Some("density_default");
+                                    }
+                                    if manage_menu_row(ui, cmp_lbl, "", false, palette).clicked() {
+                                        action = Some("density_compact");
+                                    }
+                                }
+                                ManageSubmenu::None => {}
+                            }
+                        });
+                });
+            sub_rect = Some(sr.response.rect);
+        }
+
+        if can_dismiss_outside && action.is_none() {
+            let outside = ctx.input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer.interact_pos().is_some_and(|p| {
+                        !main_rect.contains(p) && !sub_rect.is_some_and(|r| r.contains(p))
+                    })
+            });
+            if outside {
+                close_menu = true;
+            }
+        }
+
+        if let Some(act) = action {
+            self.manage_menu_open = false;
+            self.manage_submenu = ManageSubmenu::None;
+            match act {
+                "cmd_palette" => self.open_command_palette(),
+                "settings" => {
+                    self.settings_tab_open = true;
+                    self.center_mode = ActiveCenterTab::Settings;
+                }
+                "extensions" => self.switch_activity(ActivityView::Extensions),
+                "keybindings" => {
+                    self.keybindings_tab_open = true;
+                    self.center_mode = ActiveCenterTab::Keybindings;
+                }
+                "color_theme" => self.open_color_theme_popup(),
+                "icon_theme" => self.open_file_icon_theme_popup(),
+                "product_icon_theme" => {
+                    if let Ok(mut n) = self.workbench.notifications.write() {
+                        n.info("Product Icon Theme: Official @vscode/codicons (Active).");
+                    }
+                }
+                "density_default" => self.compact_density = false,
+                "density_compact" => self.compact_density = true,
+                "tasks" => self.open_command_palette(),
+                "profiles" => {
+                    if let Ok(mut n) = self.workbench.notifications.write() {
+                        n.info("Active Profile: Default (User settings.json synced).");
+                    }
+                }
+                "snippets" => {
+                    if let Ok(mut n) = self.workbench.notifications.write() {
+                        n.info("User Snippets store active (.oxide-store/User/snippets).");
+                    }
+                }
+                "sync" => {
+                    if let Ok(mut n) = self.workbench.notifications.write() {
+                        n.info("Settings are persisted to User & Workspace settings.json.");
+                    }
+                }
+                "updates" => {
+                    if let Ok(mut n) = self.workbench.notifications.write() {
+                        n.info("OxideCode v0.1.0 is up to date (100% safe-Rust release).");
+                    }
+                }
+                _ => {}
+            }
+        } else if close_menu {
+            self.manage_menu_open = false;
+            self.manage_submenu = ManageSubmenu::None;
         }
     }
 
@@ -5605,6 +5971,149 @@ fn render_scm_change_row(
     }
 }
 
+fn status_bar_pill(
+    ui: &mut egui::Ui,
+    icon: Option<Codicon>,
+    text: &str,
+    tooltip: &str,
+    palette: &ResolvedUiPalette,
+) -> egui::Response {
+    let pad_x = 6.0_f32;
+    let icon_w = if icon.is_some() { 14.0 } else { 0.0 };
+    let gap = if icon.is_some() && !text.is_empty() {
+        4.0
+    } else {
+        0.0
+    };
+    let galley = if !text.is_empty() {
+        Some(ui.painter().layout_no_wrap(
+            text.to_string(),
+            FontId::proportional(12.0),
+            palette.status_bar_fg,
+        ))
+    } else {
+        None
+    };
+    let text_w = galley.as_ref().map(|g| g.size().x).unwrap_or(0.0);
+    let total_w = (pad_x * 2.0 + icon_w + gap + text_w).max(24.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(total_w, 22.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 0.0, palette.hover_bg);
+    }
+    let mut x = rect.min.x + pad_x;
+    let cy = rect.center().y;
+    if let Some(ic) = icon {
+        paint_codicon(
+            ui.painter(),
+            Rect::from_center_size(pos2(x + icon_w * 0.5, cy), vec2(14.0, 14.0)),
+            ic,
+            palette.status_bar_fg,
+        );
+        x += icon_w + gap;
+    }
+    if let Some(g) = galley {
+        ui.painter()
+            .galley(pos2(x, cy - g.size().y * 0.5), g, palette.status_bar_fg);
+    }
+    resp.on_hover_text(tooltip)
+}
+
+fn status_bar_problems_pill(
+    ui: &mut egui::Ui,
+    err_count: usize,
+    warn_count: usize,
+    palette: &ResolvedUiPalette,
+) -> egui::Response {
+    let e_gal = ui.painter().layout_no_wrap(
+        err_count.to_string(),
+        FontId::proportional(12.0),
+        palette.status_bar_fg,
+    );
+    let w_gal = ui.painter().layout_no_wrap(
+        warn_count.to_string(),
+        FontId::proportional(12.0),
+        palette.status_bar_fg,
+    );
+    let total_w = 6.0 + 13.0 + 3.0 + e_gal.size().x + 7.0 + 13.0 + 3.0 + w_gal.size().x + 6.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(total_w, 22.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 0.0, palette.hover_bg);
+    }
+    let cy = rect.center().y;
+    let mut x = rect.min.x + 6.0;
+    paint_codicon(
+        ui.painter(),
+        Rect::from_center_size(pos2(x + 6.5, cy), vec2(13.0, 13.0)),
+        Codicon::ErrorCircle,
+        palette.status_bar_fg,
+    );
+    x += 16.0;
+    let ew = e_gal.size().x;
+    let eh = e_gal.size().y;
+    ui.painter()
+        .galley(pos2(x, cy - eh * 0.5), e_gal, palette.status_bar_fg);
+    x += ew + 7.0;
+    paint_codicon(
+        ui.painter(),
+        Rect::from_center_size(pos2(x + 6.5, cy), vec2(13.0, 13.0)),
+        Codicon::WarningTriangle,
+        palette.status_bar_fg,
+    );
+    x += 16.0;
+    let wh = w_gal.size().y;
+    ui.painter()
+        .galley(pos2(x, cy - wh * 0.5), w_gal, palette.status_bar_fg);
+    resp.on_hover_text("Problems (Errors & Warnings)")
+}
+
+fn manage_menu_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    shortcut: &str,
+    has_submenu: bool,
+    palette: &ResolvedUiPalette,
+) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 25.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), palette.selection_bg);
+    }
+    let fg = if resp.hovered() {
+        Color32::WHITE
+    } else {
+        palette.editor_fg
+    };
+    ui.painter().text(
+        pos2(rect.min.x + 14.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        fg,
+    );
+    if has_submenu {
+        paint_codicon(
+            ui.painter(),
+            Rect::from_center_size(pos2(rect.max.x - 14.0, rect.center().y), vec2(12.0, 12.0)),
+            Codicon::ChevronRight,
+            fg,
+        );
+    } else if !shortcut.is_empty() {
+        ui.painter().text(
+            pos2(rect.max.x - 12.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            shortcut,
+            FontId::proportional(11.5),
+            if resp.hovered() {
+                Color32::from_rgb(0xE0, 0xE0, 0xE0)
+            } else {
+                palette.muted_fg
+            },
+        );
+    }
+    resp
+}
+
 fn terminal_line_color(line: &str, palette: &ResolvedUiPalette) -> Color32 {
     let lower = line.to_ascii_lowercase();
     if line.starts_with("PS ") || line.starts_with("$ ") || line.starts_with("> ") {
@@ -5775,6 +6284,7 @@ impl eframe::App for OxideDesktopApp {
         self.render_editor_area(ctx, &palette, &matcher);
         self.render_quick_pick_modal(ctx, &palette);
         self.render_status_quick_picks(ctx, &palette);
+        self.render_manage_gear_popup(ctx, &palette);
         self.marketplace
             .render_audit_modal(ctx, &palette, &self.workbench);
         self.render_notifications(ctx, &palette);

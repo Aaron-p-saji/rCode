@@ -28,6 +28,10 @@ pub enum StatusQuickPick {
         original_theme_id: String,
         themes: Vec<(String, String, String)>, // (id, label, ui_theme)
     },
+    FileIconTheme {
+        current: String,
+        themes: Vec<(String, String)>, // (id, label)
+    },
     LanguageMode {
         current: String,
     },
@@ -54,6 +58,7 @@ pub enum StatusQuickPickAction {
     PreviewTheme(String),
     ApplyTheme(String),
     RevertTheme(String),
+    SetIconTheme(String),
     SetLanguage(String),
     SetEol {
         to_crlf: bool,
@@ -84,6 +89,7 @@ pub struct StatusQuickPickState {
     pub query: String,
     pub selected: usize,
     pub focus_input: bool,
+    pub opened_frame: u64,
 }
 
 impl StatusQuickPickState {
@@ -92,19 +98,34 @@ impl StatusQuickPickState {
         self.query.clear();
         self.selected = 0;
         self.focus_input = true;
+        self.opened_frame = u64::MAX; // stamped on first render frame
     }
 
     pub fn is_open(&self) -> bool {
         self.active.is_some()
     }
 
+    /// Closes the active Quick Pick and returns a theme ID to revert if a live theme preview was active.
+    pub fn close_and_take_revert(&mut self) -> Option<String> {
+        let revert = match &self.active {
+            Some(StatusQuickPick::ColorTheme {
+                original_theme_id, ..
+            }) => Some(original_theme_id.clone()),
+            _ => None,
+        };
+        self.close();
+        revert
+    }
+
     pub fn close(&mut self) {
         self.active = None;
         self.query.clear();
         self.selected = 0;
+        self.opened_frame = 0;
     }
 
     /// Renders the active VS Code Quick Pick popup anchored at top-center (`y = 38px`).
+    /// Auto-dismisses cleanly on `Escape` OR any mouse press outside the popup bounds!
     pub fn render(
         &mut self,
         ctx: &egui::Context,
@@ -114,6 +135,12 @@ impl StatusQuickPickState {
         let Some(kind) = self.active.clone() else {
             return actions;
         };
+
+        let frame_nr = ctx.cumulative_pass_nr();
+        if self.opened_frame == u64::MAX {
+            self.opened_frame = frame_nr;
+        }
+        let can_dismiss_outside = frame_nr > self.opened_frame;
 
         let esc = ctx.input(|i| i.key_pressed(Key::Escape));
         if esc {
@@ -136,13 +163,14 @@ impl StatusQuickPickState {
                 Some(r) => format!("Create new branch from '{r}'"),
                 None => "Create new branch".to_string(),
             };
-            egui::Window::new("Git Create Branch")
+            let win_resp = egui::Window::new("Git Create Branch")
                 .title_bar(false)
                 .resizable(false)
                 .order(Order::Foreground)
                 .frame(quick_pick_frame(palette))
                 .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 38.0))
-                .default_width(580.0).min_width(580.0)
+                .default_width(580.0)
+                .min_width(580.0)
                 .show(ctx, |ui| {
                     ui.label(
                         RichText::new(&title)
@@ -181,6 +209,15 @@ impl StatusQuickPickState {
                     );
                 });
 
+            if can_dismiss_outside {
+                if let Some(ir) = win_resp {
+                    if clicked_outside(ctx, ir.response.rect) {
+                        self.close();
+                        return actions;
+                    }
+                }
+            }
+
             if let Some(name) = commit_name {
                 if !name.is_empty() {
                     actions.push(StatusQuickPickAction::CreateBranch {
@@ -201,7 +238,7 @@ impl StatusQuickPickState {
         let mut chosen_id: Option<String> = None;
         let mut selection_moved = false;
 
-        egui::Window::new("Status Quick Pick")
+        let win_resp = egui::Window::new("Status Quick Pick")
             .title_bar(false)
             .resizable(false)
             .order(Order::Foreground)
@@ -323,6 +360,24 @@ impl StatusQuickPickState {
                     });
             });
 
+        // Dismiss automatically when user clicks anywhere outside the Quick Pick window
+        if can_dismiss_outside && chosen_id.is_none() {
+            if let Some(ir) = win_resp {
+                if clicked_outside(ctx, ir.response.rect) {
+                    if let StatusQuickPick::ColorTheme {
+                        original_theme_id, ..
+                    } = &kind
+                    {
+                        actions.push(StatusQuickPickAction::RevertTheme(
+                            original_theme_id.clone(),
+                        ));
+                    }
+                    self.close();
+                    return actions;
+                }
+            }
+        }
+
         // Live Color Theme preview on arrow-key navigation (matching VS Code!)
         if selection_moved {
             if let StatusQuickPick::ColorTheme { .. } = &kind {
@@ -357,6 +412,10 @@ impl StatusQuickPickState {
                 }
                 StatusQuickPick::ColorTheme { .. } => {
                     actions.push(StatusQuickPickAction::ApplyTheme(id));
+                    self.close();
+                }
+                StatusQuickPick::FileIconTheme { .. } => {
+                    actions.push(StatusQuickPickAction::SetIconTheme(id));
                     self.close();
                 }
                 StatusQuickPick::LanguageMode { .. } => {
@@ -408,6 +467,12 @@ impl StatusQuickPickState {
 
         actions
     }
+}
+
+fn clicked_outside(ctx: &egui::Context, rect: Rect) -> bool {
+    ctx.input(|i| {
+        i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p))
+    })
 }
 
 fn quick_pick_frame(palette: &ResolvedUiPalette) -> egui::Frame {
@@ -505,6 +570,27 @@ fn build_rows_for_pick(kind: &StatusQuickPick, query: &str) -> (&'static str, Ve
                 })
                 .collect();
             ("Select Color Theme (Up/Down Keys to Preview)", rows)
+        }
+        StatusQuickPick::FileIconTheme { current, themes } => {
+            let rows = themes
+                .iter()
+                .filter(|(id, label)| matches_q(label, id))
+                .map(|(id, label)| {
+                    let act = id == current;
+                    PickRow {
+                        id: id.clone(),
+                        icon: if act {
+                            Codicon::Check
+                        } else {
+                            Codicon::Explorer
+                        },
+                        label: label.clone(),
+                        description: if act { "Active".into() } else { id.clone() },
+                        is_active: act,
+                    }
+                })
+                .collect();
+            ("Select File Icon Theme", rows)
         }
         StatusQuickPick::LanguageMode { current } => {
             let rows = SUPPORTED_LANGUAGE_MODES
