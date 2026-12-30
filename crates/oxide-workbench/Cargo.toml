@@ -19,6 +19,7 @@ image = { workspace = true, optional = true }
 grep-regex.workspace = true
 grep-searcher.workspace = true
 ignore.workspace = true
+memchr.workspace = true
 notify.workspace = true
 oxide-base.workspace = true
 oxide-editor.workspace = true
