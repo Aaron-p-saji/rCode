@@ -50,6 +50,16 @@ pub struct GitChangeEntry {
     pub unstaged: Option<GitFileStatus>,
 }
 
+/// Detailed local or remote Git branch metadata for the VS Code Checkout Quick Pick.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitBranchInfo {
+    pub name: String,
+    pub commit_short: String,
+    pub is_current: bool,
+    pub is_remote: bool,
+    pub upstream: Option<String>,
+}
+
 /// Snapshot of the active Git repository status.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitRepoStatus {
@@ -197,9 +207,72 @@ impl GitScmService {
             .collect())
     }
 
+    pub fn list_branch_infos(&self) -> Result<Vec<GitBranchInfo>, GitError> {
+        let out = self.run_git(&[
+            "branch",
+            "-a",
+            "--format=%(HEAD)|%(refname:short)|%(objectname:short)|%(upstream:short)|%(refname)",
+        ])?;
+        let mut list = Vec::new();
+        for line in out.lines() {
+            let parts: Vec<&str> = line.split('|').collect();
+            if parts.len() < 5 {
+                continue;
+            }
+            let name = parts[1].trim().to_string();
+            if name.is_empty() || name.ends_with("/HEAD") {
+                continue;
+            }
+            let is_current = parts[0].trim() == "*";
+            let commit_short = parts[2].trim().to_string();
+            let upstream = {
+                let u = parts[3].trim();
+                if u.is_empty() {
+                    None
+                } else {
+                    Some(u.to_string())
+                }
+            };
+            let is_remote = parts[4].trim().starts_with("refs/remotes/");
+            list.push(GitBranchInfo {
+                name,
+                commit_short,
+                is_current,
+                is_remote,
+                upstream,
+            });
+        }
+        Ok(list)
+    }
+
     pub fn checkout_branch(&self, branch: &str) -> Result<(), GitError> {
-        self.run_git(&["checkout", branch])?;
+        let target = branch.strip_prefix("origin/").unwrap_or(branch);
+        self.run_git(&["checkout", target])?;
         Ok(())
+    }
+
+    pub fn create_branch(&self, name: &str, start_point: Option<&str>) -> Result<(), GitError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.contains(' ') {
+            return Err(GitError::CommandFailed(format!(
+                "invalid branch name: '{trimmed}'"
+            )));
+        }
+        if let Some(base) = start_point {
+            self.run_git(&["checkout", "-b", trimmed, base])?;
+        } else {
+            self.run_git(&["checkout", "-b", trimmed])?;
+        }
+        Ok(())
+    }
+
+    pub fn discard_file(&self, rel_path: &str) -> Result<(), GitError> {
+        self.run_git(&["checkout", "--", rel_path])?;
+        Ok(())
+    }
+
+    pub fn fetch_all(&self) -> Result<String, GitError> {
+        self.run_git(&["fetch", "--all", "--prune"])
     }
 
     fn run_git(&self, args: &[&str]) -> Result<String, GitError> {
@@ -302,5 +375,14 @@ mod tests {
         .expect("modify");
         let hunks = scm.diff_working_file_hunks("hello.rs").expect("diff hunks");
         assert_eq!(hunks.len(), 1);
+
+        // Create and switch branches cleanly
+        scm.create_branch("feature/ui-test", None)
+            .expect("create branch");
+        let infos = scm.list_branch_infos().expect("list branch infos");
+        assert!(infos
+            .iter()
+            .any(|b| b.name == "feature/ui-test" && b.is_current));
+        assert!(scm.create_branch("bad name", None).is_err());
     }
 }

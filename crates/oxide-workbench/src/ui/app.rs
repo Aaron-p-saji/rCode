@@ -26,13 +26,12 @@ use crate::ui::icons::{
     activity_bar_icon_button, file_type_badge, icon_button, inline_icon, paint_code_minimap,
     paint_codicon, window_control_button, Codicon,
 };
-use crate::ui::notifications_center::{
-    convert_eol, detect_eol_label, NotificationCenterState, SUPPORTED_LANGUAGE_MODES,
-};
+use crate::ui::notifications_center::{convert_eol, detect_eol_label, NotificationCenterState};
 use crate::ui::quick_access::{
     extract_document_symbols, parse_goto_line_query, search_workspace_symbols, NavigationHistory,
     QuickAccessMode,
 };
+use crate::ui::quick_pick_popups::{StatusQuickPick, StatusQuickPickAction, StatusQuickPickState};
 use crate::ui::settings_view::{EditorPreferences, SettingsViewState};
 use crate::ui::theme_bridge::{build_highlighted_layout_job_with_find, ResolvedUiPalette};
 use crate::{
@@ -94,6 +93,8 @@ pub struct OxideDesktopApp {
     quick_access_query: String,
     quick_access_selected: usize,
     quick_access_focus: bool,
+    status_pick: StatusQuickPickState,
+    active_encoding: String,
     notifications_center: NotificationCenterState,
     language_overrides: std::collections::HashMap<Uri, String>,
 
@@ -177,6 +178,8 @@ impl OxideDesktopApp {
             quick_access_query: String::new(),
             quick_access_selected: 0,
             quick_access_focus: false,
+            status_pick: StatusQuickPickState::default(),
+            active_encoding: "UTF-8".to_string(),
             notifications_center: NotificationCenterState::default(),
             language_overrides: std::collections::HashMap::new(),
             explorer_view: ExplorerViewState::default(),
@@ -644,7 +647,155 @@ impl OxideDesktopApp {
         self.assistant_messages.push(("OxideCode".into(), reply));
     }
 
+    fn open_git_checkout_popup(&mut self) {
+        let branches = self
+            .workbench
+            .git
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|scm| scm.list_branch_infos().ok()))
+            .unwrap_or_default();
+        if branches.is_empty() {
+            if let Ok(mut n) = self.workbench.notifications.write() {
+                n.info("No Git repository detected in current workspace folder.");
+            }
+            return;
+        }
+        self.quick_access_open = false;
+        self.status_pick
+            .open(StatusQuickPick::GitCheckout { branches });
+    }
+
+    fn open_color_theme_popup(&mut self) {
+        let (orig_id, themes) = self
+            .workbench
+            .themes
+            .read()
+            .map(|t| {
+                let act = t
+                    .active()
+                    .map(|a| a.id.clone())
+                    .unwrap_or_else(|| "oxide.dark-modern".into());
+                let list = t
+                    .list()
+                    .into_iter()
+                    .map(|th| (th.id.clone(), th.label.clone(), th.ui_theme.clone()))
+                    .collect::<Vec<_>>();
+                (act, list)
+            })
+            .unwrap_or_default();
+        self.quick_access_open = false;
+        self.status_pick.open(StatusQuickPick::ColorTheme {
+            original_theme_id: orig_id,
+            themes,
+        });
+    }
+
+    fn render_status_quick_picks(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
+        let actions = self.status_pick.render(ctx, palette);
+        for action in actions {
+            match action {
+                StatusQuickPickAction::CheckoutBranch(branch) => {
+                    let res = self
+                        .workbench
+                        .git
+                        .read()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|scm| scm.checkout_branch(&branch)));
+                    match res {
+                        Some(Ok(())) => {
+                            self.refresh_git_status();
+                            if let Ok(mut exp) = self.workbench.explorer.write() {
+                                if let Some(tree) = exp.as_mut() {
+                                    tree.refresh();
+                                }
+                            }
+                            if let Some(uri) = self.active_editor_uri.clone() {
+                                self.refresh_active_head_cache(&uri);
+                            }
+                            if let Ok(mut n) = self.workbench.notifications.write() {
+                                n.info(format!("Switched to branch '{branch}'"));
+                            }
+                        }
+                        Some(Err(err)) => {
+                            if let Ok(mut n) = self.workbench.notifications.write() {
+                                n.error(format!("Git checkout failed: {err}"));
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                StatusQuickPickAction::CreateBranch { name, from_ref } => {
+                    let res = self.workbench.git.read().ok().and_then(|g| {
+                        g.as_ref()
+                            .map(|scm| scm.create_branch(&name, from_ref.as_deref()))
+                    });
+                    match res {
+                        Some(Ok(())) => {
+                            self.refresh_git_status();
+                            if let Ok(mut n) = self.workbench.notifications.write() {
+                                n.info(format!("Created and switched to branch '{name}'"));
+                            }
+                        }
+                        Some(Err(err)) => {
+                            if let Ok(mut n) = self.workbench.notifications.write() {
+                                n.error(format!("Create branch failed: {err}"));
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                StatusQuickPickAction::PreviewTheme(id)
+                | StatusQuickPickAction::ApplyTheme(id)
+                | StatusQuickPickAction::RevertTheme(id) => {
+                    self.workbench.set_active_theme(&id);
+                }
+                StatusQuickPickAction::SetLanguage(lang) => {
+                    if let Some(uri) = self.active_editor_uri.clone() {
+                        self.language_overrides.insert(uri, lang);
+                    }
+                }
+                StatusQuickPickAction::SetEol { to_crlf } => {
+                    if let Some(uri) = self.active_editor_uri.clone() {
+                        self.editor_buffer = convert_eol(&self.editor_buffer, to_crlf);
+                        self.apply_editor_buffer_change(&uri);
+                    }
+                }
+                StatusQuickPickAction::SetTabSize(sz) => {
+                    self.prefs.tab_size = sz;
+                }
+                StatusQuickPickAction::ConvertIndentToSpaces => {
+                    if let Some(uri) = self.active_editor_uri.clone() {
+                        let spaces = " ".repeat(self.prefs.tab_size as usize);
+                        self.editor_buffer = self.editor_buffer.replace('\t', &spaces);
+                        self.apply_editor_buffer_change(&uri);
+                    }
+                }
+                StatusQuickPickAction::ConvertIndentToTabs => {
+                    if let Some(uri) = self.active_editor_uri.clone() {
+                        let spaces = " ".repeat(self.prefs.tab_size as usize);
+                        self.editor_buffer = self.editor_buffer.replace(&spaces, "\t");
+                        self.apply_editor_buffer_change(&uri);
+                    }
+                }
+                StatusQuickPickAction::SetEncoding(enc) => {
+                    self.active_encoding = enc;
+                }
+                StatusQuickPickAction::OpenCommandPalette => self.open_command_palette(),
+                StatusQuickPickAction::OpenExtensions => {
+                    self.switch_activity(ActivityView::Extensions)
+                }
+                StatusQuickPickAction::Notify(msg) => {
+                    if let Ok(mut n) = self.workbench.notifications.write() {
+                        n.info(msg);
+                    }
+                }
+            }
+        }
+    }
+
     fn open_quick_access(&mut self, initial_query: &str) {
+        self.status_pick.close();
         self.quick_access_open = true;
         self.quick_access_query = initial_query.to_string();
         self.quick_access_selected = 0;
@@ -3211,48 +3362,67 @@ impl OxideDesktopApp {
                     ui.painter().rect_filled(rem_r, 0.0, rem_fill);
                     paint_codicon(
                         ui.painter(),
-                        Rect::from_center_size(rem_r.center(), vec2(12.0, 10.0)),
+                        Rect::from_center_size(rem_r.center(), vec2(14.0, 14.0)),
                         Codicon::RemoteArrows,
                         palette.remote_fg,
                     );
-                    if rem_resp
-                        .on_hover_text("Open Remote Window (`oxide remote serve`)")
-                        .clicked()
-                    {
-                        self.open_command_palette();
+                    if rem_resp.on_hover_text("Open a Remote Window").clicked() {
+                        self.status_pick.open(StatusQuickPick::RemoteWindow);
                     }
 
-                    // Git Branch + Sync
-                    let branch = self
+                    // Git Branch (`$(git-branch) master` -> opens real VS Code Checkout / Create Branch Popup!)
+                    let (branch, ahead, behind) = self
                         .git_status_cache
                         .as_ref()
-                        .map(|g| g.branch.clone())
-                        .unwrap_or_else(|| "no-git".into());
-                    inline_icon(ui, Codicon::SourceControl, 12.0, palette.status_bar_fg);
-                    if ui
-                        .selectable_label(
-                            false,
-                            RichText::new(branch)
-                                .size(11.5)
-                                .color(palette.status_bar_fg),
-                        )
-                        .on_hover_text("Checkout / Source Control (Ctrl+Shift+G)")
-                        .clicked()
-                    {
-                        self.switch_activity(ActivityView::SourceControl);
+                        .map(|g| (g.branch.clone(), g.ahead, g.behind))
+                        .unwrap_or_else(|| ("no-git".into(), 0, 0));
+                    let branch_clicked = ui
+                        .horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                            inline_icon(ui, Codicon::GitBranch, 14.0, palette.status_bar_fg);
+                            ui.selectable_label(
+                                false,
+                                RichText::new(&branch)
+                                    .size(12.0)
+                                    .color(palette.status_bar_fg),
+                            )
+                            .on_hover_text("Checkout Branch / Create New Branch... (Git)")
+                            .clicked()
+                        })
+                        .inner;
+                    if branch_clicked {
+                        self.open_git_checkout_popup();
                     }
+
+                    // Sync (`$(sync)` + ahead/behind counters)
+                    let sync_tip = format!("Synchronize Changes (↓{behind} ↑{ahead})");
                     if icon_button(
                         ui,
-                        Codicon::Refresh,
-                        18.0,
-                        11.0,
-                        "Refresh Git Status",
+                        Codicon::Sync,
+                        20.0,
+                        13.0,
+                        &sync_tip,
                         palette.status_bar_fg,
                         palette.hover_bg,
                     )
                     .clicked()
                     {
+                        let wb = Arc::clone(&self.workbench);
+                        std::thread::spawn(move || {
+                            if let Ok(g) = wb.git.read() {
+                                if let Some(scm) = g.as_ref() {
+                                    let _ = scm.fetch_all();
+                                }
+                            }
+                        });
                         self.refresh_git_status();
+                    }
+                    if ahead > 0 || behind > 0 {
+                        ui.label(
+                            RichText::new(format!("{behind}↓ {ahead}↑"))
+                                .size(11.0)
+                                .color(palette.status_bar_fg),
+                        );
                     }
 
                     // Problems Errors & Warnings (pure vector icons — zero tofu!)
@@ -3315,7 +3485,7 @@ impl OxideDesktopApp {
                         self.execute_extension_command_async(cmd);
                     }
 
-                    // Right-aligned Interactive VS Code Status Bar controls
+                    // Right-aligned Authentic VS Code Status Bar items (ZERO ComboBoxes — pure Quick Picks!)
                     let notif_count = self
                         .workbench
                         .notifications
@@ -3323,39 +3493,34 @@ impl OxideDesktopApp {
                         .map(|n| n.active().len())
                         .unwrap_or(0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(6.0);
+                        ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
+                        ui.add_space(4.0);
 
-                        // Notifications Bell + live unread count -> toggles Notification Center Drawer
-                        let bell_col = if self.notifications_center.drawer_open || notif_count > 0 {
-                            palette.link_fg
+                        // Notifications Bell (`Bell` / `BellDot` / `BellSlash`)
+                        let bell_icon = if self.notifications_center.do_not_disturb {
+                            Codicon::BellSlash
+                        } else if notif_count > 0 {
+                            Codicon::BellDot
                         } else {
-                            palette.status_bar_fg
+                            Codicon::Bell
                         };
-                        if notif_count > 0
-                            && ui
-                                .selectable_label(
-                                    false,
-                                    RichText::new(notif_count.to_string())
-                                        .size(10.5)
-                                        .strong()
-                                        .color(palette.link_fg),
-                                )
-                                .on_hover_text("Toggle Notification Center")
-                                .clicked()
-                        {
-                            self.notifications_center.toggle_drawer();
-                        }
                         if icon_button(
                             ui,
-                            Codicon::Bell,
-                            20.0,
-                            12.0,
+                            bell_icon,
+                            22.0,
+                            14.0,
                             if self.notifications_center.do_not_disturb {
-                                "Notifications (Do Not Disturb On)"
+                                "Notifications (Do Not Disturb)"
+                            } else if notif_count > 0 {
+                                "Show Notifications"
                             } else {
-                                "Notifications"
+                                "No Notifications"
                             },
-                            bell_col,
+                            if notif_count > 0 || self.notifications_center.drawer_open {
+                                palette.link_fg
+                            } else {
+                                palette.status_bar_fg
+                            },
                             palette.hover_bg,
                         )
                         .clicked()
@@ -3363,122 +3528,95 @@ impl OxideDesktopApp {
                             self.notifications_center.toggle_drawer();
                         }
 
-                        // Theme Switcher
-                        let (active_id, active_label, all_themes) = self
+                        // Color Theme Status Bar Item (opens live-preview Color Theme Quick Pick!)
+                        let active_theme_label = self
                             .workbench
                             .themes
                             .read()
-                            .map(|t| {
-                                let act = t.active();
-                                (
-                                    act.map(|a| a.id.clone()).unwrap_or_default(),
-                                    act.map(|a| a.label.clone())
-                                        .unwrap_or_else(|| "Dark Modern".into()),
-                                    t.list()
-                                        .into_iter()
-                                        .map(|th| (th.id.clone(), th.label.clone()))
-                                        .collect::<Vec<_>>(),
-                                )
-                            })
-                            .unwrap_or_default();
-
-                        let mut chosen = active_id.clone();
-                        egui::ComboBox::from_id_salt("oxide_theme_combo")
-                            .selected_text(
-                                RichText::new(active_label)
-                                    .size(11.0)
+                            .ok()
+                            .and_then(|t| t.active().map(|a| a.label.clone()))
+                            .unwrap_or_else(|| "Dark Modern".into());
+                        if ui
+                            .selectable_label(
+                                false,
+                                RichText::new(&active_theme_label)
+                                    .size(12.0)
                                     .color(palette.status_bar_fg),
                             )
-                            .show_ui(ui, |ui| {
-                                for (id, label) in all_themes {
-                                    ui.selectable_value(&mut chosen, id, label);
-                                }
-                            });
-                        if chosen != active_id {
-                            self.workbench.set_active_theme(&chosen);
+                            .on_hover_text("Select Color Theme (Live Preview)")
+                            .clicked()
+                        {
+                            self.open_color_theme_popup();
                         }
 
                         if self.center_mode == ActiveCenterTab::File {
                             if let Some(uri) = self.active_editor_uri.clone() {
-                                let default_lang = self
-                                    .workbench
-                                    .document_snapshot(&uri)
-                                    .map(|(_, l, _, _)| l)
-                                    .unwrap_or_else(|| "plaintext".into());
-                                let cur_lang = self
-                                    .language_overrides
-                                    .get(&uri)
-                                    .cloned()
-                                    .unwrap_or(default_lang);
-
-                                // 1. Language Mode Picker
-                                let mut picked_lang = cur_lang.clone();
-                                egui::ComboBox::from_id_salt("oxide_lang_mode_combo")
-                                    .width(72.0)
-                                    .selected_text(
+                                let cur_lang = self.active_language_id(&uri);
+                                // 1. Language Mode Status Bar Item -> Quick Pick
+                                if ui
+                                    .selectable_label(
+                                        false,
                                         RichText::new(&cur_lang)
-                                            .size(11.0)
+                                            .size(12.0)
                                             .color(palette.status_bar_fg),
                                     )
-                                    .show_ui(ui, |ui| {
-                                        for &lang in SUPPORTED_LANGUAGE_MODES {
-                                            ui.selectable_value(
-                                                &mut picked_lang,
-                                                lang.to_string(),
-                                                lang,
-                                            );
-                                        }
-                                    });
-                                if picked_lang != cur_lang {
-                                    self.language_overrides.insert(uri.clone(), picked_lang);
+                                    .on_hover_text("Select Language Mode")
+                                    .clicked()
+                                {
+                                    self.status_pick
+                                        .open(StatusQuickPick::LanguageMode { current: cur_lang });
                                 }
 
-                                // 2. Interactive EOL Converter (`LF` <-> `CRLF`)
+                                // 2. End of Line Sequence (`LF` / `CRLF`) -> Quick Pick
                                 let eol_lbl = detect_eol_label(&self.editor_buffer);
                                 if ui
                                     .selectable_label(
                                         false,
                                         RichText::new(eol_lbl)
-                                            .size(11.0)
+                                            .size(12.0)
                                             .color(palette.status_bar_fg),
                                     )
-                                    .on_hover_text(
-                                        "Click to switch End of Line Sequence (LF <-> CRLF)",
-                                    )
+                                    .on_hover_text("Select End of Line Sequence")
                                     .clicked()
                                 {
-                                    let to_crlf = eol_lbl == "LF";
-                                    self.editor_buffer = convert_eol(&self.editor_buffer, to_crlf);
-                                    self.workbench
-                                        .replace_document_text(&uri, &self.editor_buffer);
+                                    self.status_pick.open(StatusQuickPick::EndOfLine {
+                                        current: eol_lbl.to_string(),
+                                    });
                                 }
 
-                                // 3. Encoding Indicator
-                                ui.label(
-                                    RichText::new("UTF-8")
-                                        .size(11.0)
-                                        .color(palette.status_bar_fg),
-                                );
+                                // 3. File Encoding (`UTF-8`) -> Quick Pick
+                                let enc_lbl = self.active_encoding.clone();
+                                if ui
+                                    .selectable_label(
+                                        false,
+                                        RichText::new(&enc_lbl)
+                                            .size(12.0)
+                                            .color(palette.status_bar_fg),
+                                    )
+                                    .on_hover_text("Select Encoding")
+                                    .clicked()
+                                {
+                                    self.status_pick
+                                        .open(StatusQuickPick::Encoding { current: enc_lbl });
+                                }
 
-                                // 4. Interactive Indentation Switcher (`Spaces: 2 / 4 / 8`)
+                                // 4. Indentation (`Spaces: 4`) -> Quick Pick
                                 if ui
                                     .selectable_label(
                                         false,
                                         RichText::new(format!("Spaces: {}", self.prefs.tab_size))
-                                            .size(11.0)
+                                            .size(12.0)
                                             .color(palette.status_bar_fg),
                                     )
-                                    .on_hover_text("Click to cycle Indentation Size (2 / 4 / 8)")
+                                    .on_hover_text("Select Indentation")
                                     .clicked()
                                 {
-                                    self.prefs.tab_size = match self.prefs.tab_size {
-                                        2 => 4,
-                                        4 => 8,
-                                        _ => 2,
-                                    };
+                                    self.status_pick.open(StatusQuickPick::Indentation {
+                                        current_tab_size: self.prefs.tab_size,
+                                    });
                                 }
 
-                                // 5. Interactive Live Cursor Position (`Ln X, Col Y` -> opens `:` Go to Line!)
+                                // 5. Cursor Position (`Ln X, Col Y`) -> `:` Go to Line/Column
                                 if ui
                                     .selectable_label(
                                         false,
@@ -3486,7 +3624,7 @@ impl OxideDesktopApp {
                                             "Ln {}, Col {}",
                                             self.active_cursor_line, self.active_cursor_col
                                         ))
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(palette.status_bar_fg),
                                     )
                                     .on_hover_text("Go to Line/Column (Ctrl+G)")
@@ -5406,6 +5544,7 @@ impl eframe::App for OxideDesktopApp {
         self.render_bottom_panel(ctx, &palette);
         self.render_editor_area(ctx, &palette, &matcher);
         self.render_quick_pick_modal(ctx, &palette);
+        self.render_status_quick_picks(ctx, &palette);
         self.marketplace
             .render_audit_modal(ctx, &palette, &self.workbench);
         self.render_notifications(ctx, &palette);
