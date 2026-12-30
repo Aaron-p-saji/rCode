@@ -109,6 +109,48 @@ impl ExtensionHandler {
         reg.search(query, limit).await
     }
 
+    /// Fetches raw bytes of an extension asset (e.g. PNG/JPEG icon) from the registry.
+    pub async fn fetch_asset_bytes(&self, asset_url: &str) -> Result<Vec<u8>, ConverterError> {
+        let reg = OpenVsxRegistry::new(&self.config.registry_url)?;
+        reg.fetch_asset_bytes(asset_url).await
+    }
+
+    /// Fetches UTF-8 text of an extension document (e.g. README.md or CHANGELOG.md) from the registry.
+    pub async fn fetch_asset_text(&self, asset_url: &str) -> Result<String, ConverterError> {
+        let reg = OpenVsxRegistry::new(&self.config.registry_url)?;
+        reg.fetch_asset_text(asset_url).await
+    }
+
+    /// Uninstalls an extension by removing its `.rvx` directory from the local extension store.
+    pub fn remove_installed(&self, extension_id: &str) -> Result<bool, ConverterError> {
+        let target_lower = extension_id.to_ascii_lowercase();
+        let mut removed = false;
+        if let Ok(entries) = fs::read_dir(&self.config.store_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let manifest_path = path.join("rvx.manifest.json");
+                let matches = if let Ok(bytes) = fs::read(&manifest_path) {
+                    serde_json::from_slice::<RvxManifest>(&bytes)
+                        .map(|m| m.extension_id.eq_ignore_ascii_case(&target_lower))
+                        .unwrap_or(false)
+                } else {
+                    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n.to_ascii_lowercase()
+                            .starts_with(&format!("{target_lower}-"))
+                    })
+                };
+                if matches {
+                    fs::remove_dir_all(&path)?;
+                    removed = true;
+                }
+            }
+        }
+        Ok(removed)
+    }
+
     /// Pulls an extension directly from the registry API, verifies it, converts it to `.rvx`,
     /// and stores it atomically in the local OxideCode extension store.
     pub async fn pull_and_convert(

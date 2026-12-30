@@ -14,11 +14,15 @@ use egui::{
 pub struct NotificationCenterState {
     pub drawer_open: bool,
     pub do_not_disturb: bool,
+    pub opened_frame: u64,
 }
 
 impl NotificationCenterState {
     pub fn toggle_drawer(&mut self) {
         self.drawer_open = !self.drawer_open;
+        if self.drawer_open {
+            self.opened_frame = u64::MAX;
+        }
     }
 
     /// Renders either the interactive Notification Center Drawer (when open) or floating toasts
@@ -39,7 +43,13 @@ impl NotificationCenterState {
         let mut clear_all = false;
 
         if self.drawer_open {
-            egui::Area::new(egui::Id::new("oxide_notification_center"))
+            let frame_nr = ctx.cumulative_pass_nr();
+            if self.opened_frame == u64::MAX {
+                self.opened_frame = frame_nr;
+            }
+            let can_dismiss_outside = frame_nr > self.opened_frame;
+
+            let area_resp = egui::Area::new(egui::Id::new("oxide_notification_center"))
                 .order(Order::Foreground)
                 .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-8.0, -26.0))
                 .show(ctx, |ui| {
@@ -177,6 +187,18 @@ impl NotificationCenterState {
                             }
                         });
                 });
+
+            if can_dismiss_outside {
+                let clicked_out = ctx.input(|i| {
+                    i.pointer.any_pressed()
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|p| !area_resp.response.rect.contains(p))
+                });
+                if clicked_out {
+                    self.drawer_open = false;
+                }
+            }
         } else if !self.do_not_disturb && !active.is_empty() {
             egui::Area::new(egui::Id::new("oxide_notifications"))
                 .order(Order::Foreground)

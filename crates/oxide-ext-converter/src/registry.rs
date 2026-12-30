@@ -21,7 +21,7 @@ pub fn detect_target_platform() -> &'static str {
     }
 }
 
-/// Summary record returned by registry searches.
+/// Summary record returned by registry searches (Open VSX `/-/search`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegistrySearchItem {
@@ -34,11 +34,40 @@ pub struct RegistrySearchItem {
     pub description: Option<String>,
     #[serde(default)]
     pub download_count: u64,
+    #[serde(default)]
+    pub average_rating: Option<f32>,
+    #[serde(default)]
+    pub review_count: u64,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub timestamp: Option<String>,
+    #[serde(default)]
+    pub files: HashMap<String, String>,
 }
 
 impl RegistrySearchItem {
     pub fn extension_id(&self) -> String {
         format!("{}.{}", self.namespace, self.name)
+    }
+
+    pub fn icon_url(&self) -> Option<&str> {
+        self.files.get("icon").map(String::as_str)
+    }
+
+    pub fn readme_url(&self) -> Option<&str> {
+        self.files.get("readme").map(String::as_str)
+    }
+
+    pub fn changelog_url(&self) -> Option<&str> {
+        self.files.get("changelog").map(String::as_str)
+    }
+
+    pub fn marketplace_url(&self) -> String {
+        format!(
+            "https://open-vsx.org/extension/{}/{}",
+            self.namespace, self.name
+        )
     }
 }
 
@@ -95,6 +124,24 @@ impl OpenVsxRegistry {
 
     pub fn open_vsx_default() -> Result<Self, ConverterError> {
         Self::new(DEFAULT_OPEN_VSX_URL)
+    }
+
+    /// Downloads raw asset bytes (extension icon PNG/JPEG, etc.) with size guard (4 MB max).
+    pub async fn fetch_asset_bytes(&self, url: &str) -> Result<Vec<u8>, ConverterError> {
+        let resp = self.http.get(url).send().await?.error_for_status()?;
+        let bytes = resp.bytes().await?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err(ConverterError::ArchiveLimitExceeded(
+                "Extension asset exceeded 4 MB limit".into(),
+            ));
+        }
+        Ok(bytes.to_vec())
+    }
+
+    /// Downloads a UTF-8 text asset (README.md, CHANGELOG.md, LICENSE) up to 2 MB.
+    pub async fn fetch_asset_text(&self, url: &str) -> Result<String, ConverterError> {
+        let bytes = self.fetch_asset_bytes(url).await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 }
 

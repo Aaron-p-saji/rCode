@@ -5,6 +5,7 @@ pub mod auxiliary_bar;
 pub mod diff_view;
 pub mod editor_widgets;
 pub mod explorer_view;
+pub mod extension_detail;
 pub mod extensions_view;
 pub mod find_widget;
 pub mod fonts;
@@ -13,6 +14,7 @@ pub mod notifications_center;
 pub mod quick_access;
 pub mod quick_pick_popups;
 pub mod search_view;
+pub mod settings_store;
 pub mod settings_view;
 pub mod theme_bridge;
 
@@ -31,7 +33,11 @@ pub use explorer_view::{
     build_git_badge_map, filter_explorer_rows, safe_rename_target, ExplorerOutcome,
     ExplorerViewState,
 };
-pub use extensions_view::{format_downloads, ExtensionsMarketplaceState};
+pub use extension_detail::{
+    local_extension_icon_path, ExtensionDetailOutcome, ExtensionDetailSubTab,
+    ExtensionDetailTabState,
+};
+pub use extensions_view::{format_downloads, ExtensionSidebarOutcome, ExtensionsMarketplaceState};
 pub use find_widget::{FindMatch, FindReplaceWidget, FindWidgetOutcome};
 pub use fonts::{codicon_family, install_vscode_fonts, seti_family};
 pub use icons::{
@@ -50,9 +56,12 @@ pub use quick_pick_popups::{StatusQuickPick, StatusQuickPickAction, StatusQuickP
 pub use search_view::{
     group_search_matches, matches_include_exclude_filters, SearchViewOutcome, SearchViewState,
 };
+pub use settings_store::{
+    extract_extension_settings, ExtensionSettingKind, ExtensionSettingSchema, SettingsStore,
+};
 pub use settings_view::{
     filter_keybindings, setting_matches_query, EditorPreferences, KeybindingRow, SettingsCategory,
-    SettingsScope, SettingsViewState, BUILTIN_KEYBINDINGS,
+    SettingsRenderOutcome, SettingsScope, SettingsViewState, BUILTIN_KEYBINDINGS,
 };
 pub use theme_bridge::{
     build_highlighted_layout_job, build_highlighted_layout_job_with_find, parse_hex_color,
