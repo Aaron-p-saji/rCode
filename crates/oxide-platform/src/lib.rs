@@ -27,7 +27,10 @@ pub use files::{
     FileSystemError, FileSystemProvider, FileType, FileWriteOptions, InMemoryFileSystemProvider,
     LocalFileSystemProvider, TextEncoding,
 };
-pub use keybindings::{KeybindingEntry, KeybindingResolver};
+pub use keybindings::{
+    format_chord_display, normalize_chord, normalize_stroke, KeybindingEntry, KeybindingResolver,
+    ResolvedKeybinding,
+};
 pub use secrets::{SecretBackend, SecretChangeEvent, SecretError, SecretStorageService};
 pub use storage::{StorageError, StorageScope, StorageService};
 pub use trust::{UntrustedWorkspaceSupport, WorkspaceTrustService, WorkspaceTrustState};

@@ -136,6 +136,142 @@ pub fn delete_line(text: &str, line_1based: u32) -> (String, u32) {
     (join_preserve(&lines, text), new_line)
 }
 
+/// Duplicates 1-based `line_1based` directly above it (`Shift+Alt+Up`).
+pub fn duplicate_line_up(text: &str, line_1based: u32) -> (String, u32) {
+    let mut lines = split_preserve(text);
+    let idx = line_1based.saturating_sub(1) as usize;
+    if let Some(copy) = lines.get(idx).cloned() {
+        lines.insert(idx, copy);
+        return (join_preserve(&lines, text), line_1based.max(1));
+    }
+    (text.to_string(), line_1based.max(1))
+}
+
+/// Inserts a blank line directly beneath `line_1based` (`Ctrl+Enter`), preserving indentation.
+pub fn insert_line_below(text: &str, line_1based: u32) -> (String, u32) {
+    let mut lines = split_preserve(text);
+    let idx = line_1based
+        .saturating_sub(1)
+        .min(lines.len().saturating_sub(1) as u32) as usize;
+    let indent: String = lines
+        .get(idx)
+        .map(|l| l.chars().take_while(|c| *c == ' ' || *c == '\t').collect())
+        .unwrap_or_default();
+    let insert_at = (idx + 1).min(lines.len());
+    lines.insert(insert_at, indent);
+    (join_preserve(&lines, text), (insert_at + 1) as u32)
+}
+
+/// Inserts a blank line directly above `line_1based` (`Ctrl+Shift+Enter`), preserving indentation.
+pub fn insert_line_above(text: &str, line_1based: u32) -> (String, u32) {
+    let mut lines = split_preserve(text);
+    let idx = line_1based
+        .saturating_sub(1)
+        .min(lines.len().saturating_sub(1) as u32) as usize;
+    let indent: String = lines
+        .get(idx)
+        .map(|l| l.chars().take_while(|c| *c == ' ' || *c == '\t').collect())
+        .unwrap_or_default();
+    lines.insert(idx, indent);
+    (join_preserve(&lines, text), (idx + 1) as u32)
+}
+
+/// Indents 1-based `line_1based` by `tab_size` spaces or a tab (`Ctrl+]`).
+pub fn indent_line(text: &str, line_1based: u32, tab_size: u8, insert_spaces: bool) -> String {
+    let mut lines = split_preserve(text);
+    let idx = line_1based.saturating_sub(1) as usize;
+    if let Some(line) = lines.get_mut(idx) {
+        let pad = if insert_spaces {
+            " ".repeat(tab_size.max(1) as usize)
+        } else {
+            "\t".to_string()
+        };
+        line.insert_str(0, &pad);
+    }
+    join_preserve(&lines, text)
+}
+
+/// Outdents 1-based `line_1based` by up to `tab_size` leading spaces or one tab (`Ctrl+[`).
+pub fn outdent_line(text: &str, line_1based: u32, tab_size: u8) -> String {
+    let mut lines = split_preserve(text);
+    let idx = line_1based.saturating_sub(1) as usize;
+    if let Some(line) = lines.get_mut(idx) {
+        if line.starts_with('\t') {
+            line.remove(0);
+        } else {
+            let remove_n = line
+                .chars()
+                .take(tab_size.max(1) as usize)
+                .take_while(|c| *c == ' ')
+                .count();
+            if remove_n > 0 {
+                line.drain(..remove_n);
+            }
+        }
+    }
+    join_preserve(&lines, text)
+}
+
+/// Adds a line comment prefix unconditionally on `line_1based` (`Ctrl+K Ctrl+C`).
+pub fn add_line_comment(text: &str, line_1based: u32, lang_id: &str) -> String {
+    let prefix = line_comment_prefix(lang_id);
+    let mut lines = split_preserve(text);
+    let idx = line_1based.saturating_sub(1) as usize;
+    if let Some(line) = lines.get_mut(idx) {
+        let indent_len = line.len() - line.trim_start().len();
+        let (indent, rest) = line.split_at(indent_len);
+        *line = format!("{indent}{prefix}{rest}");
+    }
+    join_preserve(&lines, text)
+}
+
+/// Removes a line comment prefix if present on `line_1based` (`Ctrl+K Ctrl+U`).
+pub fn remove_line_comment(text: &str, line_1based: u32, lang_id: &str) -> String {
+    let prefix = line_comment_prefix(lang_id);
+    let prefix_trim = prefix.trim_end();
+    let mut lines = split_preserve(text);
+    let idx = line_1based.saturating_sub(1) as usize;
+    if let Some(line) = lines.get_mut(idx) {
+        let indent_len = line.len() - line.trim_start().len();
+        let (indent, rest) = line.split_at(indent_len);
+        if let Some(stripped) = rest.strip_prefix(prefix) {
+            *line = format!("{indent}{stripped}");
+        } else if let Some(stripped) = rest.strip_prefix(prefix_trim) {
+            *line = format!("{indent}{stripped}");
+        }
+    }
+    join_preserve(&lines, text)
+}
+
+/// Toggles a block comment `/* ... */` around `line_1based` (`Shift+Alt+A`).
+pub fn toggle_block_comment(text: &str, line_1based: u32) -> String {
+    let mut lines = split_preserve(text);
+    let idx = line_1based.saturating_sub(1) as usize;
+    if let Some(line) = lines.get_mut(idx) {
+        let indent_len = line.len() - line.trim_start().len();
+        let (indent, rest) = line.split_at(indent_len);
+        let trimmed = rest.trim_end();
+        if let Some(inner) = trimmed
+            .strip_prefix("/*")
+            .and_then(|s| s.strip_suffix("*/"))
+        {
+            *line = format!("{indent}{}", inner.trim());
+        } else if !trimmed.is_empty() {
+            *line = format!("{indent}/* {trimmed} */");
+        }
+    }
+    join_preserve(&lines, text)
+}
+
+/// Trims trailing whitespace from every line (`Ctrl+K Ctrl+X`).
+pub fn trim_trailing_whitespace_all(text: &str) -> String {
+    let lines: Vec<String> = split_preserve(text)
+        .into_iter()
+        .map(|l| l.trim_end().to_string())
+        .collect();
+    join_preserve(&lines, text)
+}
+
 fn split_preserve(text: &str) -> Vec<String> {
     if text.is_empty() {
         return vec![String::new()];
@@ -471,5 +607,43 @@ mod tests {
 
         let applied = apply_completion_at(code, 2, 16, &pref, "render_editor");
         assert!(applied.contains("fn main() { render_editor }"));
+    }
+
+    #[test]
+    fn expanded_keybinding_editor_actions_indent_insert_comment_and_trim() {
+        let src = "fn main() {\n    let x = 1;   \n}\n";
+
+        let (dup_up, ln) = duplicate_line_up(src, 2);
+        assert_eq!(ln, 2);
+        assert_eq!(
+            dup_up,
+            "fn main() {\n    let x = 1;   \n    let x = 1;   \n}\n"
+        );
+
+        let (ins_below, ln) = insert_line_below("a\nb", 1);
+        assert_eq!(ln, 2);
+        assert_eq!(ins_below, "a\n\nb");
+
+        let (ins_above, ln) = insert_line_above("a\nb", 2);
+        assert_eq!(ln, 2);
+        assert_eq!(ins_above, "a\n\nb");
+
+        let indented = indent_line("let a = 1;\nlet b = 2;", 1, 4, true);
+        assert_eq!(indented, "    let a = 1;\nlet b = 2;");
+        let outdented = outdent_line(&indented, 1, 4);
+        assert_eq!(outdented, "let a = 1;\nlet b = 2;");
+
+        let added = add_line_comment("    let x = 1;", 1, "rust");
+        assert_eq!(added, "    // let x = 1;");
+        let removed = remove_line_comment(&added, 1, "rust");
+        assert_eq!(removed, "    let x = 1;");
+
+        let blocked = toggle_block_comment("    let x = 1;", 1);
+        assert_eq!(blocked, "    /* let x = 1; */");
+        let unblocked = toggle_block_comment(&blocked, 1);
+        assert_eq!(unblocked, "    let x = 1;");
+
+        let trimmed = trim_trailing_whitespace_all(src);
+        assert_eq!(trimmed, "fn main() {\n    let x = 1;\n}\n");
     }
 }

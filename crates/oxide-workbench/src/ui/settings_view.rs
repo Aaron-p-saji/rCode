@@ -8,12 +8,16 @@
 //! work seamlessly just like VS Code!
 
 use crate::ui::icons::{icon_button, Codicon};
+use crate::ui::keybindings_store::{
+    capture_pressed_stroke, consume_captured_key_events, filter_keybinding_rows, KeybindingsStore,
+};
 use crate::ui::settings_store::{extract_extension_settings, ExtensionSettingKind, SettingsStore};
 use crate::ui::theme_bridge::ResolvedUiPalette;
 use crate::OxideWorkbench;
 use egui::{
     pos2, vec2, Align, Color32, CornerRadius, Layout, Margin, Rect, RichText, ScrollArea, Stroke,
 };
+use oxide_platform::format_chord_display;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -352,6 +356,23 @@ pub struct SettingsRenderOutcome {
     pub changed: bool,
 }
 
+/// Action returned from [`SettingsViewState::render_keybindings`] back to `OxideDesktopApp`.
+#[derive(Debug, Default)]
+pub struct KeybindingsEditorOutcome {
+    pub run_command: Option<String>,
+    pub open_json_file: Option<PathBuf>,
+}
+
+/// Active key-recording modal state inside the Keyboard Shortcuts Editor.
+#[derive(Debug, Clone)]
+pub struct KeybindingRecorderState {
+    pub command_id: String,
+    pub label: String,
+    pub previous_key: Option<String>,
+    pub when: Option<String>,
+    pub captured_strokes: Vec<String>,
+}
+
 /// Interactive state for both Settings Editor 2 and Keyboard Shortcuts Editor.
 #[derive(Debug, Default)]
 pub struct SettingsViewState {
@@ -362,6 +383,13 @@ pub struct SettingsViewState {
     pub json_buffer: String,
     pub json_status: Option<(bool, String)>,
     pub keybindings_query: String,
+    pub keybinding_recorder: Option<KeybindingRecorderState>,
+}
+
+impl SettingsViewState {
+    pub fn is_recording_keybinding(&self) -> bool {
+        self.keybinding_recorder.is_some()
+    }
 }
 
 /// A single row displayed in the VS Code Keyboard Shortcuts Editor (`keybindingsEditor.ts`).
@@ -1751,40 +1779,150 @@ impl SettingsViewState {
         outcome
     }
 
-    /// Renders the VS Code Keyboard Shortcuts Editor (`keybindingsEditor.ts`), returning an
-    /// optional command ID if the user clicks "Run" on a shortcut row.
+    /// Renders the full VS Code Keyboard Shortcuts Editor (`keybindingsEditor.ts`) combining all
+    /// 130+ built-in defaults, all mounted `.rvx` extension keybindings (`contributes.keybindings`),
+    /// and persistent User `keybindings.json` overrides with a live single/two-chord Key Recorder!
     pub fn render_keybindings(
         &mut self,
+        ctx: &egui::Context,
         ui: &mut egui::Ui,
+        store: &mut KeybindingsStore,
+        workbench: &OxideWorkbench,
         palette: &ResolvedUiPalette,
-    ) -> Option<&'static str> {
-        let mut run_cmd: Option<&'static str> = None;
+    ) -> KeybindingsEditorOutcome {
+        let mut outcome = KeybindingsEditorOutcome::default();
+        let all_rows = store.build_display_rows(workbench);
+        let ext_count = all_rows.iter().filter(|r| r.is_extension).count();
+        let user_count = all_rows.iter().filter(|r| r.is_user_modified).count();
+
+        let mut pending_reset: Option<String> = None;
+        let mut pending_remove: Option<(String, String, Option<String>)> = None;
+
         egui::Frame::new()
-            .inner_margin(Margin::symmetric(24, 14))
+            .inner_margin(Margin::symmetric(20, 12))
             .show(ui, |ui| {
-                egui::Frame::new()
-                    .fill(palette.input_bg)
-                    .stroke(Stroke::new(1.0_f32, palette.input_border))
-                    .corner_radius(CornerRadius::same(2))
-                    .inner_margin(Margin::symmetric(8, 5))
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.keybindings_query)
-                                .frame(false)
-                                .desired_width(f32::INFINITY)
-                                .hint_text("Type to search in keybindings (e.g. find, split, terminal, Ctrl+P)..."),
+                // Top Search Bar + Open `keybindings.json` button
+                ui.horizontal(|ui| {
+                    let search_w = (ui.available_width() - 170.0).max(180.0);
+                    egui::Frame::new()
+                        .fill(palette.input_bg)
+                        .stroke(Stroke::new(1.0_f32, palette.input_border))
+                        .corner_radius(CornerRadius::same(2))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.keybindings_query)
+                                    .frame(false)
+                                    .desired_width(search_w)
+                                    .hint_text("Type to search keybindings (supports @source:user, @source:extension, @ext:<id>, \"ctrl+k\")..."),
+                            );
+                        });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let json_btn = egui::Button::new(
+                            RichText::new("Open keybindings.json")
+                                .size(11.5)
+                                .color(palette.editor_fg),
+                        )
+                        .fill(palette.card_bg)
+                        .stroke(Stroke::new(1.0_f32, palette.input_border))
+                        .corner_radius(CornerRadius::same(3));
+                        if ui
+                            .add(json_btn)
+                            .on_hover_text(format!(
+                                "Open User keybindings.json ({})",
+                                store.user_path.display()
+                            ))
+                            .clicked()
+                        {
+                            outcome.open_json_file = Some(store.ensure_file());
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+
+                // Quick filter chips (`All`, `Default`, `Extensions`, `User`)
+                let rows = filter_keybinding_rows(&all_rows, &self.keybindings_query);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                    let chips: [(&str, String); 4] = [
+                        ("", format!("All ({})", all_rows.len())),
+                        ("@source:default", "Default".to_string()),
+                        ("@source:extension", format!("Extensions ({ext_count})")),
+                        ("@source:user", format!("User ({user_count})")),
+                    ];
+                    for (filter_str, label) in chips {
+                        let active = self.keybindings_query.trim().eq_ignore_ascii_case(filter_str);
+                        let chip = egui::Button::new(
+                            RichText::new(label)
+                                .size(11.0)
+                                .color(if active { Color32::WHITE } else { palette.muted_fg }),
+                        )
+                        .fill(if active { palette.accent } else { palette.card_bg })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if active { palette.accent } else { palette.border },
+                        ))
+                        .corner_radius(CornerRadius::same(10));
+                        if ui.add(chip).clicked() {
+                            self.keybindings_query = filter_str.to_string();
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("Showing {} shortcuts", rows.len()))
+                                .size(11.0)
+                                .color(palette.muted_fg),
                         );
                     });
+                });
 
-                ui.add_space(10.0);
+                ui.add_space(8.0);
 
-                let rows = filter_keybindings(&self.keybindings_query);
-                ui.label(
-                    RichText::new(format!("{} Keyboard Shortcuts", rows.len()))
-                        .size(11.5)
-                        .color(palette.muted_fg),
-                );
-                ui.add_space(6.0);
+                // Column Header Strip
+                egui::Frame::new()
+                    .fill(palette.card_bg)
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                vec2(300.0, 16.0),
+                                egui::Label::new(
+                                    RichText::new("COMMAND")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(palette.muted_fg),
+                                ),
+                            );
+                            ui.add_sized(
+                                vec2(175.0, 16.0),
+                                egui::Label::new(
+                                    RichText::new("KEYBINDING")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(palette.muted_fg),
+                                ),
+                            );
+                            ui.add_sized(
+                                vec2(140.0, 16.0),
+                                egui::Label::new(
+                                    RichText::new("WHEN")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(palette.muted_fg),
+                                ),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new("SOURCE & ACTIONS")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(palette.muted_fg),
+                                );
+                            });
+                        });
+                    });
 
                 ScrollArea::vertical()
                     .id_salt("oxide_keybindings_scroll")
@@ -1798,55 +1936,181 @@ impl SettingsViewState {
                             };
                             egui::Frame::new()
                                 .fill(bg)
-                                .inner_margin(Margin::symmetric(10, 6))
+                                .inner_margin(Margin::symmetric(10, 5))
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.horizontal(|ui| {
-                                        ui.add_sized(
-                                            vec2(310.0, 18.0),
-                                            egui::Label::new(
-                                                RichText::new(row.label)
-                                                    .size(12.5)
-                                                    .color(palette.editor_fg),
-                                            ),
+                                        // Column 1: Command label + command_id
+                                        ui.allocate_ui_with_layout(
+                                            vec2(300.0, 26.0),
+                                            Layout::top_down(Align::Min),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                                ui.label(
+                                                    RichText::new(&row.label)
+                                                        .size(12.0)
+                                                        .color(palette.editor_fg),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&row.command_id)
+                                                        .monospace()
+                                                        .size(10.0)
+                                                        .color(palette.muted_fg),
+                                                );
+                                            },
                                         );
-                                        if !row.keys.is_empty() {
-                                            for (pi, part) in row.keys.split('+').enumerate() {
-                                                if pi > 0 {
+
+                                        // Column 2: Multi-chord Keycap badges (`Ctrl+K`  `Ctrl+S`)
+                                        ui.allocate_ui_with_layout(
+                                            vec2(175.0, 24.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+                                                if row.keys.is_empty() {
                                                     ui.label(
-                                                        RichText::new("+")
-                                                            .size(10.5)
+                                                        RichText::new("—")
+                                                            .size(11.0)
+                                                            .color(palette.muted_fg),
+                                                    );
+                                                } else {
+                                                    for (si, stroke) in
+                                                        row.keys.split_whitespace().enumerate()
+                                                    {
+                                                        if si > 0 {
+                                                            ui.add_space(6.0);
+                                                        }
+                                                        for (pi, part) in
+                                                            stroke.split('+').enumerate()
+                                                        {
+                                                            if pi > 0 {
+                                                                ui.label(
+                                                                    RichText::new("+")
+                                                                        .size(10.0)
+                                                                        .color(palette.muted_fg),
+                                                                );
+                                                            }
+                                                            egui::Frame::new()
+                                                                .fill(palette.card_bg)
+                                                                .stroke(Stroke::new(
+                                                                    1.0_f32,
+                                                                    if row.is_user_modified {
+                                                                        palette.accent
+                                                                    } else {
+                                                                        palette.input_border
+                                                                    },
+                                                                ))
+                                                                .corner_radius(CornerRadius::same(3))
+                                                                .inner_margin(Margin::symmetric(
+                                                                    4, 1,
+                                                                ))
+                                                                .show(ui, |ui| {
+                                                                    ui.label(
+                                                                        RichText::new(part)
+                                                                            .monospace()
+                                                                            .size(10.5)
+                                                                            .color(
+                                                                                palette.editor_fg,
+                                                                            ),
+                                                                    );
+                                                                });
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                        );
+
+                                        // Column 3: When clause
+                                        ui.allocate_ui_with_layout(
+                                            vec2(140.0, 24.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                if let Some(w) = &row.when {
+                                                    ui.label(
+                                                        RichText::new(w)
+                                                            .monospace()
+                                                            .size(10.0)
                                                             .color(palette.muted_fg),
                                                     );
                                                 }
-                                                egui::Frame::new()
-                                                    .fill(palette.card_bg)
-                                                    .stroke(Stroke::new(
-                                                        1.0_f32,
-                                                        palette.input_border,
-                                                    ))
-                                                    .corner_radius(CornerRadius::same(3))
-                                                    .inner_margin(Margin::symmetric(5, 1))
-                                                    .show(ui, |ui| {
-                                                        ui.label(
-                                                            RichText::new(part)
-                                                                .monospace()
-                                                                .size(10.5)
-                                                                .color(palette.editor_fg),
-                                                        );
-                                                    });
-                                            }
-                                        }
+                                            },
+                                        );
+
+                                        // Column 4: Actions (`Run`, `Edit`, `Unbind`, `Reset`, Source)
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
+                                                ui.spacing_mut().item_spacing = vec2(3.0, 0.0);
                                                 if ui.small_button("Run").clicked() {
-                                                    run_cmd = Some(row.command_id);
+                                                    outcome.run_command =
+                                                        Some(row.command_id.clone());
                                                 }
+                                                if icon_button(
+                                                    ui,
+                                                    Codicon::Edit,
+                                                    20.0,
+                                                    12.0,
+                                                    "Change Keybinding (Record 1- or 2-key chord)",
+                                                    palette.link_fg,
+                                                    palette.hover_bg,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.keybinding_recorder =
+                                                        Some(KeybindingRecorderState {
+                                                            command_id: row.command_id.clone(),
+                                                            label: row.label.clone(),
+                                                            previous_key: if row.keys.is_empty() {
+                                                                None
+                                                            } else {
+                                                                Some(row.keys.clone())
+                                                            },
+                                                            when: row.when.clone(),
+                                                            captured_strokes: Vec::new(),
+                                                        });
+                                                }
+                                                if !row.keys.is_empty()
+                                                    && icon_button(
+                                                        ui,
+                                                        Codicon::Trash,
+                                                        20.0,
+                                                        12.0,
+                                                        "Remove Keybinding",
+                                                        palette.muted_fg,
+                                                        palette.hover_bg,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    pending_remove = Some((
+                                                        row.command_id.clone(),
+                                                        row.keys.clone(),
+                                                        row.when.clone(),
+                                                    ));
+                                                }
+                                                if row.is_user_modified
+                                                    && icon_button(
+                                                        ui,
+                                                        Codicon::Discard,
+                                                        20.0,
+                                                        12.0,
+                                                        "Reset Keybinding to Default",
+                                                        palette.muted_fg,
+                                                        palette.hover_bg,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    pending_reset = Some(row.command_id.clone());
+                                                }
+                                                let src_col = if row.is_user_modified {
+                                                    palette.link_fg
+                                                } else if row.is_extension {
+                                                    Color32::from_rgb(0x40, 0xB0, 0xA6)
+                                                } else {
+                                                    palette.muted_fg
+                                                };
                                                 ui.label(
-                                                    RichText::new(row.source)
-                                                        .size(11.0)
-                                                        .color(palette.muted_fg),
+                                                    RichText::new(&row.source)
+                                                        .size(10.5)
+                                                        .color(src_col),
                                                 );
                                             },
                                         );
@@ -1855,7 +2119,127 @@ impl SettingsViewState {
                         }
                     });
             });
-        run_cmd
+
+        if let Some(cmd) = pending_reset {
+            store.reset_command(&cmd, workbench);
+        }
+        if let Some((cmd, key, when)) = pending_remove {
+            store.remove_keybinding(&cmd, &key, when, workbench);
+        }
+
+        // Live Interactive Keybinding Recorder Modal (supports single keys & 2-key chords!)
+        if let Some(mut rec) = self.keybinding_recorder.take() {
+            let mut keep_open = true;
+            let mut save_chord: Option<String> = None;
+
+            if let Some(stroke) = capture_pressed_stroke(ctx, true) {
+                consume_captured_key_events(ctx, true);
+                if stroke == "escape" {
+                    keep_open = false;
+                } else if stroke == "enter" && !rec.captured_strokes.is_empty() {
+                    save_chord = Some(rec.captured_strokes.join(" "));
+                    keep_open = false;
+                } else if stroke == "backspace" {
+                    rec.captured_strokes.pop();
+                } else if rec.captured_strokes.len() < 2 {
+                    rec.captured_strokes.push(stroke);
+                } else {
+                    rec.captured_strokes = vec![stroke];
+                }
+            }
+
+            egui::Window::new("Change Keybinding")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, -40.0))
+                .fixed_size(vec2(440.0, 145.0))
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.quick_input_bg)
+                        .stroke(Stroke::new(1.0_f32, palette.accent))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(16)),
+                )
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Press desired key combination (1 or 2 chords) and press ENTER",
+                        )
+                        .size(12.5)
+                        .strong()
+                        .color(Color32::WHITE),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("{} ({})", rec.label, rec.command_id))
+                            .size(11.0)
+                            .color(palette.muted_fg),
+                    );
+                    ui.add_space(10.0);
+                    let preview = if rec.captured_strokes.is_empty() {
+                        "Waiting for keystrokes...".to_string()
+                    } else {
+                        format_chord_display(&rec.captured_strokes.join(" "))
+                    };
+                    egui::Frame::new()
+                        .fill(palette.input_bg)
+                        .stroke(Stroke::new(1.0_f32, palette.accent))
+                        .corner_radius(CornerRadius::same(3))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    RichText::new(&preview)
+                                        .monospace()
+                                        .size(13.5)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                            });
+                        });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Backspace clears · Esc cancels")
+                                .size(10.5)
+                                .color(palette.muted_fg),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Cancel").clicked() {
+                                keep_open = false;
+                            }
+                            if !rec.captured_strokes.is_empty()
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Save").color(Color32::WHITE),
+                                        )
+                                        .fill(palette.button_bg),
+                                    )
+                                    .clicked()
+                            {
+                                save_chord = Some(rec.captured_strokes.join(" "));
+                                keep_open = false;
+                            }
+                        });
+                    });
+                });
+
+            if let Some(chord) = save_chord {
+                store.rebind_command(
+                    &rec.command_id,
+                    &chord,
+                    rec.when.clone(),
+                    rec.previous_key.as_deref(),
+                    workbench,
+                );
+            } else if keep_open {
+                self.keybinding_recorder = Some(rec);
+            }
+        }
+
+        outcome
     }
 }
 

@@ -1,7 +1,7 @@
 # OxideCode Live Session Handoff (`HANDOFF.md`)
 
 > **Last Updated**: 2026-12-30
-> **Active Phase**: **ALL PHASES (0–14) COMPLETE — Exact VS Code `scmHistory.ts` Swimlane Graph Curves, Clean `Git Graph` Rebrand & Extended JS Shim (`google.google-antigravity` Live Activation) Verified**
+> **Active Phase**: **ALL PHASES (0–15) COMPLETE — 148 Built-In VS Code Shortcuts, Multi-Chord Dispatch, Persistent User `keybindings.json` & Live `.rvx` Extension Keyboard Shortcuts Verified**
 > **Snapshot Archive**:
 > - [`0001-phase0-foundation-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0001-phase0-foundation-handoff.md)
 > - [`0002-phase1-core-editor-and-tier0-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0002-phase1-core-editor-and-tier0-handoff.md)
@@ -17,10 +17,11 @@
 > - [`0012-phase11-window-chrome-and-sidebar-fixes-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0012-phase11-window-chrome-and-sidebar-fixes-handoff.md)
 > - [`0013-phase12-settings-extensions-and-polish-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0013-phase12-settings-extensions-and-polish-handoff.md)
 > - [`0014-phase13-window-polish-and-native-gitlens-pro-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0014-phase13-window-polish-and-native-gitlens-pro-handoff.md)
+> - [`0015-phase15-complete-vscode-and-extension-keybindings-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0015-phase15-complete-vscode-and-extension-keybindings-handoff.md)
 
 ---
 
-## 1. Completed Milestones Summary (Phases 0–14 on `master`)
+## 1. Completed Milestones Summary (Phases 0–15 on `master`)
 
 - **Phase 0–1**: Layered 8-crate Rust workspace (`#![forbid(unsafe_code)]`), balanced Red-Black `PieceTreeTextBuffer` + UTF-16 index, Multi-cursor, Decorations, Folding, Diff, Dual TextMate/Tree-sitter Highlighter, Virtual `FileService`, Universal `.vsix` -> `.rvx` 6-Tier Converter, Tier 0 AOT asset compiler, transitive Dependency DAG resolver, and local Direct HTTP Handler API.
 - **Phase 2**: GPU Desktop Shell, Ripgrep Workspace Search/Replace, isolated ConPTY/POSIX `PtyHostService` + `vt100`, debounced `FileWatcherService`, `GitScmService`, `redb` `StorageService`, QuickPick, Explorer, and Notifications.
@@ -34,13 +35,14 @@
 - **Phase 12**: **Dedicated `settings.json`, Real Extension Icons & README Tab, Manage/Extension Gear Menus & Universal Popup Auto-Dismiss (`T120`–`T124`)** ([0013-phase12-settings-extensions-and-polish-handoff.md](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0013-phase12-settings-extensions-and-polish-handoff.md)): Replaced egui `SidePanel` auto-grow with `.exact_width(...)` + VS Code `#0078D4` hover Sash handles, fixed Title Bar zone overlap & 22px Status Bar alignment, added bottom-left Manage Gear popup menu, wired universal popup auto-dismiss on click-outside/Escape/shortcuts, created persistent User & Workspace `settings.json` store (`ui/settings_store.rs`) with `workbench.colorCustomizations` & dynamic `.rvx` extension settings, decoded real PNG/JPEG extension icons into GPU textures, built the full `Extension: <Name> ×` README/Features/Changelog/Audit tab (`ui/extension_detail.rs`), and added the full VS Code Extension Gear (`⚙`) context menu with live Uninstall & Enable/Disable.
 - **Phase 13**: **Window Drag/Sharpness Polish, Exact Bottom Panel Sash & Native Built-In Git Graph / History Engine (`T125`–`T128`)** ([0014-phase13-window-polish-and-native-gitlens-pro-handoff.md](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0014-phase13-window-polish-and-native-gitlens-pro-handoff.md)): Fixed top-drag maximized clipping (native `HTCAPTION` drag without premature `SW_RESTORE`), eliminated drag/unfocus blur (`dithering: false`, `multisampling: 0`, `round_text_to_pixels`, crisp repaint triggers), locked Bottom Panel height with a 5px VS Code `#0078D4` hover Sash & Maximize chevron, and built the native Rust Git Graph & History engine (`contrib/git_pro.rs` + `ui/git_pro_view.rs`).
 - **Phase 14**: **Exact VS Code `scmHistory.ts` Swimlane Curves, Clean `Git Graph` Rebrand & `setContext`/Window JS Shim Expansion (`T129`)**: Replaced approximate Bezier lane edges (which overshot vertically when scrolled) with a 1:1 port of `microsoft/vscode/src/vs/workbench/contrib/scm/browser/scmHistory.ts` (`input_swimlanes`/`output_swimlanes`, exact quarter-circle arcs, rounded S-shifts, zero dangling top stubs, exact VS Code `scmGraph.foreground1..5` + HEAD blue colors, `Auto`/`All` branch scope toggle, and clean SHA margins), replaced the bar-chart icon with a crisp circular branch-graph vector icon (`Codicon::GitGraphIcon`), rebranded all UI/settings/commands cleanly to **`Git Graph` / `Git History` / `Git Blame`** (zero `"GitLens"` or `"Pro"` branding), and added `window.registerUriHandler`, terminal/tab/notebook events, and built-in `setContext` in `oxide-ext-host` & `rpc_handlers.rs` (verified live activating real `google.google-antigravity` in 0.75s).
+- **Phase 15**: **Complete VS Code Keyboard Shortcuts (148 Built-In), Multi-Chord Dispatcher, Persistent `keybindings.json` & `.rvx` Extension Shortcuts (`T130`)** ([0015-phase15-complete-vscode-and-extension-keybindings-handoff.md](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0015-phase15-complete-vscode-and-extension-keybindings-handoff.md)): Upgraded `oxide-platform::KeybindingResolver` with canonical chord normalization, two-key chord prefix matching (`has_chord_prefix`), VS Code `-command` removal rules, and `when`-clause precedence (`Default < Extension < User`); built `ui/keybindings_store.rs` with 148 authentic VS Code shortcuts across 11 categories, OS-specific (`win`/`mac`/`linux`) `.rvx` extension `contributes.keybindings` sync & hot-uninstall cleanup, and persistent User `%APPDATA%/OxideCode/User/keybindings.json` (JSONC with hot-reload on `Ctrl+S`); replaced hardcoded desktop shortcuts in `app.rs` with a live multi-chord resolver featuring Status Bar `"(Ctrl+K) was pressed. Waiting for second key of chord..."` feedback, focus-aware `editorTextFocus` context keys, and zero-leak event consumption; upgraded the Keyboard Shortcuts Editor (`Ctrl+K Ctrl+S`) with `@source:default`/`@source:extension`/`@source:user`/`@ext:<id>` filter chips and a live single/two-chord Key Recorder modal.
 
 ---
 
 ## 2. Verification & Launch Commands
 
 ```powershell
-# 1. Run the full 111-test workspace suite:
+# 1. Run the full 116-test workspace suite:
 cargo test --workspace --all-features
 
 # 2. Launch the complete frameless VS Code Dark Modern OxideCode Desktop IDE:
