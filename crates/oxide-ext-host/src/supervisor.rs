@@ -54,6 +54,33 @@ impl ExtensionHostSupervisor {
         &self.sidecar_napi
     }
 
+    /// Syncs the open workspace folder into `vscode.workspace.workspaceFolders` on the JS Host.
+    pub async fn initialize_workspace_folder(&self, uri: &Uri, name: &str) {
+        let _ = self.js_host.initialize_workspace(uri, name).await;
+    }
+
+    /// Resolves a WebviewViewProvider (`onView:<view_id>` + `$resolveWebviewView`).
+    pub async fn resolve_webview_view(
+        &self,
+        view_id: &str,
+        handle: &str,
+        title: &str,
+    ) -> Result<bool, ExtensionHostError> {
+        let _ = self.activate_by_event(&format!("onView:{view_id}")).await;
+        self.js_host
+            .resolve_webview_view(view_id, handle, title)
+            .await
+    }
+
+    /// Forwards a message emitted by a live WebView (`acquireVsCodeApi().postMessage`) to ExtHost.
+    pub async fn post_message_to_webview(
+        &self,
+        handle: &str,
+        message: Value,
+    ) -> Result<(), ExtensionHostError> {
+        self.js_host.post_message_to_webview(handle, message).await
+    }
+
     /// Executes a command contributed by any active JS or Tier 4 Sidecar extension
     /// (auto-activating `onCommand:<id>` first).
     pub async fn execute_extension_command(

@@ -15,6 +15,7 @@ pub mod icons;
 pub mod keybindings_store;
 pub mod markdown_preview;
 pub mod menus;
+pub mod native_webview;
 pub mod notifications_center;
 pub mod quick_access;
 pub mod quick_pick_popups;

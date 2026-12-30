@@ -72,6 +72,7 @@ const EXT_CTX = {
   ExtHostWorkspace: 110,
   ExtHostTerminalService: 111,
   ExtHostDebugService: 112,
+  ExtHostWebviews: 113,
   ExtHostSecretState: 114,
   ExtHostAuthentication: 115,
   ExtHostTask: 116,
@@ -452,6 +453,8 @@ class TreeItem {
 const localCommands = new Map();
 const documents = new Map();
 const languageProviders = new Map();
+const webviewViewProviders = new Map();
+const activeWebviews = new Map();
 const diagnosticCollections = new Map();
 let nextHandle = 1;
 let configSnapshot = {};
@@ -585,6 +588,23 @@ const vscodeApi = {
   LogLevel: { Off: 0, Trace: 1, Debug: 2, Info: 3, Warning: 4, Error: 5 },
   ColorThemeKind: { Light: 1, Dark: 2, HighContrast: 3, HighContrastLight: 4 },
   FileType: { Unknown: 0, File: 1, Directory: 2, SymbolicLink: 64 },
+  FileChangeType: { Changed: 1, Created: 2, Deleted: 3 },
+  FilePermission: { Readonly: 1 },
+  EndOfLine: { LF: 1, CRLF: 2 },
+  DiagnosticTag: { Unnecessary: 1, Deprecated: 2 },
+  ViewColumn: { Active: -1, Beside: -2, One: 1, Two: 2, Three: 3, Four: 4, Five: 5, Six: 6, Seven: 7, Eight: 8, Nine: 9 },
+  ExtensionKind: { UI: 1, Workspace: 2 },
+  ExtensionMode: { Production: 1, Development: 2, Test: 3 },
+  TextEditorRevealType: { Default: 0, InCenter: 1, InCenterIfOutsideViewport: 2, AtTop: 3 },
+  TextEditorSelectionChangeKind: { Keyboard: 1, Mouse: 2, Command: 3 },
+  TextDocumentChangeReason: { Undo: 1, Redo: 2 },
+  TextEditorCursorStyle: { Line: 1, Block: 2, Underline: 3, LineThin: 4, BlockOutline: 5, UnderlineThin: 6 },
+  TextEditorLineNumbersStyle: { Off: 0, On: 1, Relative: 2, Interval: 3 },
+  OverviewRulerLane: { Left: 1, Center: 2, Right: 4, Full: 7 },
+  DecorationRangeBehavior: { OpenOpen: 0, ClosedClosed: 1, OpenClosed: 2, ClosedOpen: 3 },
+  EnvironmentVariableMutatorType: { Replace: 1, Append: 2, Prepend: 3 },
+  TerminalExitReason: { Unknown: 0, Shutdown: 1, Process: 2, User: 3, Extension: 4 },
+  QuickPickItemKind: { Separator: -1, Default: 0 },
   UIKind: { Desktop: 1, Web: 2 },
   ProgressLocation: { SourceControl: 1, Window: 10, Notification: 15 },
   CompletionItemKind: {
@@ -828,6 +848,11 @@ const vscodeApi = {
       ]).catch(() => {});
       let _html = '';
       let _title = String(title);
+      const isWin = process.platform === 'win32';
+      const cspSource = isWin
+        ? 'http://oxide-webview.localhost https://oxide-webview.localhost'
+        : 'oxide-webview:';
+      activeWebviews.set(handle, { onMsg, onDispose, onVis: null, setVisible: null });
       return {
         viewType: String(viewType),
         get title() { return _title; },
@@ -848,14 +873,20 @@ const vscodeApi = {
             return true;
           },
           asWebviewUri(localUri) {
-            const p = (localUri && localUri.fsPath) || String(localUri);
-            return Uri.parse(`oxide-webview-resource://${p.replace(/\\/g, '/')}`);
+            const p = ((localUri && localUri.fsPath) || String(localUri)).replace(/\\/g, '/');
+            const encoded = encodeURIComponent(p);
+            return Uri.parse(
+              isWin
+                ? `http://oxide-webview.localhost/${encoded}`
+                : `oxide-webview://localhost/${encoded}`
+            );
           },
-          cspSource: 'oxide-webview-resource:',
+          cspSource,
         },
         onDidDispose: onDispose.event,
         reveal() {},
         dispose() {
+          activeWebviews.delete(handle);
           callMain(MAIN_CTX.MainThreadWebviews, '$disposeWebview', [handle]).catch(() => {});
           onDispose.fire(undefined);
         },
@@ -873,8 +904,16 @@ const vscodeApi = {
     registerUriHandler(_handler) {
       return new Disposable(() => {});
     },
-    registerWebviewViewProvider(_viewId, _provider, _options = {}) {
-      return new Disposable(() => {});
+    registerWebviewViewProvider(viewId, provider, options = {}) {
+      const id = String(viewId);
+      webviewViewProviders.set(id, { provider, options: options || {} });
+      callMain(MAIN_CTX.MainThreadWebviews, '$registerWebviewViewProvider', [
+        id,
+        options || {},
+      ]).catch(() => {});
+      return new Disposable(() => {
+        webviewViewProviders.delete(id);
+      });
     },
     registerWebviewPanelSerializer(_viewType, _serializer) {
       return new Disposable(() => {});
@@ -1943,15 +1982,52 @@ extHandlers.set(EXT_CTX.ExtHostCommands, async (method, args) => {
   throw new Error(`Unsupported ExtHostCommands method: ${method}`);
 });
 
+function wrapTextEditor(wrappedDoc) {
+  const sel = new Selection(0, 0, 0, 0);
+  const fullRange = new Range(0, 0, Math.max(0, (wrappedDoc.lineCount || 1) - 1), 0);
+  return {
+    document: wrappedDoc,
+    selection: sel,
+    selections: [sel],
+    visibleRanges: [fullRange],
+    options: { tabSize: 4, insertSpaces: true, cursorStyle: 1, lineNumbers: 1 },
+    viewColumn: 1,
+    setDecorations(_decorationType, _rangesOrOptions) {},
+    revealRange(_range, _revealType) {},
+    show(_column) {},
+    hide() {},
+    async edit(callback) {
+      const edits = [];
+      const builder = {
+        replace(loc, value) { edits.push({ range: loc, text: String(value) }); },
+        insert(pos, value) { edits.push({ range: new Range(pos, pos), text: String(value) }); },
+        delete(loc) { edits.push({ range: loc, text: '' }); },
+        setEndOfLine() {},
+      };
+      if (typeof callback === 'function') callback(builder);
+      if (edits.length > 0) {
+        await callMain(MAIN_CTX.MainThreadBulkEdits, '$tryApplyWorkspaceEdit', [{
+          edits: edits.map((e) => ({ resource: wrappedDoc.uri.toJSON(), range: e.range, text: e.text })),
+        }]).catch(() => {});
+      }
+      return true;
+    },
+    async insertSnippet() { return true; },
+  };
+}
+
 extHandlers.set(EXT_CTX.ExtHostDocuments, async (method, args) => {
   if (method === '$acceptModelAdded') {
     const doc = args[0];
     const key = Uri.parse(doc.uri).toString();
     documents.set(key, doc);
     const wrapped = wrapTextDocument(doc);
-    vscodeApi.window.activeTextEditor = { document: wrapped };
+    const editor = wrapTextEditor(wrapped);
+    vscodeApi.window.activeTextEditor = editor;
+    vscodeApi.window.visibleTextEditors = [editor];
     onDidOpenTextDocument.fire(wrapped);
-    onDidChangeActiveTextEditor.fire(vscodeApi.window.activeTextEditor);
+    onDidChangeActiveTextEditor.fire(editor);
+    onDidChangeVisibleTextEditors.fire(vscodeApi.window.visibleTextEditors);
     return null;
   }
   if (method === '$acceptModelChanged') {
@@ -2040,6 +2116,138 @@ extHandlers.set(EXT_CTX.ExtHostLanguageFeatures, async (method, args, token) => 
     const options = args[2] || { tabSize: 4, insertSpaces: true };
     const edits = await entry.provider.provideDocumentFormattingEdits(doc, options, token);
     return Array.isArray(edits) ? edits : [];
+  }
+  return null;
+});
+
+extHandlers.set(EXT_CTX.ExtHostWebviews, async (method, args, token) => {
+  if (method === '$resolveWebviewView') {
+    const [viewId, handleArg, titleArg] = args;
+    const id = String(viewId);
+    const entry = webviewViewProviders.get(id);
+    if (!entry || !entry.provider || typeof entry.provider.resolveWebviewView !== 'function') {
+      return { resolved: false };
+    }
+    const handle = String(handleArg || `wvview.${id}`);
+    let _title = String(titleArg || id);
+    let _description = '';
+    let _badge = undefined;
+    let _visible = true;
+    let _html = '';
+    let _wvOptions = {
+      enableScripts: true,
+      localResourceRoots: [],
+    };
+    const onMsg = new EventEmitter();
+    const onDispose = new EventEmitter();
+    const onVis = new EventEmitter();
+    const isWin = process.platform === 'win32';
+    const cspSource = isWin
+      ? 'http://oxide-webview.localhost https://oxide-webview.localhost'
+      : 'oxide-webview:';
+
+    const normalizeRoots = (opts) => {
+      const roots = opts && Array.isArray(opts.localResourceRoots)
+        ? opts.localResourceRoots.map((u) => (u && u.fsPath) || String(u))
+        : [];
+      return {
+        enableScripts: opts && opts.enableScripts !== undefined ? !!opts.enableScripts : true,
+        retainContextWhenHidden: !!(entry.options && entry.options.webviewOptions && entry.options.webviewOptions.retainContextWhenHidden),
+        localResourceRoots: roots,
+      };
+    };
+
+    await callMain(MAIN_CTX.MainThreadWebviews, '$createWebviewPanel', [
+      handle,
+      id,
+      _title,
+      normalizeRoots(_wvOptions),
+    ]).catch(() => {});
+
+    activeWebviews.set(handle, {
+      onMsg,
+      onDispose,
+      onVis,
+      setVisible(v) {
+        _visible = !!v;
+        onVis.fire(undefined);
+      },
+    });
+
+    const webviewView = {
+      viewType: id,
+      get title() { return _title; },
+      set title(v) {
+        _title = String(v || '');
+        callMain(MAIN_CTX.MainThreadWebviews, '$setTitle', [handle, _title]).catch(() => {});
+      },
+      get description() { return _description; },
+      set description(v) { _description = String(v || ''); },
+      get badge() { return _badge; },
+      set badge(v) { _badge = v; },
+      get visible() { return _visible; },
+      show(_preserveFocus) { _visible = true; },
+      onDidDispose: onDispose.event,
+      onDidChangeVisibility: onVis.event,
+      webview: {
+        get options() { return _wvOptions; },
+        set options(v) {
+          _wvOptions = v || {};
+          callMain(MAIN_CTX.MainThreadWebviews, '$setWebviewOptions', [
+            handle,
+            normalizeRoots(_wvOptions),
+          ]).catch(() => {});
+        },
+        get html() { return _html; },
+        set html(v) {
+          _html = String(v || '');
+          callMain(MAIN_CTX.MainThreadWebviews, '$setHtml', [handle, _html]).catch(() => {});
+        },
+        onDidReceiveMessage: onMsg.event,
+        async postMessage(msg) {
+          await callMain(MAIN_CTX.MainThreadWebviews, '$postMessage', [handle, msg]).catch(() => {});
+          return true;
+        },
+        asWebviewUri(localUri) {
+          const p = ((localUri && localUri.fsPath) || String(localUri)).replace(/\\/g, '/');
+          const encoded = encodeURIComponent(p);
+          return Uri.parse(
+            isWin
+              ? `http://oxide-webview.localhost/${encoded}`
+              : `oxide-webview://localhost/${encoded}`
+          );
+        },
+        cspSource,
+      },
+    };
+
+    await entry.provider.resolveWebviewView(webviewView, { state: undefined }, token);
+    return { resolved: true, handle, htmlLen: _html.length };
+  }
+  if (method === '$onMessage') {
+    const [handle, msg] = args;
+    const w = activeWebviews.get(String(handle));
+    if (w && w.onMsg) {
+      w.onMsg.fire(msg);
+    }
+    return true;
+  }
+  if (method === '$onDidChangeVisibility') {
+    const [handle, visible] = args;
+    const w = activeWebviews.get(String(handle));
+    if (w && typeof w.setVisible === 'function') {
+      w.setVisible(!!visible);
+    }
+    return true;
+  }
+  if (method === '$onDispose') {
+    const [handle] = args;
+    const w = activeWebviews.get(String(handle));
+    if (w) {
+      activeWebviews.delete(String(handle));
+      if (w.onDispose) w.onDispose.fire(undefined);
+    }
+    return true;
   }
   return null;
 });

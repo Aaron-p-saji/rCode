@@ -49,6 +49,7 @@ portable-pty = "0.8"
 redb = "2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+resvg = { version = "0.45", default-features = false }
 ring = "0.17"
 roxmltree = "0.20"
 serde = { version = "1", features = ["derive"] }
@@ -60,6 +61,7 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 vt100 = "0.15"
+wry = { version = "0.56", default-features = false, features = ["os-webview"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [workspace.lints.rust]

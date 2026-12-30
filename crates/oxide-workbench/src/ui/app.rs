@@ -26,8 +26,8 @@ use crate::ui::explorer_view::ExplorerViewState;
 use crate::ui::extension_detail::ExtensionDetailTabState;
 use crate::ui::extension_sidebar::{
     discover_extension_activity_containers, extension_activity_bar_button,
-    render_extension_sidebar_panel, resolve_container_raster_icon, ActivityBarPosition,
-    ActivityBarSize,
+    load_container_icon_texture, render_extension_sidebar_panel, ActivityBarPosition,
+    ActivityBarSize, LoadedExtensionIcon,
 };
 use crate::ui::extensions_view::ExtensionsMarketplaceState;
 use crate::ui::find_widget::FindReplaceWidget;
@@ -48,6 +48,7 @@ use crate::ui::markdown_preview::{
 use crate::ui::menus::{
     word_at_line_col, EditorContextMenuState, HeaderMenuBarState, HeaderMenuContext, MenuAction,
 };
+use crate::ui::native_webview::{NativeWebviewHost, NativeWebviewTarget};
 use crate::ui::notifications_center::{convert_eol, detect_eol_label, NotificationCenterState};
 use crate::ui::quick_access::{
     extract_document_symbols, parse_goto_line_query, search_workspace_symbols, NavigationHistory,
@@ -152,7 +153,7 @@ pub struct OxideDesktopApp {
     primary_sidebar_on_right: bool,
     activity_bar_ctx_menu: Option<(egui::Pos2, u64)>,
     activity_bar_ctx_submenu: u8,
-    ext_activity_icons: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    ext_activity_icons: std::collections::HashMap<String, Option<LoadedExtensionIcon>>,
     header_menu: HeaderMenuBarState,
     editor_ctx_menu: EditorContextMenuState,
     markdown_preview_mode: MarkdownPreviewMode,
@@ -205,6 +206,11 @@ pub struct OxideDesktopApp {
 
     // Secondary Side Bar (`AuxiliaryBarPart`: Antigravity, Claude Code & Extension Views)
     auxiliary_bar: AuxiliaryBarState,
+
+    // Native Embedded OS WebView2/WKWebView/WebKitGTK child host (`T136`)
+    native_webviews: NativeWebviewHost,
+    resolving_webviews: std::collections::HashSet<String>,
+    active_webview_target: Option<NativeWebviewTarget>,
 }
 
 impl OxideDesktopApp {
@@ -343,6 +349,9 @@ impl OxideDesktopApp {
             debug_bp_line_input: "1".to_string(),
             debug_eval_input: String::new(),
             auxiliary_bar: AuxiliaryBarState::default(),
+            native_webviews: NativeWebviewHost::default(),
+            resolving_webviews: std::collections::HashSet::new(),
+            active_webview_target: None,
         };
         app.refresh_git_status();
         app.sync_active_editor_from_model();
@@ -1005,6 +1014,47 @@ impl OxideDesktopApp {
             }
             MenuAction::ExitApp => ctx.send_viewport_cmd(ViewportCommand::Close),
         }
+    }
+
+    fn ensure_webview_view_resolved(
+        &mut self,
+        ext_id: String,
+        view_id: String,
+        title: String,
+        force: bool,
+    ) {
+        if !force && !self.resolving_webviews.insert(view_id.clone()) {
+            return;
+        }
+        let wb = Arc::clone(&self.workbench);
+        let ws_root = self.workspace_root();
+        let ws_name = self.workspace_name();
+        let handle = format!("wvview.{view_id}");
+        self.rt_handle.spawn(async move {
+            let ws_uri = Uri::file(&ws_root);
+            wb.ext_host
+                .initialize_workspace_folder(&ws_uri, &ws_name)
+                .await;
+            if let Err(err) = wb
+                .ext_host
+                .activate_extension(&ext_id, &format!("onView:{view_id}"))
+                .await
+            {
+                if let Ok(mut n) = wb.notifications.write() {
+                    n.error(format!("Activation failed for '{ext_id}': {err}"));
+                }
+                return;
+            }
+            if let Err(err) = wb
+                .ext_host
+                .resolve_webview_view(&view_id, &handle, &title)
+                .await
+            {
+                if let Ok(mut n) = wb.notifications.write() {
+                    n.error(format!("WebviewView '{view_id}' failed to resolve: {err}"));
+                }
+            }
+        });
     }
 
     fn execute_extension_command_async(&self, command_id: String) {
@@ -3363,20 +3413,7 @@ impl OxideDesktopApp {
                         .ext_activity_icons
                         .entry(container.container_id.clone())
                         .or_insert_with(|| {
-                            let path =
-                                resolve_container_raster_icon(&self.workbench, container)?;
-                            let bytes = std::fs::read(path).ok()?;
-                            let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
-                            let (w, h) = img.dimensions();
-                            let ci = egui::ColorImage::from_rgba_unmultiplied(
-                                [w as usize, h as usize],
-                                img.as_raw(),
-                            );
-                            Some(ctx.load_texture(
-                                format!("ext_act_icon_{}", container.container_id),
-                                ci,
-                                egui::TextureOptions::LINEAR,
-                            ))
+                            load_container_icon_texture(ctx, &self.workbench, container)
                         })
                         .as_ref();
 
@@ -3880,6 +3917,16 @@ impl OxideDesktopApp {
                             if let Some(ext_id) = out.activate_extension {
                                 self.activate_extension_async(ext_id);
                             }
+                            if let Some((ext_id, view_id, title)) = out.resolve_webview_view {
+                                self.ensure_webview_view_resolved(ext_id, view_id, title, false);
+                            }
+                            if let Some((handle, view_id, rect)) = out.webview_viewport {
+                                self.active_webview_target = Some(NativeWebviewTarget {
+                                    handle,
+                                    view_id,
+                                    rect,
+                                });
+                            }
                             if let Some(cmd_id) = out.run_command {
                                 self.execute_extension_command_async(cmd_id);
                             }
@@ -4075,6 +4122,16 @@ impl OxideDesktopApp {
                 }
             });
 
+        if let Some((ext_id, view_id, title)) = outcome.resolve_webview_view {
+            self.ensure_webview_view_resolved(ext_id, view_id, title, false);
+        }
+        if let Some((handle, view_id, rect)) = outcome.webview_viewport {
+            self.active_webview_target = Some(NativeWebviewTarget {
+                handle,
+                view_id,
+                rect,
+            });
+        }
         if outcome.close_bar {
             if let Ok(mut l) = self.workbench.layout.write() {
                 l.secondary_sidebar_visible = false;
@@ -9234,7 +9291,8 @@ impl eframe::App for OxideDesktopApp {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.active_webview_target = None;
         self.marketplace.poll(ctx, &self.workbench);
         let mut git_pro_poll_outcome = GitProUiOutcome::default();
         let poll_root = self.git_repo_root();
@@ -9277,7 +9335,7 @@ impl eframe::App for OxideDesktopApp {
         self.handle_global_shortcuts(ctx);
         self.sync_active_editor_from_model();
 
-        let (palette, matcher) = self
+        let (active_theme_snapshot, palette, matcher) = self
             .workbench
             .themes
             .read()
@@ -9288,6 +9346,7 @@ impl eframe::App for OxideDesktopApp {
                         .settings_store
                         .color_customizations_for_theme(&active.label);
                     (
+                        active.clone(),
                         ResolvedUiPalette::from_theme_with_overrides(active, &overrides),
                         ThemeScopeMatcher::from_token_colors_json(&active.token_colors),
                     )
@@ -9305,10 +9364,9 @@ impl eframe::App for OxideDesktopApp {
                         colors: Default::default(),
                         token_colors: Vec::new(),
                     });
-                (
-                    ResolvedUiPalette::from_theme(&active),
-                    ThemeScopeMatcher::from_token_colors_json(&active.token_colors),
-                )
+                let pal = ResolvedUiPalette::from_theme(&active);
+                let mat = ThemeScopeMatcher::from_token_colors_json(&active.token_colors);
+                (active, pal, mat)
             });
 
         palette.apply_to_egui(ctx);
@@ -9353,11 +9411,35 @@ impl eframe::App for OxideDesktopApp {
             .render_audit_modal(ctx, &palette, &self.workbench);
         self.render_notifications(ctx, &palette);
 
+        // Sync native embedded OS WebView2/WKWebView child window (auto-hides when any egui
+        // popup, menu, quick pick, modal, or snap layout is open so overlays never clip behind it!)
+        let webview_occluded = self.quick_access_open
+            || self.status_pick.is_open()
+            || self.manage_menu_open
+            || self.ext_gear_menu.is_some()
+            || self.activity_bar_ctx_menu.is_some()
+            || self.header_menu.is_open()
+            || self.editor_ctx_menu.is_open()
+            || self.snap_layouts.open
+            || self.notifications_center.drawer_open
+            || self.settings_view.is_recording_keybinding()
+            || self.marketplace.inspected_ext_id.is_some();
+        self.native_webviews.sync_frame(
+            frame,
+            self.active_webview_target.clone(),
+            webview_occluded,
+            &active_theme_snapshot,
+            &self.workbench,
+            &self.rt_handle,
+        );
+
         if self.pending_crisp_repaints > 0 {
             self.pending_crisp_repaints -= 1;
             ctx.request_repaint();
         } else if self.snap_layouts.is_animating_or_open() {
             ctx.request_repaint_after(Duration::from_millis(50));
+        } else if self.active_webview_target.is_some() || !self.resolving_webviews.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(120));
         } else if self.marketplace.has_pending_work()
             || self.git_pro.has_pending_work()
             || self
