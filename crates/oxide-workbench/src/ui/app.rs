@@ -42,6 +42,9 @@ use crate::ui::icons::{
     paint_seti_file_icon, window_control_button, Codicon,
 };
 use crate::ui::keybindings_store::{capture_pressed_stroke, KeybindingsStore};
+use crate::ui::markdown_preview::{
+    render_markdown_preview, toggle_markdown_task_checkbox, MarkdownPreviewMode,
+};
 use crate::ui::menus::{
     word_at_line_col, EditorContextMenuState, HeaderMenuBarState, HeaderMenuContext, MenuAction,
 };
@@ -152,6 +155,8 @@ pub struct OxideDesktopApp {
     ext_activity_icons: std::collections::HashMap<String, Option<egui::TextureHandle>>,
     header_menu: HeaderMenuBarState,
     editor_ctx_menu: EditorContextMenuState,
+    markdown_preview_mode: MarkdownPreviewMode,
+    markdown_show_toc: bool,
     active_selection_chars: Option<(usize, usize)>,
     internal_clipboard: String,
     compact_density: bool,
@@ -302,6 +307,8 @@ impl OxideDesktopApp {
             ext_activity_icons: std::collections::HashMap::new(),
             header_menu: HeaderMenuBarState::default(),
             editor_ctx_menu: EditorContextMenuState::default(),
+            markdown_preview_mode: MarkdownPreviewMode::Source,
+            markdown_show_toc: false,
             active_selection_chars: None,
             internal_clipboard: String::new(),
             compact_density: initial_compact,
@@ -730,6 +737,35 @@ impl OxideDesktopApp {
                 }
             }
         });
+    }
+
+    fn apply_markdown_preview_outcome(
+        &mut self,
+        ctx: &egui::Context,
+        active_uri: &Uri,
+        md_out: crate::ui::markdown_preview::MarkdownPreviewOutcome,
+    ) {
+        if let Some(m) = md_out.set_mode {
+            self.markdown_preview_mode = m;
+        }
+        if let Some(line_idx) = md_out.toggle_task_line {
+            self.editor_buffer = toggle_markdown_task_checkbox(&self.editor_buffer, line_idx);
+            self.apply_editor_buffer_change(active_uri);
+        }
+        if let Some(path) = md_out.open_local_file {
+            if self.workbench.open_file_from_disk(&path).is_ok() {
+                self.center_mode = ActiveCenterTab::File;
+                self.sync_active_editor_from_model();
+            }
+        }
+        if let Some(txt) = md_out.copy_text {
+            ctx.copy_text(txt);
+        }
+        if let Some(msg) = md_out.notify_info {
+            if let Ok(mut n) = self.workbench.notifications.write() {
+                n.info(msg);
+            }
+        }
     }
 
     fn is_active_document_markdown(&self) -> bool {
@@ -2482,6 +2518,28 @@ impl OxideDesktopApp {
             }
             "workbench.action.toggleStatusbarVisibility" => {
                 self.prefs.status_bar_visible = !self.prefs.status_bar_visible;
+            }
+            "markdown.showPreview" => {
+                if self.is_active_document_markdown() {
+                    self.center_mode = ActiveCenterTab::File;
+                    self.markdown_preview_mode =
+                        if self.markdown_preview_mode == MarkdownPreviewMode::Preview {
+                            MarkdownPreviewMode::Source
+                        } else {
+                            MarkdownPreviewMode::Preview
+                        };
+                }
+            }
+            "markdown.showPreviewToSide" => {
+                if self.is_active_document_markdown() {
+                    self.center_mode = ActiveCenterTab::File;
+                    self.markdown_preview_mode =
+                        if self.markdown_preview_mode == MarkdownPreviewMode::SideBySide {
+                            MarkdownPreviewMode::Source
+                        } else {
+                            MarkdownPreviewMode::SideBySide
+                        };
+                }
             }
 
             // --- Debug (DAP 1.65) ---
@@ -6743,6 +6801,60 @@ impl OxideDesktopApp {
                                         &self.workbench,
                                     );
                                 }
+                                if self.is_active_document_markdown()
+                                    && self.center_mode == ActiveCenterTab::File
+                                {
+                                    if icon_button(
+                                        ui,
+                                        Codicon::OpenPreview,
+                                        22.0,
+                                        13.5,
+                                        "Open Markdown / MDX Preview to the Side (Ctrl+K V)",
+                                        if self.markdown_preview_mode
+                                            == MarkdownPreviewMode::SideBySide
+                                        {
+                                            palette.accent
+                                        } else {
+                                            palette.editor_fg
+                                        },
+                                        palette.hover_bg,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.markdown_preview_mode = if self.markdown_preview_mode
+                                            == MarkdownPreviewMode::SideBySide
+                                        {
+                                            MarkdownPreviewMode::Source
+                                        } else {
+                                            MarkdownPreviewMode::SideBySide
+                                        };
+                                    }
+                                    if icon_button(
+                                        ui,
+                                        Codicon::Book,
+                                        22.0,
+                                        13.5,
+                                        "Open Markdown / MDX Preview (Ctrl+Shift+V)",
+                                        if self.markdown_preview_mode
+                                            == MarkdownPreviewMode::Preview
+                                        {
+                                            palette.accent
+                                        } else {
+                                            palette.editor_fg
+                                        },
+                                        palette.hover_bg,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.markdown_preview_mode = if self.markdown_preview_mode
+                                            == MarkdownPreviewMode::Preview
+                                        {
+                                            MarkdownPreviewMode::Source
+                                        } else {
+                                            MarkdownPreviewMode::Preview
+                                        };
+                                    }
+                                }
                                 if icon_button(
                                     ui,
                                     Codicon::GitCommit,
@@ -6985,6 +7097,21 @@ impl OxideDesktopApp {
                     self.render_welcome_screen(ui, palette);
                     return;
                 };
+
+                let is_md_file = self.is_active_document_markdown();
+                if is_md_file && self.markdown_preview_mode == MarkdownPreviewMode::Preview {
+                    let md_path = PathBuf::from(active_uri.fs_path());
+                    let md_out = render_markdown_preview(
+                        ui,
+                        &self.editor_buffer,
+                        Some(&md_path),
+                        self.markdown_preview_mode,
+                        &mut self.markdown_show_toc,
+                        palette,
+                    );
+                    self.apply_markdown_preview_outcome(ctx, &active_uri, md_out);
+                    return;
+                }
 
                 // 2. 22px Interactive Breadcrumb Bar (`breadcrumbsControl.ts` — path + live symbol dropdown)
                 if self.prefs.breadcrumbs_enabled {
@@ -7259,8 +7386,11 @@ impl OxideDesktopApp {
                 let mut toggle_bp_line: Option<u32> = None;
                 let mut inspect_gutter_sha: Option<String> = None;
 
-                let has_split = self.split_editor_uri.is_some();
+                let show_md_side_preview =
+                    is_md_file && self.markdown_preview_mode == MarkdownPreviewMode::SideBySide;
+                let has_split = self.split_editor_uri.is_some() || show_md_side_preview;
                 let mut close_split = false;
+                let mut side_md_outcome = None;
 
                 ui.horizontal_top(|ui| {
                     let total_avail = ui.available_width();
@@ -7574,8 +7704,33 @@ impl OxideDesktopApp {
                         );
                     }
 
-                    // Secondary Split Editor Group (Right Pane when `Ctrl+\` or `Open to the Side`)
-                    if let Some(split_uri) = self.split_editor_uri.clone() {
+                    // Secondary Split Editor Group OR Live Markdown/MDX Side-by-Side Preview
+                    if show_md_side_preview {
+                        let sep_x = ui.cursor().min.x;
+                        let h = ui.available_height();
+                        ui.painter().line_segment(
+                            [
+                                pos2(sep_x, ui.cursor().min.y),
+                                pos2(sep_x, ui.cursor().min.y + h),
+                            ],
+                            Stroke::new(1.0_f32, palette.border),
+                        );
+                        let md_path = PathBuf::from(active_uri.fs_path());
+                        ui.allocate_ui_with_layout(
+                            vec2((split_w - 2.0).max(200.0), ui.available_height()),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                side_md_outcome = Some(render_markdown_preview(
+                                    ui,
+                                    &self.editor_buffer,
+                                    Some(&md_path),
+                                    self.markdown_preview_mode,
+                                    &mut self.markdown_show_toc,
+                                    palette,
+                                ));
+                            },
+                        );
+                    } else if let Some(split_uri) = self.split_editor_uri.clone() {
                         let sep_x = ui.cursor().min.x;
                         let h = ui.available_height();
                         ui.painter().line_segment(
@@ -7689,6 +7844,9 @@ impl OxideDesktopApp {
                     }
                 });
 
+                if let Some(md_out) = side_md_outcome {
+                    self.apply_markdown_preview_outcome(ctx, &active_uri, md_out);
+                }
                 if close_split {
                     self.split_editor_uri = None;
                 }

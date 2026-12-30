@@ -292,6 +292,7 @@ pub const SUPPORTED_LANGUAGE_MODES: &[&str] = &[
     "json",
     "toml",
     "markdown",
+    "mdx",
     "html",
     "css",
     "shellscript",

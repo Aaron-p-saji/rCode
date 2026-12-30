@@ -471,6 +471,7 @@ pub fn detect_language_id(path: &Path) -> &'static str {
         Some("json" | "jsonc") => "json",
         Some("toml") => "toml",
         Some("md" | "markdown") => "markdown",
+        Some("mdx") => "mdx",
         Some("py") => "python",
         Some("go") => "go",
         Some("c" | "h") => "c",
