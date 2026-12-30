@@ -22,8 +22,9 @@ use crate::ui::editor_widgets::{
 use crate::ui::explorer_view::ExplorerViewState;
 use crate::ui::extensions_view::ExtensionsMarketplaceState;
 use crate::ui::find_widget::FindReplaceWidget;
+use crate::ui::fonts::install_vscode_fonts;
 use crate::ui::icons::{
-    activity_bar_icon_button, file_type_badge, icon_button, inline_icon, paint_code_minimap,
+    activity_bar_icon_button, icon_button, inline_icon, inline_seti_file_icon, paint_code_minimap,
     paint_codicon, window_control_button, Codicon,
 };
 use crate::ui::notifications_center::{convert_eol, detect_eol_label, NotificationCenterState};
@@ -32,12 +33,12 @@ use crate::ui::quick_access::{
     QuickAccessMode,
 };
 use crate::ui::quick_pick_popups::{StatusQuickPick, StatusQuickPickAction, StatusQuickPickState};
+use crate::ui::search_view::SearchViewState;
 use crate::ui::settings_view::{EditorPreferences, SettingsViewState};
 use crate::ui::theme_bridge::{build_highlighted_layout_job_with_find, ResolvedUiPalette};
 use crate::{
     audit_workbench_accessibility, ActivityView, ChatTurnRecord, DebugSessionStatus, GitRepoStatus,
-    LaunchConfiguration, OxideWorkbench, PanelTab, QuickPickCategory, QuickPickItem, SearchQuery,
-    SearchResponse, WorkspaceSearchService,
+    LaunchConfiguration, OxideWorkbench, PanelTab, QuickPickCategory, QuickPickItem,
 };
 use egui::{
     pos2, vec2, Align, Color32, CornerRadius, FontId, Key, Layout, Margin, Rect, RichText,
@@ -101,12 +102,8 @@ pub struct OxideDesktopApp {
     // Explorer state (delegated to `ui/explorer_view.rs`)
     explorer_view: ExplorerViewState,
 
-    // Ripgrep Search sidebar state
-    search_pattern: String,
-    replace_pattern: String,
-    search_case_sensitive: bool,
-    search_use_regex: bool,
-    search_results: SearchResponse,
+    // Debounced Ripgrep Search sidebar state (`ui/search_view.rs` — zero Find button)
+    search_view: SearchViewState,
 
     // Git SCM sidebar state
     git_status_cache: Option<GitRepoStatus>,
@@ -183,11 +180,7 @@ impl OxideDesktopApp {
             notifications_center: NotificationCenterState::default(),
             language_overrides: std::collections::HashMap::new(),
             explorer_view: ExplorerViewState::default(),
-            search_pattern: String::new(),
-            replace_pattern: String::new(),
-            search_case_sensitive: false,
-            search_use_regex: false,
-            search_results: SearchResponse::default(),
+            search_view: SearchViewState::default(),
             git_status_cache: None,
             git_commit_message: String::new(),
             marketplace: ExtensionsMarketplaceState::default(),
@@ -1358,6 +1351,7 @@ impl OxideDesktopApp {
         }
         if shift_f {
             self.switch_activity(ActivityView::Search);
+            self.search_view.focus_search = true;
         }
         if shift_g {
             self.switch_activity(ActivityView::SourceControl);
@@ -2121,11 +2115,7 @@ impl OxideDesktopApp {
 
                 match active_view {
                     ActivityView::Explorer => self.render_explorer_panel(ctx, ui, palette),
-                    ActivityView::Search => {
-                        egui::Frame::new()
-                            .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| self.render_search_panel(ui, palette));
-                    }
+                    ActivityView::Search => self.render_search_panel(ctx, ui, palette),
                     ActivityView::SourceControl => {
                         egui::Frame::new()
                             .inner_margin(Margin::symmetric(10, 8))
@@ -2464,111 +2454,36 @@ impl OxideDesktopApp {
             });
     }
 
-    fn render_search_panel(&mut self, ui: &mut egui::Ui, palette: &ResolvedUiPalette) {
-        ui.label(
-            RichText::new("SEARCH")
-                .size(11.0)
-                .strong()
-                .color(palette.muted_fg),
-        );
-        ui.add_space(4.0);
-
-        let run_search = ui
-            .add(
-                egui::TextEdit::singleline(&mut self.search_pattern)
-                    .hint_text("Search")
-                    .desired_width(f32::INFINITY),
-            )
-            .lost_focus()
-            && ui.input(|i| i.key_pressed(Key::Enter));
-
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.search_case_sensitive, "Aa");
-            ui.checkbox(&mut self.search_use_regex, ".*");
-            let find_btn =
-                egui::Button::new(RichText::new("Find").size(11.5).color(Color32::WHITE))
-                    .fill(palette.button_bg)
-                    .stroke(Stroke::NONE);
-            if ui.add(find_btn).clicked() || run_search {
-                let root = self.workspace_root();
-                let mut query = SearchQuery::literal(self.search_pattern.clone());
-                query.case_sensitive = self.search_case_sensitive;
-                query.use_regex = self.search_use_regex;
-                if let Ok(res) = WorkspaceSearchService::search(&root, &query) {
-                    self.search_results = res;
+    /// Authentic debounced VS Code Search View (`ui/search_view.rs` — zero "Find" button).
+    fn render_search_panel(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        palette: &ResolvedUiPalette,
+    ) {
+        let root = self.workspace_root();
+        let outcome = self.search_view.render(ui, ctx, palette, &root);
+        if let Some((path, line)) = outcome.open_match {
+            if self.workbench.open_file_from_disk(&path).is_ok() {
+                self.center_mode = ActiveCenterTab::File;
+                self.sync_active_editor_from_model();
+                if let Some(uri) = self.active_editor_uri.clone() {
+                    self.navigate_to_location(uri, line, true);
                 }
             }
-        });
-
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.replace_pattern)
-                    .hint_text("Replace")
-                    .desired_width(ui.available_width() - 86.0),
-            );
-            if ui.button("Replace All").clicked() && !self.search_pattern.is_empty() {
-                let root = self.workspace_root();
-                let mut query = SearchQuery::literal(self.search_pattern.clone());
-                query.case_sensitive = self.search_case_sensitive;
-                query.use_regex = self.search_use_regex;
-                if let Ok(summary) =
-                    WorkspaceSearchService::replace_all(&root, &query, &self.replace_pattern)
-                {
-                    if let Ok(mut n) = self.workbench.notifications.write() {
-                        n.info(format!(
-                            "Replaced {} matches across {} file(s)",
-                            summary.replacements_made, summary.files_modified
-                        ));
-                    }
-                    if let Ok(res) = WorkspaceSearchService::search(&root, &query) {
-                        self.search_results = res;
-                    }
-                }
+        }
+        if outcome.refresh_git {
+            self.refresh_git_status();
+        }
+        if let Some(msg) = outcome.notify_info {
+            if let Ok(mut n) = self.workbench.notifications.write() {
+                n.info(msg);
             }
-        });
-
-        ui.label(
-            RichText::new(format!(
-                "{} results in {} files ({} ms)",
-                self.search_results.matches.len(),
-                self.search_results.files_searched,
-                self.search_results.duration_ms
-            ))
-            .size(11.0)
-            .color(palette.muted_fg),
-        );
-        ui.separator();
-
-        let mut open_path: Option<PathBuf> = None;
-        ScrollArea::vertical().show(ui, |ui| {
-            for hit in &self.search_results.matches {
-                let header = format!("{}:{}", hit.relative_path, hit.line + 1);
-                if ui
-                    .selectable_label(
-                        false,
-                        RichText::new(header)
-                            .size(12.0)
-                            .strong()
-                            .color(palette.link_fg),
-                    )
-                    .clicked()
-                {
-                    open_path = Some(hit.path.clone());
-                }
-                ui.label(
-                    RichText::new(hit.line_text.trim())
-                        .monospace()
-                        .size(11.0)
-                        .color(palette.editor_fg),
-                );
-                ui.add_space(3.0);
+        }
+        if let Some(err) = outcome.notify_error {
+            if let Ok(mut n) = self.workbench.notifications.write() {
+                n.error(err);
             }
-        });
-
-        if let Some(p) = open_path {
-            let _ = self.workbench.open_file_from_disk(&p);
-            self.center_mode = ActiveCenterTab::File;
-            self.sync_active_editor_from_model();
         }
     }
 
@@ -4042,7 +3957,6 @@ impl OxideDesktopApp {
                                 } else {
                                     palette.tab_inactive_bg
                                 };
-                                let (badge, badge_col) = file_type_badge(&tab.label);
                                 let frame_resp = egui::Frame::new()
                                     .fill(fill)
                                     .inner_margin(Margin::symmetric(10, 8))
@@ -4050,20 +3964,14 @@ impl OxideDesktopApp {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
                                             if is_pinned {
-                                                ui.label(
-                                                    RichText::new("P")
-                                                        .monospace()
-                                                        .size(9.0)
-                                                        .color(palette.accent),
+                                                inline_icon(
+                                                    ui,
+                                                    Codicon::Pinned,
+                                                    13.0,
+                                                    palette.accent,
                                                 );
                                             }
-                                            ui.label(
-                                                RichText::new(badge)
-                                                    .monospace()
-                                                    .size(10.0)
-                                                    .strong()
-                                                    .color(badge_col),
-                                            );
+                                            inline_seti_file_icon(ui, &tab.label, 16.0);
                                             let lbl_resp = ui.selectable_label(
                                                 false,
                                                 RichText::new(&tab.label).size(12.5).color(
@@ -5010,14 +4918,7 @@ impl OxideDesktopApp {
                                     .inner_margin(Margin::symmetric(10, 4))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            let (sb, sc) = file_type_badge(&split_name);
-                                            ui.label(
-                                                RichText::new(sb)
-                                                    .monospace()
-                                                    .size(9.5)
-                                                    .strong()
-                                                    .color(sc),
-                                            );
+                                            inline_seti_file_icon(ui, &split_name, 16.0);
                                             ui.label(
                                                 RichText::new(&split_name)
                                                     .size(12.0)
@@ -5572,6 +5473,13 @@ pub fn launch_desktop_app(
     };
 
     let app = OxideDesktopApp::new(workbench, handler, rt_handle);
-    eframe::run_native("OxideCode", options, Box::new(move |_cc| Ok(Box::new(app))))
-        .map_err(|e| e.to_string())
+    eframe::run_native(
+        "OxideCode",
+        options,
+        Box::new(move |cc| {
+            install_vscode_fonts(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|e| e.to_string())
 }
