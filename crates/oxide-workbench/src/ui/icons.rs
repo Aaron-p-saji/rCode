@@ -62,9 +62,27 @@ pub enum Codicon {
     Pinned,
     Edit,
     GoToFile,
-    // Status Bar & Diagnostics
+    // Status Bar, Diagnostics & Native GitLens Pro
     RemoteArrows,
     GitBranch,
+    GitCommit,
+    GitCompare,
+    GitMerge,
+    GitPullRequest,
+    Graph,
+    History,
+    Flame,
+    Tag,
+    Cloud,
+    CloudUpload,
+    Repo,
+    Archive,
+    Organization,
+    Target,
+    Copy,
+    ArrowSwap,
+    FolderLibrary,
+    Versions,
     Sync,
     ErrorCircle,
     WarningTriangle,
@@ -159,6 +177,24 @@ impl Codicon {
             Self::GoToFile => 0xEA94,           // go-to-file
             Self::RemoteArrows => 0xEB3A,       // remote
             Self::GitBranch => 0xEC6F,          // git-branch
+            Self::GitCommit => 0xEAFC,          // git-commit
+            Self::GitCompare => 0xEAFD,         // git-compare
+            Self::GitMerge => 0xEAFE,           // git-merge
+            Self::GitPullRequest => 0xEA64,     // git-pull-request
+            Self::Graph => 0xEB03,              // graph
+            Self::History => 0xEA82,            // history
+            Self::Flame => 0xEAF2,              // flame
+            Self::Tag => 0xEA66,                // tag
+            Self::Cloud => 0xEBAA,              // cloud
+            Self::CloudUpload => 0xEAC3,        // cloud-upload
+            Self::Repo => 0xEA62,               // repo
+            Self::Archive => 0xEA98,            // archive
+            Self::Organization => 0xEA7E,       // organization
+            Self::Target => 0xEBF8,             // target
+            Self::Copy => 0xEBCC,               // copy
+            Self::ArrowSwap => 0xEBCB,          // arrow-swap
+            Self::FolderLibrary => 0xEBDF,      // folder-library
+            Self::Versions => 0xEB78,           // versions
             Self::Sync => 0xEA77,               // sync
             Self::ErrorCircle => 0xEA87,        // error
             Self::WarningTriangle => 0xEA6C,    // warning

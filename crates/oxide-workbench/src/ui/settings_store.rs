@@ -380,6 +380,18 @@ impl SettingsStore {
         {
             prefs.auto_update_extensions = au;
         }
+        if let Some(gl) = self
+            .get_effective("gitlens.currentLine.enabled")
+            .and_then(|v| v.as_bool())
+        {
+            prefs.gitlens_current_line_blame = gl;
+        }
+        if let Some(gh) = self
+            .get_effective("gitlens.heatmap.enabled")
+            .and_then(|v| v.as_bool())
+        {
+            prefs.gitlens_heatmap_gutter = gh;
+        }
     }
 
     /// Writes all fields of [`EditorPreferences`] into the active scope's `settings.json` and syncs.
@@ -480,6 +492,14 @@ impl SettingsStore {
         map.insert(
             "extensions.autoUpdate".into(),
             Value::Bool(prefs.auto_update_extensions),
+        );
+        map.insert(
+            "gitlens.currentLine.enabled".into(),
+            Value::Bool(prefs.gitlens_current_line_blame),
+        );
+        map.insert(
+            "gitlens.heatmap.enabled".into(),
+            Value::Bool(prefs.gitlens_heatmap_gutter),
         );
 
         let _ = self.save_scope(scope);

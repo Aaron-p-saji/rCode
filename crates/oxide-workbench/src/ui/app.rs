@@ -25,6 +25,10 @@ use crate::ui::extension_detail::ExtensionDetailTabState;
 use crate::ui::extensions_view::ExtensionsMarketplaceState;
 use crate::ui::find_widget::FindReplaceWidget;
 use crate::ui::fonts::install_vscode_fonts;
+use crate::ui::git_pro_view::{
+    blame_heat_color, format_inline_blame_ghost, format_status_bar_blame, repo_relative_path,
+    GitProSubTab, GitProUiOutcome, GitProViewState,
+};
 use crate::ui::icons::{
     activity_bar_icon_button, icon_button, inline_icon, inline_seti_file_icon, paint_code_minimap,
     paint_codicon, paint_seti_file_icon, window_control_button, Codicon,
@@ -40,7 +44,7 @@ use crate::ui::settings_store::SettingsStore;
 use crate::ui::settings_view::{EditorPreferences, SettingsScope, SettingsViewState};
 use crate::ui::theme_bridge::{build_highlighted_layout_job_with_find, ResolvedUiPalette};
 use crate::{
-    audit_workbench_accessibility, ActivityView, DebugSessionStatus, GitRepoStatus,
+    audit_workbench_accessibility, ActivityView, DebugSessionStatus, GitProService, GitRepoStatus,
     LaunchConfiguration, OxideWorkbench, PanelTab, QuickPickCategory, QuickPickItem,
 };
 use egui::{
@@ -62,6 +66,7 @@ enum ActiveCenterTab {
     Keybindings,
     Diff,
     ExtensionDetail,
+    CommitGraph,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -91,6 +96,7 @@ pub struct OxideDesktopApp {
     welcome_tab_open: bool,
     settings_tab_open: bool,
     keybindings_tab_open: bool,
+    commit_graph_tab_open: bool,
     is_maximized: bool,
 
     // Editor & Workspace UI preferences (VS Code Settings Editor 2 + Dedicated settings.json Store)
@@ -118,6 +124,15 @@ pub struct OxideDesktopApp {
     active_icon_theme: String,
     primary_sidebar_width: f32,
     secondary_sidebar_width: f32,
+    bottom_panel_height: f32,
+    bottom_panel_maximized: bool,
+    bottom_panel_saved_height: f32,
+    last_viewport_size: Vec2,
+    last_focused: bool,
+    last_pixels_per_point: f32,
+    last_maximized_state: bool,
+    pending_crisp_repaints: u8,
+    pending_focus_drag: bool,
     active_encoding: String,
     notifications_center: NotificationCenterState,
     language_overrides: std::collections::HashMap<Uri, String>,
@@ -128,11 +143,12 @@ pub struct OxideDesktopApp {
     // Debounced Ripgrep Search sidebar state (`ui/search_view.rs` — zero Find button)
     search_view: SearchViewState,
 
-    // Git SCM sidebar state
+    // Git SCM & Native Built-In GitLens Pro sidebar/graph/blame state
     git_status_cache: Option<GitRepoStatus>,
     git_commit_message: String,
     git_staged_expanded: bool,
     git_changes_expanded: bool,
+    git_pro: GitProViewState,
 
     // Live Open VSX Extensions Marketplace
     marketplace: ExtensionsMarketplaceState,
@@ -207,6 +223,7 @@ impl OxideDesktopApp {
             welcome_tab_open: true,
             settings_tab_open: false,
             keybindings_tab_open: false,
+            commit_graph_tab_open: false,
             is_maximized: false,
             prefs: initial_prefs,
             settings_store,
@@ -232,6 +249,15 @@ impl OxideDesktopApp {
             active_icon_theme: initial_icon_theme,
             primary_sidebar_width: 255.0,
             secondary_sidebar_width: 340.0,
+            bottom_panel_height: 240.0,
+            bottom_panel_maximized: false,
+            bottom_panel_saved_height: 240.0,
+            last_viewport_size: Vec2::ZERO,
+            last_focused: true,
+            last_pixels_per_point: 0.0,
+            last_maximized_state: false,
+            pending_crisp_repaints: 3,
+            pending_focus_drag: false,
             active_encoding: initial_encoding,
             notifications_center: NotificationCenterState::default(),
             language_overrides: std::collections::HashMap::new(),
@@ -241,6 +267,7 @@ impl OxideDesktopApp {
             git_commit_message: String::new(),
             git_staged_expanded: true,
             git_changes_expanded: true,
+            git_pro: GitProViewState::default(),
             marketplace: ExtensionsMarketplaceState::default(),
             terminal_ids: Vec::new(),
             active_terminal_id: None,
@@ -271,6 +298,111 @@ impl OxideDesktopApp {
             .map(|n| n.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "rust-vscode".into())
+    }
+
+    fn git_repo_root(&self) -> Option<PathBuf> {
+        self.git_status_cache
+            .as_ref()
+            .map(|g| g.root.clone())
+            .or_else(|| {
+                self.workbench
+                    .git
+                    .read()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.repo_root().to_path_buf()))
+            })
+    }
+
+    fn active_file_repo_rel_path(&self) -> Option<String> {
+        let root = self.git_repo_root()?;
+        let uri = self.active_editor_uri.as_ref()?;
+        if uri.scheme() != "file" {
+            return None;
+        }
+        repo_relative_path(&root, &PathBuf::from(uri.fs_path()))
+    }
+
+    fn apply_git_pro_outcome(&mut self, ctx: &egui::Context, outcome: GitProUiOutcome) {
+        if outcome.open_full_graph {
+            self.commit_graph_tab_open = true;
+            self.center_mode = ActiveCenterTab::CommitGraph;
+        }
+        if let Some(sub_tab) = outcome.open_gitlens_sidebar {
+            self.git_pro.active_sub_tab = sub_tab;
+            self.switch_activity(ActivityView::GitLens);
+        }
+        if outcome.toggle_inline_blame {
+            self.prefs.gitlens_current_line_blame = !self.prefs.gitlens_current_line_blame;
+            self.settings_store.set_key(
+                SettingsScope::User,
+                "gitlens.currentLine.enabled",
+                serde_json::Value::Bool(self.prefs.gitlens_current_line_blame),
+                &self.workbench,
+            );
+        }
+        if outcome.toggle_heatmap_gutter {
+            self.prefs.gitlens_heatmap_gutter = !self.prefs.gitlens_heatmap_gutter;
+            self.settings_store.set_key(
+                SettingsScope::User,
+                "gitlens.heatmap.enabled",
+                serde_json::Value::Bool(self.prefs.gitlens_heatmap_gutter),
+                &self.workbench,
+            );
+        }
+        if let Some((sha, rel_path)) = outcome.open_commit_file_diff {
+            if let Some(root) = self.git_repo_root() {
+                let svc = GitProService::from_root(root.clone());
+                let (old_text, new_text) = svc.commit_file_diff_pair(&sha, &rel_path);
+                let short = if sha.len() >= 7 { &sha[..7] } else { &sha };
+                let fname = rel_path.rsplit('/').next().unwrap_or(&rel_path);
+                self.active_diff = Some(DiffDocument {
+                    title: format!("{fname} ({short}^ \u{2194} {short})"),
+                    original_label: format!("{rel_path} @ {short}^"),
+                    modified_label: format!("{rel_path} @ {short}"),
+                    original_text: old_text,
+                    modified_text: new_text,
+                    file_path: Some(root.join(&rel_path)),
+                });
+                self.center_mode = ActiveCenterTab::Diff;
+            }
+        }
+        if let Some((base_ref, head_ref, rel_path)) = outcome.open_ref_file_diff {
+            if let Some(root) = self.git_repo_root() {
+                let svc = GitProService::from_root(root.clone());
+                let old_text = svc.file_at_commit(&base_ref, &rel_path);
+                let new_text = svc.file_at_commit(&head_ref, &rel_path);
+                let fname = rel_path.rsplit('/').next().unwrap_or(&rel_path);
+                self.active_diff = Some(DiffDocument {
+                    title: format!("{fname} ({base_ref} \u{2194} {head_ref})"),
+                    original_label: format!("{rel_path} @ {base_ref}"),
+                    modified_label: format!("{rel_path} @ {head_ref}"),
+                    original_text: old_text,
+                    modified_text: new_text,
+                    file_path: Some(root.join(&rel_path)),
+                });
+                self.center_mode = ActiveCenterTab::Diff;
+            }
+        }
+        if let Some(txt) = outcome.copy_text {
+            ctx.copy_text(txt);
+        }
+        if outcome.refresh_git_status {
+            self.git_pro.invalidate_blame();
+            self.refresh_git_status();
+            if let Some(uri) = self.active_editor_uri.clone() {
+                self.refresh_active_head_cache(&uri);
+            }
+        }
+        if let Some(msg) = outcome.notify_info {
+            if let Ok(mut n) = self.workbench.notifications.write() {
+                n.info(msg);
+            }
+        }
+        if let Some(err) = outcome.notify_error {
+            if let Ok(mut n) = self.workbench.notifications.write() {
+                n.error(err);
+            }
+        }
     }
 
     fn sync_active_editor_from_model(&mut self) {
@@ -968,6 +1100,36 @@ impl OxideDesktopApp {
                 description: None,
                 category: QuickPickCategory::Command,
             },
+            QuickPickItem {
+                id: "gitlens.openGraph".into(),
+                label: "GitLens: Open Commit Graph (Pro · Built-In Free)".into(),
+                description: Some("Multi-lane DAG + Inspector".into()),
+                category: QuickPickCategory::Command,
+            },
+            QuickPickItem {
+                id: "gitlens.toggleBlame".into(),
+                label: "GitLens: Toggle Current Line Blame".into(),
+                description: Some("Inline Ghost & Status Bar".into()),
+                category: QuickPickCategory::Command,
+            },
+            QuickPickItem {
+                id: "gitlens.toggleHeatmap".into(),
+                label: "GitLens: Toggle File Blame Heatmap Gutter".into(),
+                description: Some("Age Heatmap + Author Gutter".into()),
+                category: QuickPickCategory::Command,
+            },
+            QuickPickItem {
+                id: "gitlens.openSidebar".into(),
+                label: "GitLens: Focus GitLens Pro Sidebar".into(),
+                description: Some("History, Stashes, Worktrees, Insights".into()),
+                category: QuickPickCategory::Command,
+            },
+            QuickPickItem {
+                id: "gitlens.compareRefs".into(),
+                label: "GitLens: Search & Compare References...".into(),
+                description: Some("Diff branches, tags & commits".into()),
+                category: QuickPickCategory::Command,
+            },
         ];
 
         let mut seen_ext_cmds = std::collections::HashSet::new();
@@ -1171,6 +1333,38 @@ impl OxideDesktopApp {
                 "view.toggleMinimap" => self.prefs.minimap_enabled = !self.prefs.minimap_enabled,
                 "lsp.startActive" => self.start_lsp_for_active_file(),
                 "git.refresh" => self.refresh_git_status(),
+                "gitlens.openGraph" => {
+                    self.commit_graph_tab_open = true;
+                    self.center_mode = ActiveCenterTab::CommitGraph;
+                    if let Some(root) = self.git_repo_root() {
+                        self.git_pro.refresh_graph(&root);
+                    }
+                }
+                "gitlens.toggleBlame" => {
+                    self.prefs.gitlens_current_line_blame = !self.prefs.gitlens_current_line_blame;
+                    self.settings_store.set_key(
+                        SettingsScope::User,
+                        "gitlens.currentLine.enabled",
+                        serde_json::Value::Bool(self.prefs.gitlens_current_line_blame),
+                        &self.workbench,
+                    );
+                }
+                "gitlens.toggleHeatmap" => {
+                    self.prefs.gitlens_heatmap_gutter = !self.prefs.gitlens_heatmap_gutter;
+                    self.settings_store.set_key(
+                        SettingsScope::User,
+                        "gitlens.heatmap.enabled",
+                        serde_json::Value::Bool(self.prefs.gitlens_heatmap_gutter),
+                        &self.workbench,
+                    );
+                }
+                "gitlens.openSidebar" => {
+                    self.switch_activity(ActivityView::GitLens);
+                }
+                "gitlens.compareRefs" => {
+                    self.git_pro.active_sub_tab = GitProSubTab::Compare;
+                    self.switch_activity(ActivityView::GitLens);
+                }
                 _ => {}
             }
         }
@@ -1370,6 +1564,7 @@ impl OxideDesktopApp {
                 if self.settings_store.is_settings_file(&saved_path) {
                     self.reload_settings_from_disk();
                 }
+                self.git_pro.invalidate_blame();
                 self.refresh_git_status();
             }
         }
@@ -1433,6 +1628,14 @@ impl OxideDesktopApp {
                 }
                 ActiveCenterTab::ExtensionDetail => {
                     self.active_ext_detail = None;
+                    self.center_mode = if self.active_editor_uri.is_some() {
+                        ActiveCenterTab::File
+                    } else {
+                        ActiveCenterTab::Welcome
+                    };
+                }
+                ActiveCenterTab::CommitGraph => {
+                    self.commit_graph_tab_open = false;
                     self.center_mode = if self.active_editor_uri.is_some() {
                         ActiveCenterTab::File
                     } else {
@@ -1522,7 +1725,7 @@ impl OxideDesktopApp {
                 // Left menus, Center Command Center, and Right controls can NEVER overlap at any width!
                 let right_zone_w = 252.0_f32.min(full_rect.width());
                 let right_start = (full_rect.max.x - right_zone_w).max(full_rect.min.x);
-                let left_end = (full_rect.min.x + 392.0)
+                let left_end = (full_rect.min.x + 336.0)
                     .min((right_start - 12.0).max(full_rect.min.x));
                 let avail_mid = right_start - left_end - 24.0;
                 let show_center = avail_mid >= 210.0;
@@ -1539,19 +1742,22 @@ impl OxideDesktopApp {
                     vec2(center_w + 56.0, full_rect.height()),
                 );
 
-                // Interactive drag handles in the empty dark chrome gaps
+                // Interactive drag handles in the empty dark chrome gaps.
+                // Start 4px below top edge when unmaximized so dragging never collides with the
+                // 3px North frameless resize hairline; use full height when maximized.
+                let drag_top = full_rect.min.y + if self.is_maximized { 0.0 } else { 4.0 };
                 let drag_strips: Vec<(Rect, &str)> = if show_center {
                     vec![
                         (
                             Rect::from_min_max(
-                                pos2(left_end, full_rect.min.y),
+                                pos2(left_end, drag_top),
                                 pos2(center_rect.min.x.max(left_end), full_rect.max.y),
                             ),
                             "oxide_tb_drag_l",
                         ),
                         (
                             Rect::from_min_max(
-                                pos2(center_rect.max.x.min(right_start), full_rect.min.y),
+                                pos2(center_rect.max.x.min(right_start), drag_top),
                                 pos2(right_start, full_rect.max.y),
                             ),
                             "oxide_tb_drag_r",
@@ -1560,7 +1766,7 @@ impl OxideDesktopApp {
                 } else {
                     vec![(
                         Rect::from_min_max(
-                            pos2(left_end, full_rect.min.y),
+                            pos2(left_end, drag_top),
                             pos2(right_start, full_rect.max.y),
                         ),
                         "oxide_tb_drag_mid",
@@ -1570,18 +1776,43 @@ impl OxideDesktopApp {
                     if strip.width() > 4.0 {
                         let resp =
                             ui.interact(strip, egui::Id::new(id_str), Sense::click_and_drag());
-                        if resp.double_clicked() {
-                            let next = !ctx.input(|i| i.viewport().maximized.unwrap_or(self.is_maximized));
+                        if resp.double_clicked_by(egui::PointerButton::Primary) {
+                            let next = !ctx
+                                .input(|i| i.viewport().maximized.unwrap_or(self.is_maximized));
                             self.is_maximized = next;
                             ctx.send_viewport_cmd(ViewportCommand::Maximized(next));
-                        } else if resp.drag_started() {
-                            if self.is_maximized {
-                                self.is_maximized = false;
-                                ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+                            self.pending_crisp_repaints = 4;
+                            ctx.request_repaint();
+                        } else if resp.drag_started_by(egui::PointerButton::Primary) {
+                            // NEVER send `ViewportCommand::Maximized(false)` before `StartDrag`:
+                            // doing so runs `ShowWindow(SW_RESTORE)` right before Windows enters
+                            // the modal `WM_ENTERSIZEMOVE` drag loop, leaving the OpenGL surface
+                            // at the old maximized dimensions (chopping the top half of the title
+                            // bar and causing DWM bilinear blur). Windows' native `HTCAPTION`
+                            // drag smoothly unmaximizes under the cursor and resizes synchronously!
+                            let has_focus = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+                            if has_focus {
+                                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                                self.pending_focus_drag = false;
+                            } else {
+                                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                                self.pending_focus_drag = true;
                             }
+                            self.pending_crisp_repaints = 4;
+                            ctx.request_repaint();
+                        } else if self.pending_focus_drag
+                            && resp.dragged_by(egui::PointerButton::Primary)
+                            && ctx.input(|i| i.viewport().focused.unwrap_or(false))
+                        {
+                            self.pending_focus_drag = false;
                             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                            self.pending_crisp_repaints = 4;
+                            ctx.request_repaint();
                         }
                     }
+                }
+                if !ctx.input(|i| i.pointer.primary_down()) {
+                    self.pending_focus_drag = false;
                 }
 
                 // --- ZONE 1 (LEFT): Oxide Logo + 8 VS Code Menus ---
@@ -2175,6 +2406,12 @@ impl OxideDesktopApp {
                         ActivityView::Extensions,
                         ext_count,
                     ),
+                    (
+                        Codicon::Graph,
+                        "GitLens Pro (Built-In Free — Commit Graph, Blame, Stashes, Worktrees & Insights)",
+                        ActivityView::GitLens,
+                        0,
+                    ),
                 ];
 
                 for (icon, tip, view, badge) in entries {
@@ -2189,8 +2426,14 @@ impl OxideDesktopApp {
                                 l.primary_sidebar_visible = true;
                             }
                         }
-                        if view == ActivityView::SourceControl {
+                        if view == ActivityView::SourceControl || view == ActivityView::GitLens {
                             self.refresh_git_status();
+                            if let Some(root) = self.git_repo_root() {
+                                self.git_pro.refresh_graph(&root);
+                                if view == ActivityView::GitLens {
+                                    self.git_pro.refresh_pro_views(&root);
+                                }
+                            }
                         }
                     }
                 }
@@ -2271,9 +2514,11 @@ impl OxideDesktopApp {
                     ActivityView::Explorer => self.render_explorer_panel(ctx, ui, palette),
                     ActivityView::Search => self.render_search_panel(ctx, ui, palette),
                     ActivityView::SourceControl => {
-                        egui::Frame::new()
+                        let gl_outcome = egui::Frame::new()
                             .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| self.render_git_panel(ui, palette));
+                            .show(ui, |ui| self.render_git_panel(ui, palette))
+                            .inner;
+                        self.apply_git_pro_outcome(ctx, gl_outcome);
                     }
                     ActivityView::RunAndDebug => {
                         egui::Frame::new()
@@ -2321,6 +2566,25 @@ impl OxideDesktopApp {
                                 &self.workbench,
                             );
                         }
+                    }
+                    ActivityView::GitLens => {
+                        let repo_root = self.git_repo_root();
+                        let active_rel = self.active_file_repo_rel_path();
+                        let sidebar_ctx = crate::ui::git_pro_view::GitLensSidebarCtx {
+                            repo_root: repo_root.as_deref(),
+                            active_rel_path: active_rel.as_deref(),
+                            active_cursor_line: self.active_cursor_line,
+                            inline_blame_on: self.prefs.gitlens_current_line_blame,
+                            heatmap_on: self.prefs.gitlens_heatmap_gutter,
+                        };
+                        let gl_outcome = egui::Frame::new()
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                self.git_pro
+                                    .render_gitlens_sidebar(ui, palette, sidebar_ctx)
+                            })
+                            .inner;
+                        self.apply_git_pro_outcome(ctx, gl_outcome);
                     }
                     ActivityView::Custom(_) => {}
                 }
@@ -2537,7 +2801,11 @@ impl OxideDesktopApp {
         }
     }
 
-    fn render_git_panel(&mut self, ui: &mut egui::Ui, palette: &ResolvedUiPalette) {
+    fn render_git_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &ResolvedUiPalette,
+    ) -> GitProUiOutcome {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("SOURCE CONTROL")
@@ -2609,7 +2877,7 @@ impl OxideDesktopApp {
                     .size(12.0)
                     .color(palette.muted_fg),
             );
-            return;
+            return GitProUiOutcome::default();
         };
 
         // Clickable Branch Row -> opens real VS Code Checkout / Create Branch Popup!
@@ -2725,8 +2993,16 @@ impl OxideDesktopApp {
         let mut open_rel: Option<String> = None;
         let mut diff_rel: Option<String> = None;
 
+        // Reserve bottom space for VS Code's collapsible `Graph` + `> GitLens` Pro section (Screenshot 2!)
+        let changes_max_h = if self.git_pro.scm_graph_expanded {
+            (ui.available_height() * 0.42).clamp(90.0, 320.0)
+        } else {
+            (ui.available_height() - 72.0).max(120.0)
+        };
+
         ScrollArea::vertical()
             .id_salt("oxide_scm_changes_scroll")
+            .max_height(changes_max_h)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
 
@@ -2899,6 +3175,16 @@ impl OxideDesktopApp {
             self.center_mode = ActiveCenterTab::File;
             self.sync_active_editor_from_model();
         }
+
+        // Bottom Collapsible VS Code Source Control `Graph` + `> GitLens` (Screenshot 2!)
+        ui.add_space(6.0);
+        self.git_pro.render_scm_graph_section(
+            ui,
+            palette,
+            &status.root,
+            self.prefs.gitlens_current_line_blame,
+            self.prefs.gitlens_heatmap_gutter,
+        )
     }
 
     fn render_debug_panel(&mut self, ui: &mut egui::Ui, palette: &ResolvedUiPalette) {
@@ -3136,446 +3422,542 @@ impl OxideDesktopApp {
             .map(|d| d.counts())
             .unwrap_or((0, 0));
 
-        let max_h = (ctx.screen_rect().height() * 0.65).max(180.0);
+        let max_h = (ctx.screen_rect().height() * 0.72).max(180.0);
+        if self.bottom_panel_maximized {
+            self.bottom_panel_height = max_h;
+        } else {
+            self.bottom_panel_height = self.bottom_panel_height.clamp(110.0, max_h);
+        }
         TopBottomPanel::bottom("oxide_bottom_panel")
-            .resizable(true)
-            .default_height(230.0)
-            .height_range(120.0..=max_h)
+            .resizable(false)
+            .exact_height(self.bottom_panel_height)
             .frame(
                 egui::Frame::new()
                     .fill(palette.panel_bg)
-                    .inner_margin(Margin::symmetric(12, 6)),
+                    .inner_margin(Margin::same(0)),
             )
             .show(ctx, |ui| {
-                let rect = ui.max_rect();
-                ui.painter().line_segment(
-                    [pos2(rect.min.x - 12.0, rect.min.y - 6.0), pos2(rect.max.x + 12.0, rect.min.y - 6.0)],
-                    Stroke::new(1.0_f32, palette.border),
+                let panel_rect = ui.max_rect();
+                ui.set_clip_rect(panel_rect);
+
+                // Authentic VS Code 5px interactive horizontal Sash on the top edge of the Bottom Panel.
+                // Because `.resizable(false).exact_height(self.bottom_panel_height)` is used, dragging
+                // upward persists the exact height smoothly and NEVER snaps/resets back to the bottom!
+                let sash_rect = Rect::from_min_max(
+                    pos2(panel_rect.min.x, panel_rect.min.y - 2.0),
+                    pos2(panel_rect.max.x, panel_rect.min.y + 4.0),
                 );
+                let sash_resp = ui.interact(
+                    sash_rect,
+                    egui::Id::new("oxide_bottom_panel_sash"),
+                    Sense::click_and_drag(),
+                );
+                if sash_resp.hovered() || sash_resp.dragged() {
+                    ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                }
+                if sash_resp.dragged() {
+                    self.bottom_panel_maximized = false;
+                    self.bottom_panel_height = clamp_bottom_panel_height(
+                        self.bottom_panel_height,
+                        sash_resp.drag_delta().y,
+                        ctx.screen_rect().height(),
+                    );
+                }
+                if sash_resp.double_clicked() {
+                    self.bottom_panel_maximized = false;
+                    self.bottom_panel_height = 240.0;
+                }
 
-                // Exact 6 VS Code panel tabs from Img 2: Problems | Output | Debug Console | Terminal | Ports | Comments
-                ui.horizontal(|ui| {
-                    let prob_label = if err_c + warn_c > 0 {
-                        format!("Problems ({})", err_c + warn_c)
-                    } else {
-                        "Problems".to_string()
-                    };
-                    let tabs = [
-                        (PanelTab::Problems, prob_label.as_str()),
-                        (PanelTab::Output, "Output"),
-                        (PanelTab::DebugConsole, "Debug Console"),
-                        (PanelTab::Terminal, "Terminal"),
-                        (PanelTab::Ports, "Ports"),
-                        (PanelTab::Comments, "Comments"),
-                    ];
-                    for (tab, label) in tabs {
-                        let sel = active_panel == tab;
-                        let txt = RichText::new(label).size(11.5).color(if sel {
-                            Color32::WHITE
-                        } else {
-                            palette.muted_fg
-                        });
-                        let resp = ui.selectable_label(false, txt);
-                        if sel {
-                            ui.painter().line_segment(
-                                [pos2(resp.rect.min.x, resp.rect.max.y + 3.0), pos2(resp.rect.max.x, resp.rect.max.y + 3.0)],
-                                Stroke::new(1.5_f32, palette.accent),
-                            );
-                        }
-                        if resp.clicked() {
-                            if let Ok(mut l) = self.workbench.layout.write() {
-                                l.active_panel = tab.clone();
-                            }
-                            if tab == PanelTab::Terminal {
-                                self.ensure_terminal_spawned();
-                            }
-                        }
-                        ui.add_space(10.0);
-                    }
-
-                    // Right-aligned Panel toolbar (`+`, Split, More, `×`)
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
-                        if icon_button(
-                            ui,
-                            Codicon::CloseX,
-                            20.0,
-                            11.0,
-                            "Close Panel",
-                            palette.muted_fg,
-                            palette.hover_bg,
-                        )
-                        .clicked()
-                        {
-                            if let Ok(mut l) = self.workbench.layout.write() {
-                                l.panel_visible = false;
-                            }
-                        }
-                        let _ = icon_button(
-                            ui,
-                            Codicon::MoreDots,
-                            20.0,
-                            12.0,
-                            "Panel Actions",
-                            palette.muted_fg,
-                            palette.hover_bg,
-                        );
-                        if active_panel == PanelTab::Terminal {
-                            if icon_button(
-                                ui,
-                                Codicon::Trash,
-                                22.0,
-                                14.0,
-                                "Kill Active Terminal",
-                                palette.muted_fg,
-                                palette.hover_bg,
-                            )
-                            .clicked()
-                            {
-                                self.kill_active_terminal();
-                            }
-                            if icon_button(
-                                ui,
-                                Codicon::ClearAll,
-                                22.0,
-                                14.0,
-                                "Clear Active Terminal",
-                                palette.muted_fg,
-                                palette.hover_bg,
-                            )
-                            .clicked()
-                            {
-                                self.clear_active_terminal();
-                            }
-                            if icon_button(
-                                ui,
-                                Codicon::Plus,
-                                22.0,
-                                14.0,
-                                "New Terminal",
-                                palette.muted_fg,
-                                palette.hover_bg,
-                            )
-                            .clicked()
-                            {
-                                self.spawn_new_terminal();
-                            }
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-
-                match active_panel {
-                    PanelTab::Terminal => {
-                        self.ensure_terminal_spawned();
-                        let avail_w = ui.available_width();
-                        let list_w = if avail_w > 460.0 { 112.0 } else { 0.0 };
-                        let term_w = (avail_w - list_w - 8.0).max(160.0);
-
-                        ui.horizontal_top(|ui| {
-                            // Left: Interactive ConPTY terminal stream
-                            ui.allocate_ui_with_layout(
-                                vec2(term_w, ui.available_height()),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    if let Some(id) = self.active_terminal_id {
-                                        if let Ok(snap) = self.workbench.pty.snapshot(id) {
-                                            ScrollArea::vertical()
-                                                .id_salt("oxide_terminal_scroll")
-                                                .max_height((ui.available_height() - 26.0).max(60.0))
-                                                .stick_to_bottom(true)
-                                                .show(ui, |ui| {
-                                                    let tsize = self.prefs.terminal_font_size;
-                                                    for line in &snap.lines {
-                                                        let trimmed = line.trim_end();
-                                                        if !trimmed.is_empty() {
-                                                            let lcol =
-                                                                terminal_line_color(trimmed, palette);
-                                                            ui.label(
-                                                                RichText::new(trimmed)
-                                                                    .monospace()
-                                                                    .size(tsize)
-                                                                    .color(lcol),
-                                                            );
-                                                        }
-                                                    }
-                                                });
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(">")
-                                                        .monospace()
-                                                        .strong()
-                                                        .color(palette.link_fg),
-                                                );
-                                                let resp = ui.add(
-                                                    egui::TextEdit::singleline(&mut self.terminal_input)
-                                                        .frame(false)
-                                                        .font(egui::TextStyle::Monospace)
-                                                        .desired_width(f32::INFINITY)
-                                                        .hint_text("Type shell command and press Enter..."),
-                                                );
-                                                if resp.lost_focus()
-                                                    && ui.input(|i| i.key_pressed(Key::Enter))
-                                                {
-                                                    let payload = format!("{}\r\n", self.terminal_input);
-                                                    let _ = self
-                                                        .workbench
-                                                        .pty
-                                                        .write_input(id, payload.as_bytes());
-                                                    self.terminal_input.clear();
-                                                    resp.request_focus();
-                                                }
-                                            });
-                                        }
-                                    }
-                                },
-                            );
-
-                            // Right: Terminal Session Switcher List (`powershell`, matching Img 2!)
-                            if list_w > 0.0 {
-                                let sep_x = ui.cursor().min.x;
-                                let h = ui.available_height();
-                                ui.painter().line_segment(
-                                    [pos2(sep_x, ui.cursor().min.y), pos2(sep_x, ui.cursor().min.y + h)],
-                                    Stroke::new(1.0_f32, palette.border),
-                                );
-                                ui.add_space(6.0);
-                                ui.vertical(|ui| {
-                                    ui.set_width(list_w - 6.0);
-                                    let sessions = self.terminal_ids.clone();
-                                    for (tid, name) in sessions {
-                                        let active = self.active_terminal_id == Some(tid);
-                                        let (r, resp) =
-                                            ui.allocate_exact_size(vec2(list_w - 8.0, 22.0), Sense::click());
-                                        if active {
-                                            ui.painter().rect_filled(r, CornerRadius::same(3), palette.hover_bg);
-                                        }
-                                        paint_codicon(
-                                            ui.painter(),
-                                            Rect::from_center_size(pos2(r.min.x + 12.0, r.center().y), vec2(12.0, 12.0)),
-                                            Codicon::TerminalBox,
-                                            palette.editor_fg,
-                                        );
-                                        ui.painter().text(
-                                            pos2(r.min.x + 24.0, r.center().y),
-                                            egui::Align2::LEFT_CENTER,
-                                            name,
-                                            FontId::proportional(11.5),
-                                            if active { Color32::WHITE } else { palette.muted_fg },
-                                        );
-                                        if resp.clicked() {
-                                            self.active_terminal_id = Some(tid);
-                                        }
-                                    }
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        // Exact 6 VS Code panel tabs from Img 2: Problems | Output | Debug Console | Terminal | Ports | Comments
+                        ui.horizontal(|ui| {
+                            let prob_label = if err_c + warn_c > 0 {
+                                format!("Problems ({})", err_c + warn_c)
+                            } else {
+                                "Problems".to_string()
+                            };
+                            let tabs = [
+                                (PanelTab::Problems, prob_label.as_str()),
+                                (PanelTab::Output, "Output"),
+                                (PanelTab::DebugConsole, "Debug Console"),
+                                (PanelTab::Terminal, "Terminal"),
+                                (PanelTab::Ports, "Ports"),
+                                (PanelTab::Comments, "Comments"),
+                            ];
+                            for (tab, label) in tabs {
+                                let sel = active_panel == tab;
+                                let txt = RichText::new(label).size(11.5).color(if sel {
+                                    Color32::WHITE
+                                } else {
+                                    palette.muted_fg
                                 });
+                                let resp = ui.selectable_label(false, txt);
+                                if sel {
+                                    ui.painter().line_segment(
+                                        [
+                                            pos2(resp.rect.min.x, resp.rect.max.y + 3.0),
+                                            pos2(resp.rect.max.x, resp.rect.max.y + 3.0),
+                                        ],
+                                        Stroke::new(1.5_f32, palette.accent),
+                                    );
+                                }
+                                if resp.clicked() {
+                                    if let Ok(mut l) = self.workbench.layout.write() {
+                                        l.active_panel = tab.clone();
+                                    }
+                                    if tab == PanelTab::Terminal {
+                                        self.ensure_terminal_spawned();
+                                    }
+                                }
+                                ui.add_space(10.0);
                             }
-                        });
-                        ctx.request_repaint_after(Duration::from_millis(80));
-                    }
-                    PanelTab::Output => {
-                        let (channels, active_name, content) = self
-                            .workbench
-                            .output_channels
-                            .read()
-                            .map(|o| {
-                                let names = o.channel_names();
-                                let sel = o
-                                    .active_channel
-                                    .clone()
-                                    .or_else(|| names.first().cloned())
-                                    .unwrap_or_default();
-                                let body = o.content(&sel).to_string();
-                                (names, sel, body)
-                            })
-                            .unwrap_or_default();
 
-                        if channels.is_empty() {
-                            ui.label(
-                                RichText::new("No extension, task, or LSP output channels registered yet.")
-                                    .size(12.0)
-                                    .color(palette.muted_fg),
-                            );
-                        } else {
-                            let mut chosen = active_name.clone();
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Channel:").size(11.5));
-                                egui::ComboBox::from_id_salt("oxide_output_channel_combo")
-                                    .selected_text(&chosen)
-                                    .show_ui(ui, |ui| {
-                                        for name in &channels {
-                                            ui.selectable_value(&mut chosen, name.clone(), name);
-                                        }
-                                    });
+                            // Right-aligned Panel toolbar (`+`, Clear, Trash, Maximize `^`/`v`, `×`)
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
                                 if icon_button(
                                     ui,
-                                    Codicon::ClearAll,
-                                    22.0,
-                                    14.0,
-                                    "Clear Output Channel",
+                                    Codicon::CloseX,
+                                    20.0,
+                                    11.0,
+                                    "Close Panel",
                                     palette.muted_fg,
                                     palette.hover_bg,
                                 )
                                 .clicked()
                                 {
-                                    if let Ok(mut o) = self.workbench.output_channels.write() {
-                                        o.clear(&chosen);
+                                    if let Ok(mut l) = self.workbench.layout.write() {
+                                        l.panel_visible = false;
+                                    }
+                                }
+                                if icon_button(
+                                    ui,
+                                    if self.bottom_panel_maximized {
+                                        Codicon::ChevronDown
+                                    } else {
+                                        Codicon::ChevronUp
+                                    },
+                                    20.0,
+                                    13.0,
+                                    if self.bottom_panel_maximized {
+                                        "Restore Panel Size"
+                                    } else {
+                                        "Maximize Panel Size"
+                                    },
+                                    palette.muted_fg,
+                                    palette.hover_bg,
+                                )
+                                .clicked()
+                                {
+                                    if self.bottom_panel_maximized {
+                                        self.bottom_panel_maximized = false;
+                                        self.bottom_panel_height =
+                                            self.bottom_panel_saved_height.clamp(110.0, max_h);
+                                    } else {
+                                        self.bottom_panel_saved_height = self.bottom_panel_height;
+                                        self.bottom_panel_maximized = true;
+                                        self.bottom_panel_height = max_h;
+                                    }
+                                }
+                                if active_panel == PanelTab::Terminal {
+                                    if icon_button(
+                                        ui,
+                                        Codicon::Trash,
+                                        22.0,
+                                        14.0,
+                                        "Kill Active Terminal",
+                                        palette.muted_fg,
+                                        palette.hover_bg,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.kill_active_terminal();
+                                    }
+                                    if icon_button(
+                                        ui,
+                                        Codicon::ClearAll,
+                                        22.0,
+                                        14.0,
+                                        "Clear Active Terminal",
+                                        palette.muted_fg,
+                                        palette.hover_bg,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.clear_active_terminal();
+                                    }
+                                    if icon_button(
+                                        ui,
+                                        Codicon::Plus,
+                                        22.0,
+                                        14.0,
+                                        "New Terminal",
+                                        palette.muted_fg,
+                                        palette.hover_bg,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.spawn_new_terminal();
                                     }
                                 }
                             });
-                            if chosen != active_name {
-                                if let Ok(mut o) = self.workbench.output_channels.write() {
-                                    o.reveal(&chosen);
+                        });
+                        ui.add_space(6.0);
+
+                        self.render_bottom_panel_body(ui, palette, &active_panel);
+                    });
+
+                // Paint crisp top border / `#0078D4` hover highlight over the top sash line
+                if sash_resp.hovered() || sash_resp.dragged() {
+                    ui.painter().line_segment(
+                        [
+                            pos2(panel_rect.min.x, panel_rect.min.y + 1.0),
+                            pos2(panel_rect.max.x, panel_rect.min.y + 1.0),
+                        ],
+                        Stroke::new(2.0_f32, palette.accent),
+                    );
+                } else {
+                    ui.painter().line_segment(
+                        [panel_rect.left_top(), panel_rect.right_top()],
+                        Stroke::new(1.0_f32, palette.border),
+                    );
+                }
+            });
+    }
+
+    fn render_bottom_panel_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &ResolvedUiPalette,
+        active_panel: &PanelTab,
+    ) {
+        match active_panel {
+            PanelTab::Terminal => {
+                self.ensure_terminal_spawned();
+                let avail_w = ui.available_width();
+                let list_w = if avail_w > 460.0 { 112.0 } else { 0.0 };
+                let term_w = (avail_w - list_w - 8.0).max(160.0);
+
+                ui.horizontal_top(|ui| {
+                    // Left: Interactive ConPTY terminal stream
+                    ui.allocate_ui_with_layout(
+                        vec2(term_w, ui.available_height()),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            if let Some(id) = self.active_terminal_id {
+                                if let Ok(snap) = self.workbench.pty.snapshot(id) {
+                                    ScrollArea::vertical()
+                                        .id_salt("oxide_terminal_scroll")
+                                        .max_height((ui.available_height() - 26.0).max(60.0))
+                                        .stick_to_bottom(true)
+                                        .show(ui, |ui| {
+                                            let tsize = self.prefs.terminal_font_size;
+                                            for line in &snap.lines {
+                                                let trimmed = line.trim_end();
+                                                if !trimmed.is_empty() {
+                                                    let lcol =
+                                                        terminal_line_color(trimmed, palette);
+                                                    ui.label(
+                                                        RichText::new(trimmed)
+                                                            .monospace()
+                                                            .size(tsize)
+                                                            .color(lcol),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(">")
+                                                .monospace()
+                                                .strong()
+                                                .color(palette.link_fg),
+                                        );
+                                        let resp = ui.add(
+                                            egui::TextEdit::singleline(&mut self.terminal_input)
+                                                .frame(false)
+                                                .font(egui::TextStyle::Monospace)
+                                                .desired_width(f32::INFINITY)
+                                                .hint_text("Type shell command and press Enter..."),
+                                        );
+                                        if resp.lost_focus()
+                                            && ui.input(|i| i.key_pressed(Key::Enter))
+                                        {
+                                            let payload = format!("{}\r\n", self.terminal_input);
+                                            let _ = self
+                                                .workbench
+                                                .pty
+                                                .write_input(id, payload.as_bytes());
+                                            self.terminal_input.clear();
+                                            resp.request_focus();
+                                        }
+                                    });
                                 }
                             }
-                            ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(content)
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(palette.editor_fg),
+                        },
+                    );
+
+                    // Right: Terminal Session Switcher List (`powershell`, matching Img 2!)
+                    if list_w > 0.0 {
+                        let sep_x = ui.cursor().min.x;
+                        let h = ui.available_height();
+                        ui.painter().line_segment(
+                            [
+                                pos2(sep_x, ui.cursor().min.y),
+                                pos2(sep_x, ui.cursor().min.y + h),
+                            ],
+                            Stroke::new(1.0_f32, palette.border),
+                        );
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(list_w - 6.0);
+                            let sessions = self.terminal_ids.clone();
+                            for (tid, name) in sessions {
+                                let active = self.active_terminal_id == Some(tid);
+                                let (r, resp) = ui
+                                    .allocate_exact_size(vec2(list_w - 8.0, 22.0), Sense::click());
+                                if active {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        CornerRadius::same(3),
+                                        palette.hover_bg,
+                                    );
+                                }
+                                paint_codicon(
+                                    ui.painter(),
+                                    Rect::from_center_size(
+                                        pos2(r.min.x + 12.0, r.center().y),
+                                        vec2(12.0, 12.0),
+                                    ),
+                                    Codicon::TerminalBox,
+                                    palette.editor_fg,
                                 );
+                                ui.painter().text(
+                                    pos2(r.min.x + 24.0, r.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    name,
+                                    FontId::proportional(11.5),
+                                    if active {
+                                        Color32::WHITE
+                                    } else {
+                                        palette.muted_fg
+                                    },
+                                );
+                                if resp.clicked() {
+                                    self.active_terminal_id = Some(tid);
+                                }
+                            }
+                        });
+                    }
+                });
+                ui.ctx().request_repaint_after(Duration::from_millis(80));
+            }
+            PanelTab::Output => {
+                let (channels, active_name, content) = self
+                    .workbench
+                    .output_channels
+                    .read()
+                    .map(|o| {
+                        let names = o.channel_names();
+                        let sel = o
+                            .active_channel
+                            .clone()
+                            .or_else(|| names.first().cloned())
+                            .unwrap_or_default();
+                        let body = o.content(&sel).to_string();
+                        (names, sel, body)
+                    })
+                    .unwrap_or_default();
+
+                if channels.is_empty() {
+                    ui.label(
+                        RichText::new("No extension, task, or LSP output channels registered yet.")
+                            .size(12.0)
+                            .color(palette.muted_fg),
+                    );
+                } else {
+                    let mut chosen = active_name.clone();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Channel:").size(11.5));
+                        egui::ComboBox::from_id_salt("oxide_output_channel_combo")
+                            .selected_text(&chosen)
+                            .show_ui(ui, |ui| {
+                                for name in &channels {
+                                    ui.selectable_value(&mut chosen, name.clone(), name);
+                                }
                             });
+                        if icon_button(
+                            ui,
+                            Codicon::ClearAll,
+                            22.0,
+                            14.0,
+                            "Clear Output Channel",
+                            palette.muted_fg,
+                            palette.hover_bg,
+                        )
+                        .clicked()
+                        {
+                            if let Ok(mut o) = self.workbench.output_channels.write() {
+                                o.clear(&chosen);
+                            }
+                        }
+                    });
+                    if chosen != active_name {
+                        if let Ok(mut o) = self.workbench.output_channels.write() {
+                            o.reveal(&chosen);
                         }
                     }
-                    PanelTab::Problems => {
-                        let diags = self
-                            .workbench
-                            .diagnostics
-                            .read()
-                            .map(|d| d.all())
-                            .unwrap_or_default();
-                        if diags.is_empty() {
+                    ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+                        ui.label(
+                            RichText::new(content)
+                                .monospace()
+                                .size(12.0)
+                                .color(palette.editor_fg),
+                        );
+                    });
+                }
+            }
+            PanelTab::Problems => {
+                let diags = self
+                    .workbench
+                    .diagnostics
+                    .read()
+                    .map(|d| d.all())
+                    .unwrap_or_default();
+                if diags.is_empty() {
+                    ui.label(
+                        RichText::new("No problems have been detected in the workspace.")
+                            .size(12.0)
+                            .color(palette.muted_fg),
+                    );
+                } else {
+                    let mut open_diag_path: Option<PathBuf> = None;
+                    ScrollArea::vertical().show(ui, |ui| {
+                        for d in &diags {
+                            let (icon, color) = match d.severity {
+                                DiagnosticSeverity::Error => {
+                                    (Codicon::ErrorCircle, Color32::from_rgb(0xF1, 0x4C, 0x4C))
+                                }
+                                DiagnosticSeverity::Warning => (
+                                    Codicon::WarningTriangle,
+                                    Color32::from_rgb(0xCC, 0xA7, 0x00),
+                                ),
+                                _ => (Codicon::MoreDots, palette.link_fg),
+                            };
+                            let file_name = d.uri.path().rsplit('/').next().unwrap_or("file");
+                            ui.horizontal(|ui| {
+                                inline_icon(ui, icon, 12.0, color);
+                                let label = format!(
+                                    "{}   {}:{} [{}]",
+                                    d.message,
+                                    file_name,
+                                    d.line + 1,
+                                    d.source
+                                );
+                                if ui.selectable_label(false, label).clicked()
+                                    && d.uri.scheme() == "file"
+                                {
+                                    open_diag_path = Some(PathBuf::from(d.uri.fs_path()));
+                                }
+                            });
+                        }
+                    });
+                    if let Some(p) = open_diag_path {
+                        let _ = self.workbench.open_file_from_disk(&p);
+                        self.center_mode = ActiveCenterTab::File;
+                        self.sync_active_editor_from_model();
+                    }
+                }
+            }
+            PanelTab::DebugConsole => {
+                let snap = self.workbench.debug.snapshot();
+                ScrollArea::vertical()
+                    .max_height((ui.available_height() - 26.0).max(60.0))
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if snap.console_lines.is_empty() {
                             ui.label(
-                                RichText::new("No problems have been detected in the workspace.")
+                                RichText::new("Debug Console ready.")
                                     .size(12.0)
                                     .color(palette.muted_fg),
                             );
                         } else {
-                            let mut open_diag_path: Option<PathBuf> = None;
-                            ScrollArea::vertical().show(ui, |ui| {
-                                for d in &diags {
-                                    let (icon, color) = match d.severity {
-                                        DiagnosticSeverity::Error => {
-                                            (Codicon::ErrorCircle, Color32::from_rgb(0xF1, 0x4C, 0x4C))
-                                        }
-                                        DiagnosticSeverity::Warning => {
-                                            (Codicon::WarningTriangle, Color32::from_rgb(0xCC, 0xA7, 0x00))
-                                        }
-                                        _ => (Codicon::MoreDots, palette.link_fg),
-                                    };
-                                    let file_name = d.uri.path().rsplit('/').next().unwrap_or("file");
-                                    ui.horizontal(|ui| {
-                                        inline_icon(ui, icon, 12.0, color);
-                                        let label = format!(
-                                            "{}   {}:{} [{}]",
-                                            d.message,
-                                            file_name,
-                                            d.line + 1,
-                                            d.source
-                                        );
-                                        if ui.selectable_label(false, label).clicked()
-                                            && d.uri.scheme() == "file"
-                                        {
-                                            open_diag_path = Some(PathBuf::from(d.uri.fs_path()));
-                                        }
-                                    });
-                                }
-                            });
-                            if let Some(p) = open_diag_path {
-                                let _ = self.workbench.open_file_from_disk(&p);
-                                self.center_mode = ActiveCenterTab::File;
-                                self.sync_active_editor_from_model();
+                            for line in &snap.console_lines {
+                                ui.label(
+                                    RichText::new(line)
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(palette.editor_fg),
+                                );
                             }
                         }
-                    }
-                    PanelTab::DebugConsole => {
-                        let snap = self.workbench.debug.snapshot();
-                        ScrollArea::vertical()
-                            .max_height((ui.available_height() - 26.0).max(60.0))
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                if snap.console_lines.is_empty() {
-                                    ui.label(
-                                        RichText::new("Debug Console ready.")
-                                            .size(12.0)
-                                            .color(palette.muted_fg),
-                                    );
-                                } else {
-                                    for line in &snap.console_lines {
-                                        ui.label(
-                                            RichText::new(line)
-                                                .monospace()
-                                                .size(12.0)
-                                                .color(palette.editor_fg),
-                                        );
-                                    }
-                                }
-                            });
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(">").monospace().color(palette.link_fg));
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.debug_eval_input)
-                                    .frame(false)
-                                    .font(egui::TextStyle::Monospace)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("Evaluate expression in active DAP frame..."),
-                            );
-                            if resp.lost_focus()
-                                && ui.input(|i| i.key_pressed(Key::Enter))
-                                && !self.debug_eval_input.trim().is_empty()
-                            {
-                                let expr = self.debug_eval_input.trim().to_string();
-                                let frame_id = snap.stack_frames.first().map(|f| f.id);
-                                let wb = Arc::clone(&self.workbench);
-                                self.rt_handle.spawn(async move {
-                                    if let Some(c) = wb.debug.active_client().await {
-                                        let _ = c.evaluate(&expr, frame_id).await;
-                                    }
-                                });
-                                self.debug_eval_input.clear();
-                                resp.request_focus();
+                    });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(">").monospace().color(palette.link_fg));
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.debug_eval_input)
+                            .frame(false)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Evaluate expression in active DAP frame..."),
+                    );
+                    if resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(Key::Enter))
+                        && !self.debug_eval_input.trim().is_empty()
+                    {
+                        let expr = self.debug_eval_input.trim().to_string();
+                        let frame_id = snap.stack_frames.first().map(|f| f.id);
+                        let wb = Arc::clone(&self.workbench);
+                        self.rt_handle.spawn(async move {
+                            if let Some(c) = wb.debug.active_client().await {
+                                let _ = c.evaluate(&expr, frame_id).await;
                             }
                         });
+                        self.debug_eval_input.clear();
+                        resp.request_focus();
                     }
-                    PanelTab::Ports => {
-                        ui.label(
+                });
+            }
+            PanelTab::Ports => {
+                ui.label(
                             RichText::new(
                                 "Local Extension Handler API: http://127.0.0.1:7842 (`oxide ext serve`)  |  Remote Server: 127.0.0.1:7843 (`oxide remote serve`)",
                             )
                             .size(12.0)
                             .color(palette.muted_fg),
                         );
+            }
+            PanelTab::Comments => {
+                let threads = self
+                    .workbench
+                    .comments
+                    .read()
+                    .map(|c| c.list_threads())
+                    .unwrap_or_default();
+                if threads.is_empty() {
+                    ui.label(
+                        RichText::new("No review comment threads in workspace.")
+                            .size(12.0)
+                            .color(palette.muted_fg),
+                    );
+                } else {
+                    for th in threads {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}:{} ({} comments)",
+                                th.uri,
+                                th.line + 1,
+                                th.comments.len()
+                            ))
+                            .size(12.0),
+                        );
                     }
-                    PanelTab::Comments => {
-                        let threads = self
-                            .workbench
-                            .comments
-                            .read()
-                            .map(|c| c.list_threads())
-                            .unwrap_or_default();
-                        if threads.is_empty() {
-                            ui.label(
-                                RichText::new("No review comment threads in workspace.")
-                                    .size(12.0)
-                                    .color(palette.muted_fg),
-                            );
-                        } else {
-                            for th in threads {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}:{} ({} comments)",
-                                        th.uri,
-                                        th.line + 1,
-                                        th.comments.len()
-                                    ))
-                                    .size(12.0),
-                                );
-                            }
-                        }
-                    }
-                    PanelTab::Custom(_) => {}
                 }
-            });
+            }
+            PanelTab::Custom(_) => {}
+        }
     }
 
     /// 22px Bottom Status Bar (`statusbarPart.ts`) — exact centerline alignment & unified 22px hover pills!
@@ -3676,6 +4058,43 @@ impl OxideDesktopApp {
                             if let Ok(mut l) = self.workbench.layout.write() {
                                 l.panel_visible = true;
                                 l.active_panel = PanelTab::Problems;
+                            }
+                        }
+
+                        // 4b. Native GitLens Pro Current-Line Blame Status Bar Pill (click to inspect commit!)
+                        if self.prefs.gitlens_current_line_blame
+                            && self.center_mode == ActiveCenterTab::File
+                        {
+                            if let Some(rel) = self.active_file_repo_rel_path() {
+                                if let Some(binfo) = self
+                                    .git_pro
+                                    .cached_blame_for_line(&rel, self.active_cursor_line)
+                                    .cloned()
+                                {
+                                    let sb_txt = format_status_bar_blame(&binfo);
+                                    let sb_tip = format!(
+                                        "GitLens Pro (Built-In Free)\n{}\nClick to inspect commit in Commit Graph",
+                                        format_inline_blame_ghost(&binfo)
+                                    );
+                                    if status_bar_pill(
+                                        ui,
+                                        Some(Codicon::GitCommit),
+                                        &sb_txt,
+                                        &sb_tip,
+                                        palette,
+                                    )
+                                    .clicked()
+                                    {
+                                        if let Some(root) = self.git_repo_root() {
+                                            if !binfo.is_uncommitted {
+                                                self.git_pro
+                                                    .request_inspect_commit(&root, binfo.sha.clone());
+                                            }
+                                            self.commit_graph_tab_open = true;
+                                            self.center_mode = ActiveCenterTab::CommitGraph;
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -4369,6 +4788,8 @@ impl OxideDesktopApp {
                 let mut close_diff = false;
                 let mut select_ext_detail = false;
                 let mut close_ext_detail = false;
+                let mut select_commit_graph = false;
+                let mut close_commit_graph = false;
 
                 egui::Frame::new()
                     .fill(palette.tab_inactive_bg)
@@ -4842,7 +5263,72 @@ impl OxideDesktopApp {
                                 );
                             }
 
-                            // Right-aligned Editor Group Actions (`SplitRight`, `MoreDots`)
+                            // GitLens Pro Commit Graph Tab (`Commit Graph ×`)
+                            if self.commit_graph_tab_open {
+                                let is_active = self.center_mode == ActiveCenterTab::CommitGraph;
+                                let fill = if is_active {
+                                    palette.tab_active_bg
+                                } else {
+                                    palette.tab_inactive_bg
+                                };
+                                let frame_resp = egui::Frame::new()
+                                    .fill(fill)
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                                            inline_icon(
+                                                ui,
+                                                Codicon::Graph,
+                                                12.0,
+                                                palette.link_fg,
+                                            );
+                                            if ui
+                                                .selectable_label(
+                                                    false,
+                                                    RichText::new("Commit Graph").size(12.5).color(
+                                                        if is_active {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            palette.muted_fg
+                                                        },
+                                                    ),
+                                                )
+                                                .clicked()
+                                            {
+                                                select_commit_graph = true;
+                                            }
+                                            if icon_button(
+                                                ui,
+                                                Codicon::CloseX,
+                                                16.0,
+                                                9.0,
+                                                "Close Commit Graph",
+                                                palette.muted_fg,
+                                                palette.hover_bg,
+                                            )
+                                            .clicked()
+                                            {
+                                                close_commit_graph = true;
+                                            }
+                                        });
+                                    })
+                                    .response;
+                                let tr = frame_resp.rect;
+                                if is_active {
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_max(tr.min, pos2(tr.max.x, tr.min.y + 1.5)),
+                                        0.0,
+                                        palette.accent,
+                                    );
+                                }
+                                ui.painter().line_segment(
+                                    [tr.right_top(), tr.right_bottom()],
+                                    Stroke::new(1.0_f32, palette.tab_border),
+                                );
+                            }
+
+                            // Right-aligned Editor Group Actions (`GitCommit`, `Flame`, `Graph`, `SplitRight`, `MoreDots`)
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.add_space(6.0);
                                 let _ = icon_button(
@@ -4874,6 +5360,77 @@ impl OxideDesktopApp {
                                     } else {
                                         self.split_active_editor();
                                     }
+                                }
+                                if icon_button(
+                                    ui,
+                                    Codicon::Graph,
+                                    22.0,
+                                    13.0,
+                                    "Open GitLens Pro Commit Graph (Built-In Free)",
+                                    if self.center_mode == ActiveCenterTab::CommitGraph {
+                                        palette.link_fg
+                                    } else {
+                                        palette.muted_fg
+                                    },
+                                    palette.hover_bg,
+                                )
+                                .clicked()
+                                {
+                                    self.commit_graph_tab_open = true;
+                                    self.center_mode = ActiveCenterTab::CommitGraph;
+                                    if let Some(root) = self.git_repo_root() {
+                                        self.git_pro.refresh_graph(&root);
+                                    }
+                                }
+                                if icon_button(
+                                    ui,
+                                    Codicon::Flame,
+                                    22.0,
+                                    13.0,
+                                    "Toggle GitLens Pro Blame Heatmap Gutter",
+                                    if self.prefs.gitlens_heatmap_gutter {
+                                        Color32::from_rgb(0xF9, 0x73, 0x16)
+                                    } else {
+                                        palette.muted_fg
+                                    },
+                                    palette.hover_bg,
+                                )
+                                .clicked()
+                                {
+                                    self.prefs.gitlens_heatmap_gutter =
+                                        !self.prefs.gitlens_heatmap_gutter;
+                                    self.settings_store.set_key(
+                                        SettingsScope::User,
+                                        "gitlens.heatmap.enabled",
+                                        serde_json::Value::Bool(self.prefs.gitlens_heatmap_gutter),
+                                        &self.workbench,
+                                    );
+                                }
+                                if icon_button(
+                                    ui,
+                                    Codicon::GitCommit,
+                                    22.0,
+                                    13.0,
+                                    "Toggle GitLens Pro Current-Line Blame",
+                                    if self.prefs.gitlens_current_line_blame {
+                                        palette.link_fg
+                                    } else {
+                                        palette.muted_fg
+                                    },
+                                    palette.hover_bg,
+                                )
+                                .clicked()
+                                {
+                                    self.prefs.gitlens_current_line_blame =
+                                        !self.prefs.gitlens_current_line_blame;
+                                    self.settings_store.set_key(
+                                        SettingsScope::User,
+                                        "gitlens.currentLine.enabled",
+                                        serde_json::Value::Bool(
+                                            self.prefs.gitlens_current_line_blame,
+                                        ),
+                                        &self.workbench,
+                                    );
                                 }
                             });
                         });
@@ -4958,6 +5515,19 @@ impl OxideDesktopApp {
                         };
                     }
                 }
+                if select_commit_graph {
+                    self.center_mode = ActiveCenterTab::CommitGraph;
+                }
+                if close_commit_graph {
+                    self.commit_graph_tab_open = false;
+                    if self.center_mode == ActiveCenterTab::CommitGraph {
+                        self.center_mode = if self.active_editor_uri.is_some() {
+                            ActiveCenterTab::File
+                        } else {
+                            ActiveCenterTab::Welcome
+                        };
+                    }
+                }
                 if let Some(uri) = close_uri {
                     self.pinned_tabs.remove(&uri);
                     self.workbench.close_document(&uri);
@@ -5021,6 +5591,22 @@ impl OxideDesktopApp {
                     }
                     ActiveCenterTab::ExtensionDetail => {
                         self.render_extension_detail_tab(ctx, ui, palette);
+                        return;
+                    }
+                    ActiveCenterTab::CommitGraph => {
+                        if let Some(root) = self.git_repo_root() {
+                            let gl_out =
+                                self.git_pro.render_commit_graph_tab(ui, palette, &root);
+                            self.apply_git_pro_outcome(ctx, gl_out);
+                        } else {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    RichText::new("No Git repository detected in the current workspace.")
+                                        .size(13.0)
+                                        .color(palette.muted_fg),
+                                );
+                            });
+                        }
                         return;
                     }
                     ActiveCenterTab::Keybindings => {
@@ -5142,6 +5728,96 @@ impl OxideDesktopApp {
                     }
                 }
 
+                // 2b. Native Built-In GitLens Pro: Background Blame Loader + Inline Current-Line Blame Bar
+                let active_rel_for_blame = self.active_file_repo_rel_path();
+                if let (Some(root), Some(rel)) = (self.git_repo_root(), active_rel_for_blame.as_deref())
+                {
+                    if self.prefs.gitlens_current_line_blame || self.prefs.gitlens_heatmap_gutter {
+                        self.git_pro.ensure_blame_for_file(&root, rel);
+                    }
+                }
+                let active_blame_map = active_rel_for_blame
+                    .as_deref()
+                    .and_then(|rel| self.git_pro.cached_blame_map(rel))
+                    .cloned();
+                let mut inspect_blame_sha: Option<String> = None;
+                let mut diff_blame_pair: Option<(String, String)> = None;
+
+                if self.prefs.gitlens_current_line_blame {
+                    if let Some(cur_blame) = active_blame_map
+                        .as_ref()
+                        .and_then(|m| m.line_info(self.active_cursor_line))
+                    {
+                        let ghost = format_inline_blame_ghost(cur_blame);
+                        egui::Frame::new()
+                            .fill(palette.sidebar_bg.gamma_multiply(0.85))
+                            .inner_margin(Margin::symmetric(12, 2))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                                    inline_icon(ui, Codicon::GitCommit, 12.0, palette.muted_fg);
+                                    ui.label(
+                                        RichText::new(&ghost)
+                                            .size(11.0)
+                                            .italics()
+                                            .color(palette.muted_fg),
+                                    );
+                                    if !cur_blame.is_uncommitted {
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if let Some(rel) = active_rel_for_blame.as_deref() {
+                                                    if ui
+                                                        .selectable_label(
+                                                            false,
+                                                            RichText::new("Diff")
+                                                                .size(11.0)
+                                                                .color(palette.link_fg),
+                                                        )
+                                                        .on_hover_text("Open Side-by-Side Diff for this commit")
+                                                        .clicked()
+                                                    {
+                                                        diff_blame_pair = Some((
+                                                            cur_blame.sha.clone(),
+                                                            rel.to_string(),
+                                                        ));
+                                                    }
+                                                }
+                                                if ui
+                                                    .selectable_label(
+                                                        false,
+                                                        RichText::new("Inspect Commit")
+                                                            .size(11.0)
+                                                            .color(palette.link_fg),
+                                                    )
+                                                    .on_hover_text("Inspect commit in GitLens Pro Commit Graph")
+                                                    .clicked()
+                                                {
+                                                    inspect_blame_sha = Some(cur_blame.sha.clone());
+                                                }
+                                            },
+                                        );
+                                    }
+                                });
+                            });
+                    }
+                }
+                if let Some(sha) = inspect_blame_sha {
+                    if let Some(root) = self.git_repo_root() {
+                        self.git_pro.request_inspect_commit(&root, sha);
+                        self.commit_graph_tab_open = true;
+                        self.center_mode = ActiveCenterTab::CommitGraph;
+                    }
+                }
+                if let Some((sha, rel)) = diff_blame_pair {
+                    let out = GitProUiOutcome {
+                        open_commit_file_diff: Some((sha, rel)),
+                        ..Default::default()
+                    };
+                    self.apply_git_pro_outcome(ctx, out);
+                }
+
                 // 3. Editor Canvas + Breakpoint / Git Diff / Folding / Diagnostic Gutter + Autocomplete + Minimap
                 let lang_id = self.active_language_id(&active_uri);
                 let tokenizer = self
@@ -5241,8 +5917,10 @@ impl OxideDesktopApp {
                 let font_size = self.prefs.font_size;
                 let show_minimap = self.prefs.minimap_enabled;
                 let word_wrap = self.prefs.word_wrap;
+                let show_blame_heatmap = self.prefs.gitlens_heatmap_gutter;
                 let scroll_target_line = self.pending_scroll_line.take();
                 let mut toggle_bp_line: Option<u32> = None;
+                let mut inspect_gutter_sha: Option<String> = None;
 
                 let has_split = self.split_editor_uri.is_some();
                 let mut close_split = false;
@@ -5284,8 +5962,20 @@ impl OxideDesktopApp {
                                                     for n in 1..=(line_count as u32) {
                                                         let has_bp = active_bp_lines.contains(&n);
                                                         let is_cur = n == self.active_cursor_line;
+                                                        let blame_info = if show_blame_heatmap {
+                                                            active_blame_map
+                                                                .as_ref()
+                                                                .and_then(|m| m.line_info(n))
+                                                        } else {
+                                                            None
+                                                        };
+                                                        let gutter_w = if show_blame_heatmap {
+                                                            172.0
+                                                        } else {
+                                                            62.0
+                                                        };
                                                         let (gr, gresp) = ui.allocate_exact_size(
-                                                            vec2(62.0, font_size + 2.5),
+                                                            vec2(gutter_w, font_size + 2.5),
                                                             Sense::click(),
                                                         );
                                                         if is_cur {
@@ -5295,9 +5985,60 @@ impl OxideDesktopApp {
                                                                 palette.hover_bg.gamma_multiply(0.5),
                                                             );
                                                         }
+                                                        if show_blame_heatmap {
+                                                            if let Some(bi) = blame_info {
+                                                                let hcol = blame_heat_color(bi.heat);
+                                                                // 3px GitLens Pro Age Heatmap bar on left edge
+                                                                ui.painter().rect_filled(
+                                                                    Rect::from_min_max(
+                                                                        gr.min,
+                                                                        pos2(gr.min.x + 3.0, gr.max.y),
+                                                                    ),
+                                                                    0.0,
+                                                                    hcol,
+                                                                );
+                                                                let short_author = bi
+                                                                    .author
+                                                                    .split_whitespace()
+                                                                    .next()
+                                                                    .unwrap_or(&bi.author);
+                                                                let compact = format!(
+                                                                    "{} \u{00B7} {}",
+                                                                    short_author, bi.relative_time
+                                                                );
+                                                                let bclip = Rect::from_min_max(
+                                                                    pos2(gr.min.x + 6.0, gr.min.y),
+                                                                    pos2(gr.min.x + 112.0, gr.max.y),
+                                                                );
+                                                                ui.painter()
+                                                                    .with_clip_rect(bclip)
+                                                                    .text(
+                                                                        pos2(
+                                                                            bclip.min.x,
+                                                                            gr.center().y,
+                                                                        ),
+                                                                        egui::Align2::LEFT_CENTER,
+                                                                        compact,
+                                                                        FontId::proportional(10.5),
+                                                                        if bi.is_uncommitted {
+                                                                            hcol
+                                                                        } else {
+                                                                            palette.muted_fg
+                                                                        },
+                                                                    );
+                                                            }
+                                                        }
+                                                        let num_offset_x = if show_blame_heatmap {
+                                                            112.0
+                                                        } else {
+                                                            0.0
+                                                        };
                                                         if has_bp {
                                                             ui.painter().circle_filled(
-                                                                pos2(gr.min.x + 6.0, gr.center().y),
+                                                                pos2(
+                                                                    gr.min.x + num_offset_x + 6.0,
+                                                                    gr.center().y,
+                                                                ),
                                                                 4.0,
                                                                 Color32::from_rgb(0xE5, 0x14, 0x00),
                                                             );
@@ -5316,7 +6057,10 @@ impl OxideDesktopApp {
                                                                 _ => palette.link_fg,
                                                             };
                                                             ui.painter().circle_filled(
-                                                                pos2(gr.min.x + 6.0, gr.center().y),
+                                                                pos2(
+                                                                    gr.min.x + num_offset_x + 6.0,
+                                                                    gr.center().y,
+                                                                ),
                                                                 3.0,
                                                                 dcol,
                                                             );
@@ -5372,26 +6116,45 @@ impl OxideDesktopApp {
                                                                 gcol,
                                                             );
                                                         }
-                                                        let hover_msg =
-                                                            if let Some((_, msg)) =
-                                                                line_diags.get(&n)
-                                                            {
-                                                                format!(
-                                                                    "{msg}\n(Click to toggle Breakpoint)"
-                                                                )
-                                                            } else if let Some(&end) =
-                                                                folding_starts.get(&n)
-                                                            {
-                                                                format!(
-                                                                    "Foldable block: Ln {n}..{end} (Click to toggle Breakpoint)"
-                                                                )
-                                                            } else {
-                                                                "Click to toggle Breakpoint"
-                                                                    .to_string()
-                                                            };
-                                                        if gresp.on_hover_text(hover_msg).clicked()
+                                                        let hover_msg = if let Some(bi) = blame_info
                                                         {
-                                                            toggle_bp_line = Some(n);
+                                                            format!(
+                                                                "GitLens Blame: {}\nClick heatmap to inspect commit (right side toggles breakpoint)",
+                                                                format_inline_blame_ghost(bi)
+                                                            )
+                                                        } else if let Some((_, msg)) =
+                                                            line_diags.get(&n)
+                                                        {
+                                                            format!(
+                                                                "{msg}\n(Click to toggle Breakpoint)"
+                                                            )
+                                                        } else if let Some(&end) =
+                                                            folding_starts.get(&n)
+                                                        {
+                                                            format!(
+                                                                "Foldable block: Ln {n}..{end} (Click to toggle Breakpoint)"
+                                                            )
+                                                        } else {
+                                                            "Click to toggle Breakpoint".to_string()
+                                                        };
+                                                        let gresp = gresp.on_hover_text(hover_msg);
+                                                        if gresp.clicked() {
+                                                            let click_in_blame = show_blame_heatmap
+                                                                && gresp
+                                                                    .interact_pointer_pos()
+                                                                    .is_some_and(|p| {
+                                                                        p.x < gr.min.x + 112.0
+                                                                    });
+                                                            if click_in_blame {
+                                                                if let Some(bi) = blame_info {
+                                                                    if !bi.is_uncommitted {
+                                                                        inspect_gutter_sha =
+                                                                            Some(bi.sha.clone());
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                toggle_bp_line = Some(n);
+                                                            }
                                                         }
                                                     }
                                                 });
@@ -5578,6 +6341,14 @@ impl OxideDesktopApp {
 
                 if close_split {
                     self.split_editor_uri = None;
+                }
+
+                if let Some(sha) = inspect_gutter_sha {
+                    if let Some(root) = self.git_repo_root() {
+                        self.git_pro.request_inspect_commit(&root, sha);
+                        self.commit_graph_tab_open = true;
+                        self.center_mode = ActiveCenterTab::CommitGraph;
+                    }
                 }
 
                 if let Some(line) = toggle_bp_line {
@@ -6951,8 +7722,17 @@ fn handle_frameless_window_resize(ctx: &egui::Context, is_maximized: bool) {
 }
 
 impl eframe::App for OxideDesktopApp {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.marketplace.poll(ctx, &self.workbench);
+        let mut git_pro_poll_outcome = GitProUiOutcome::default();
+        let poll_root = self.git_repo_root();
+        self.git_pro
+            .poll(ctx, poll_root.as_deref(), &mut git_pro_poll_outcome);
+        self.apply_git_pro_outcome(ctx, git_pro_poll_outcome);
 
         // When minimized on Windows (`SW_MINIMIZE`), client size collapses to 0x0.
         // Return early so egui never clamps/corrupts persisted SidePanel widths or wastes GPU cycles.
@@ -6967,6 +7747,24 @@ impl eframe::App for OxideDesktopApp {
         if let Some(os_max) = ctx.input(|i| i.viewport().maximized) {
             self.is_maximized = os_max;
         }
+
+        // Detect any viewport size, focus, maximize, or DPI scale-factor transition and force
+        // fresh 1:1 physical-pixel frames so DWM never holds a stretched/blurry stale backbuffer
+        // during drag, Aero Snap, or focus-loss transitions.
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let ppp = ctx.pixels_per_point();
+        let geometry_changed = (sr.size() - self.last_viewport_size).length_sq() > 0.25
+            || focused != self.last_focused
+            || self.is_maximized != self.last_maximized_state
+            || (ppp - self.last_pixels_per_point).abs() > 0.001;
+        if geometry_changed {
+            self.last_viewport_size = sr.size();
+            self.last_focused = focused;
+            self.last_maximized_state = self.is_maximized;
+            self.last_pixels_per_point = ppp;
+            self.pending_crisp_repaints = self.pending_crisp_repaints.max(3);
+        }
+
         handle_frameless_window_resize(ctx, self.is_maximized);
         self.handle_global_shortcuts(ctx);
         self.sync_active_editor_from_model();
@@ -7029,7 +7827,11 @@ impl eframe::App for OxideDesktopApp {
             .render_audit_modal(ctx, &palette, &self.workbench);
         self.render_notifications(ctx, &palette);
 
-        if self.marketplace.has_pending_work()
+        if self.pending_crisp_repaints > 0 {
+            self.pending_crisp_repaints -= 1;
+            ctx.request_repaint();
+        } else if self.marketplace.has_pending_work()
+            || self.git_pro.has_pending_work()
             || self
                 .active_ext_detail
                 .as_ref()
@@ -7053,6 +7855,9 @@ pub fn launch_desktop_app(
             .with_decorations(false)
             .with_resizable(true)
             .with_title("OxideCode"),
+        centered: true,
+        dithering: false,
+        multisampling: 0,
         ..Default::default()
     };
 
@@ -7062,10 +7867,20 @@ pub fn launch_desktop_app(
         options,
         Box::new(move |cc| {
             install_vscode_fonts(&cc.egui_ctx);
+            cc.egui_ctx.tessellation_options_mut(|o| {
+                o.round_text_to_pixels = true;
+                o.round_line_segments_to_pixels = true;
+                o.feathering_size_in_pixels = 0.75;
+            });
             Ok(Box::new(app))
         }),
     )
     .map_err(|e| e.to_string())
+}
+
+fn clamp_bottom_panel_height(current: f32, drag_delta_y: f32, screen_height: f32) -> f32 {
+    let max_h = (screen_height * 0.72).max(180.0);
+    (current - drag_delta_y).clamp(110.0, max_h)
 }
 
 #[cfg(test)]
@@ -7093,5 +7908,18 @@ mod tests {
         );
         // When maximized, ALL resize edges are disabled!
         assert!(detect_frameless_resize_dir(screen, pos2(1478.0, 898.0), true).is_none());
+    }
+
+    #[test]
+    fn bottom_panel_sash_drag_persists_height_and_clamps_bounds() {
+        // Dragging UP (negative delta_y) increases bottom panel height cleanly
+        let taller = clamp_bottom_panel_height(240.0, -120.0, 900.0);
+        assert!((taller - 360.0).abs() < f32::EPSILON);
+        // Dragging way up clamps to 72% of screen height (648px)
+        let max_clamped = clamp_bottom_panel_height(240.0, -900.0, 900.0);
+        assert!((max_clamped - 648.0).abs() < 0.01);
+        // Dragging way down clamps to minimum 110px
+        let min_clamped = clamp_bottom_panel_height(240.0, 500.0, 900.0);
+        assert!((min_clamped - 110.0).abs() < f32::EPSILON);
     }
 }
