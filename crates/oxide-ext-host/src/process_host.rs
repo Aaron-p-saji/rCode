@@ -12,7 +12,10 @@ use oxide_rpc::{ExtHostContextId, RpcPeer, RpcRouter};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+static NEXT_EXT_HOST_BOOTSTRAP_SEQ: AtomicU64 = AtomicU64::new(1);
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -54,8 +57,12 @@ impl ProcessJsHostBackend {
             warn!("Isolated Extension Host worker disconnected; respawning via watchdog");
         }
 
-        let bootstrap_path =
-            std::env::temp_dir().join(format!("oxide-ext-host-runtime-{}.cjs", std::process::id()));
+        let seq = NEXT_EXT_HOST_BOOTSTRAP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let bootstrap_path = std::env::temp_dir().join(format!(
+            "oxide-ext-host-runtime-{}-{}.cjs",
+            std::process::id(),
+            seq
+        ));
         std::fs::write(&bootstrap_path, OXIDE_EXT_HOST_RUNTIME_CJS)?;
 
         let mut cmd = Command::new(&self.runtime_program);

@@ -167,6 +167,18 @@ impl ExtensionHostSupervisor {
                     list.push(ext_id.clone());
                 }
             }
+            // VS Code 1.74+ implicit `onView:<id>` activation events for every contributed view
+            for views_list in loaded.contributes.views.values() {
+                for view in views_list {
+                    if !view.id.is_empty() {
+                        let ev = format!("onView:{}", view.id);
+                        let list = idx.entry(ev).or_default();
+                        if !list.contains(&ext_id) {
+                            list.push(ext_id.clone());
+                        }
+                    }
+                }
+            }
         }
 
         Ok(loaded)
