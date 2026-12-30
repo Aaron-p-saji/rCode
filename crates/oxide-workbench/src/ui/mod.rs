@@ -24,6 +24,7 @@ pub mod settings_store;
 pub mod settings_view;
 pub mod snap_layouts;
 pub mod theme_bridge;
+pub mod view_layout;
 
 pub use app::{launch_desktop_app, OxideDesktopApp};
 pub use auxiliary_bar::{AuxiliaryBarOutcome, AuxiliaryBarState, AuxiliaryTab};

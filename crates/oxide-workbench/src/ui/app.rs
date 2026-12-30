@@ -59,6 +59,10 @@ use crate::ui::search_view::SearchViewState;
 use crate::ui::settings_store::SettingsStore;
 use crate::ui::settings_view::{EditorPreferences, SettingsScope, SettingsViewState};
 use crate::ui::theme_bridge::{build_highlighted_layout_job_with_find, ResolvedUiPalette};
+use crate::ui::view_layout::{
+    builtin_container_title, ActiveViewDrag, ViewContainerLocation, ViewLayoutStore,
+    BUILTIN_CONTAINER_IDS,
+};
 use crate::{
     audit_workbench_accessibility, ActivityView, DebugSessionStatus, GitProService, GitRepoStatus,
     LaunchConfiguration, OxideWorkbench, PanelTab, QuickPickCategory, QuickPickItem,
@@ -211,6 +215,13 @@ pub struct OxideDesktopApp {
     native_webviews: NativeWebviewHost,
     resolving_webviews: std::collections::HashSet<String>,
     active_webview_target: Option<NativeWebviewTarget>,
+
+    // VS Code `ViewDescriptorService` persistent view placement & drag-and-drop (`T137`)
+    view_layout: ViewLayoutStore,
+    active_view_drag: Option<ActiveViewDrag>,
+    activity_bar_ctx_target_id: Option<String>,
+    active_aux_container: Option<String>,
+    dock_tab_ctx_menu: Option<(String, ViewContainerLocation, egui::Pos2, u64)>,
 }
 
 impl OxideDesktopApp {
@@ -352,6 +363,11 @@ impl OxideDesktopApp {
             native_webviews: NativeWebviewHost::default(),
             resolving_webviews: std::collections::HashSet::new(),
             active_webview_target: None,
+            view_layout: ViewLayoutStore::load(),
+            active_view_drag: None,
+            activity_bar_ctx_target_id: None,
+            active_aux_container: None,
+            dock_tab_ctx_menu: None,
         };
         app.refresh_git_status();
         app.sync_active_editor_from_model();
@@ -703,12 +719,32 @@ impl OxideDesktopApp {
     }
 
     fn switch_activity(&mut self, view: ActivityView) {
+        let id = activity_view_to_id(&view);
+        let loc = self.view_layout.location_of(&id);
         if let Ok(mut l) = self.workbench.layout.write() {
-            l.active_activity = view.clone();
-            l.primary_sidebar_visible = true;
+            match loc {
+                ViewContainerLocation::Sidebar => {
+                    l.active_activity = view.clone();
+                    l.primary_sidebar_visible = true;
+                }
+                ViewContainerLocation::AuxiliaryBar => {
+                    self.active_aux_container = Some(id);
+                    l.secondary_sidebar_visible = true;
+                }
+                ViewContainerLocation::Panel => {
+                    l.active_panel = PanelTab::Custom(id);
+                    l.panel_visible = true;
+                }
+            }
         }
-        if view == ActivityView::SourceControl {
+        if view == ActivityView::SourceControl || view == ActivityView::GitGraph {
             self.refresh_git_status();
+            if let Some(root) = self.git_repo_root() {
+                self.git_pro.refresh_graph(&root);
+                if view == ActivityView::GitGraph {
+                    self.git_pro.refresh_pro_views(&root);
+                }
+            }
         }
     }
 
@@ -1133,6 +1169,8 @@ impl OxideDesktopApp {
         self.ext_gear_menu = None;
         self.activity_bar_ctx_menu = None;
         self.activity_bar_ctx_submenu = 0;
+        self.activity_bar_ctx_target_id = None;
+        self.dock_tab_ctx_menu = None;
         self.header_menu.close();
         self.editor_ctx_menu.close();
         self.snap_layouts.close();
@@ -1475,6 +1513,12 @@ impl OxideDesktopApp {
                 id: "view.toggleTerminal".into(),
                 label: "View: Toggle Integrated Terminal".into(),
                 description: Some("Ctrl+`".into()),
+                category: QuickPickCategory::Command,
+            },
+            QuickPickItem {
+                id: "workbench.action.resetViewLocations".into(),
+                label: "View: Reset View Locations".into(),
+                description: Some("Restore all moved & reordered views".into()),
                 category: QuickPickCategory::Command,
             },
             QuickPickItem {
@@ -2569,6 +2613,13 @@ impl OxideDesktopApp {
             "workbench.action.toggleStatusbarVisibility" => {
                 self.prefs.status_bar_visible = !self.prefs.status_bar_visible;
             }
+            "workbench.action.resetViewLocations" => {
+                self.view_layout.reset_all();
+                self.active_aux_container = None;
+                if let Ok(mut n) = self.workbench.notifications.write() {
+                    n.info("Reset all view container locations & order to VS Code defaults.");
+                }
+            }
             "markdown.showPreview" => {
                 if self.is_active_document_markdown() {
                     self.center_mode = ActiveCenterTab::File;
@@ -2774,9 +2825,10 @@ impl OxideDesktopApp {
             }
         }
 
-        // Escape cancels pending chords, closes Find widget, and dismisses all active popups
+        // Escape cancels pending chords, active view drag, closes Find widget, and dismisses popups
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.pending_chord = None;
+            self.active_view_drag = None;
             if self.find_widget.visible {
                 self.find_widget.close();
             }
@@ -3262,8 +3314,10 @@ impl OxideDesktopApp {
             });
     }
 
-    /// Dynamic VS Code Activity Bar (`activitybarPart.ts`) supporting installed `.rvx` extension
-    /// sidebar containers, right-click customization menu, compact size, top/hidden modes & side swap.
+    /// Dynamic VS Code Activity Bar (`activitybarPart.ts` + `compositeBar.ts`) supporting:
+    /// - Drag-and-drop vertical reordering of built-in AND installed `.rvx` extension icons
+    /// - Drag-and-drop cross-workspace placement into Secondary Side Bar or Bottom Panel
+    /// - Real extension SVG/PNG logos + VS Code right-click customization & Move menus.
     fn render_activity_bar(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
         if self.activity_bar_position != ActivityBarPosition::Side {
             return;
@@ -3276,6 +3330,10 @@ impl OxideDesktopApp {
         let bp_count = self.workbench.debug.list_breakpoints().len();
         let ext_count = self.workbench.ext_host.list_extensions().len();
         let ext_containers = discover_extension_activity_containers(&self.workbench);
+        let all_ids = self.all_view_container_ids_with(&ext_containers);
+        let sidebar_ids = self
+            .view_layout
+            .ordered_ids_for(ViewContainerLocation::Sidebar, &all_ids);
 
         let (current_view, sidebar_visible) = self
             .workbench
@@ -3291,6 +3349,8 @@ impl OxideDesktopApp {
         } else {
             SidePanel::left("oxide_activity_bar")
         };
+
+        let mut reorder_op: Option<(String, String, bool)> = None;
 
         panel
             .resizable(false)
@@ -3314,74 +3374,148 @@ impl OxideDesktopApp {
                     );
                 }
 
-                // Right-click anywhere on the Activity Bar opens the Screenshot 1 context menu!
-                let bg_right_click = ctx.input(|i| {
-                    i.pointer.secondary_clicked()
-                        && i.pointer
-                            .interact_pos()
-                            .is_some_and(|p| rect.contains(p))
-                });
-                if bg_right_click {
-                    if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
-                        self.dismiss_all_popups();
-                        self.activity_bar_ctx_menu = Some((pos, u64::MAX));
-                        self.activity_bar_ctx_submenu = 0;
-                    }
-                }
-
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                let mut item_right_clicked = false;
+                let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+                let pointer_released = ctx.input(|i| i.pointer.primary_released());
 
-                let entries = [
-                    (
-                        "explorer",
-                        Codicon::Explorer,
-                        "Explorer (Ctrl+Shift+E)",
-                        ActivityView::Explorer,
-                        0,
-                    ),
-                    (
-                        "search",
-                        Codicon::Search,
-                        "Search (Ctrl+Shift+F)",
-                        ActivityView::Search,
-                        0,
-                    ),
-                    (
-                        "scm",
-                        Codicon::SourceControl,
-                        "Source Control (Ctrl+Shift+G)",
-                        ActivityView::SourceControl,
-                        git_changes,
-                    ),
-                    (
-                        "debug",
-                        Codicon::RunAndDebug,
-                        "Run and Debug (Ctrl+Shift+D)",
-                        ActivityView::RunAndDebug,
-                        bp_count,
-                    ),
-                    (
-                        "extensions",
-                        Codicon::Extensions,
-                        "Extensions Marketplace (Ctrl+Shift+X)",
-                        ActivityView::Extensions,
-                        ext_count,
-                    ),
-                    (
-                        "gitgraph",
-                        Codicon::GitGraphIcon,
-                        "Git Graph & History (Commits, Blame, Stashes, Worktrees & Compare)",
-                        ActivityView::GitGraph,
-                        0,
-                    ),
-                ];
-
-                for (item_key, icon, tip, view, badge) in entries {
-                    if self.hidden_activity_items.contains(item_key) {
+                for id in &sidebar_ids {
+                    let hide_key = if builtin_container_title(id).is_some() {
+                        id.clone()
+                    } else {
+                        format!("ext:{id}")
+                    };
+                    if self.hidden_activity_items.contains(&hide_key) {
                         continue;
                     }
+
+                    let view = view_id_to_activity_view(id);
                     let selected = sidebar_visible && current_view == view;
-                    if activity_bar_icon_button(ui, icon, tip, selected, badge, palette).clicked() {
+                    let title = self.container_title_with(id, &ext_containers);
+
+                    let resp = match id.as_str() {
+                        "explorer" => activity_bar_icon_button(
+                            ui,
+                            Codicon::Explorer,
+                            "Explorer (Ctrl+Shift+E) — Drag to reorder or move",
+                            selected,
+                            0,
+                            palette,
+                        ),
+                        "search" => activity_bar_icon_button(
+                            ui,
+                            Codicon::Search,
+                            "Search (Ctrl+Shift+F) — Drag to reorder or move",
+                            selected,
+                            0,
+                            palette,
+                        ),
+                        "scm" => activity_bar_icon_button(
+                            ui,
+                            Codicon::SourceControl,
+                            "Source Control (Ctrl+Shift+G) — Drag to reorder or move",
+                            selected,
+                            git_changes,
+                            palette,
+                        ),
+                        "debug" => activity_bar_icon_button(
+                            ui,
+                            Codicon::RunAndDebug,
+                            "Run and Debug (Ctrl+Shift+D) — Drag to reorder or move",
+                            selected,
+                            bp_count,
+                            palette,
+                        ),
+                        "extensions" => activity_bar_icon_button(
+                            ui,
+                            Codicon::Extensions,
+                            "Extensions Marketplace (Ctrl+Shift+X) — Drag to reorder or move",
+                            selected,
+                            ext_count,
+                            palette,
+                        ),
+                        "gitgraph" => activity_bar_icon_button(
+                            ui,
+                            Codicon::GitGraphIcon,
+                            "Git Graph & History — Drag to reorder or move",
+                            selected,
+                            0,
+                            palette,
+                        ),
+                        _ => {
+                            let Some(container) =
+                                ext_containers.iter().find(|c| c.container_id == *id)
+                            else {
+                                continue;
+                            };
+                            let tex = self
+                                .ext_activity_icons
+                                .entry(container.container_id.clone())
+                                .or_insert_with(|| {
+                                    load_container_icon_texture(ctx, &self.workbench, container)
+                                })
+                                .as_ref();
+                            extension_activity_bar_button(
+                                ui, container, tex, selected, rail_w, on_right, palette,
+                            )
+                        }
+                    };
+
+                    // Start drag-and-drop gesture on primary pointer drag
+                    if resp.drag_started_by(egui::PointerButton::Primary) {
+                        if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                            self.dismiss_all_popups();
+                            self.active_view_drag = Some(ActiveViewDrag {
+                                container_id: id.clone(),
+                                title: title.clone(),
+                                source_location: ViewContainerLocation::Sidebar,
+                                start_pos: p,
+                                active: false,
+                            });
+                        }
+                    }
+
+                    // Show crisp VS Code 2px `#0078D4` insertion bar when dragging over this icon
+                    if let Some(drag) = &self.active_view_drag {
+                        if drag.active && drag.container_id != *id {
+                            if let Some(p) = pointer_pos {
+                                if resp.rect.contains(p) {
+                                    let insert_after = p.y >= resp.rect.center().y;
+                                    let line_y = if insert_after {
+                                        resp.rect.max.y - 1.0
+                                    } else {
+                                        resp.rect.min.y + 1.0
+                                    };
+                                    ui.painter().line_segment(
+                                        [
+                                            pos2(resp.rect.min.x + 4.0, line_y),
+                                            pos2(resp.rect.max.x - 4.0, line_y),
+                                        ],
+                                        Stroke::new(2.5_f32, palette.accent),
+                                    );
+                                    if pointer_released {
+                                        reorder_op = Some((
+                                            drag.container_id.clone(),
+                                            id.clone(),
+                                            insert_after,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if resp.secondary_clicked() {
+                        if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                            self.dismiss_all_popups();
+                            self.activity_bar_ctx_menu = Some((pos, u64::MAX));
+                            self.activity_bar_ctx_submenu = 0;
+                            self.activity_bar_ctx_target_id = Some(id.clone());
+                            item_right_clicked = true;
+                        }
+                    }
+
+                    if resp.clicked() {
                         self.dismiss_all_popups();
                         if let Ok(mut l) = self.workbench.layout.write() {
                             if l.active_activity == view {
@@ -3403,35 +3537,20 @@ impl OxideDesktopApp {
                     }
                 }
 
-                // Dynamic `.rvx` Extension Activity Bar Containers (auto-added on install!)
-                for container in &ext_containers {
-                    let hide_key = format!("ext:{}", container.container_id);
-                    if self.hidden_activity_items.contains(&hide_key) {
-                        continue;
-                    }
-                    let tex = self
-                        .ext_activity_icons
-                        .entry(container.container_id.clone())
-                        .or_insert_with(|| {
-                            load_container_icon_texture(ctx, &self.workbench, container)
-                        })
-                        .as_ref();
-
-                    let view = ActivityView::Custom(container.container_id.clone());
-                    let selected = sidebar_visible && current_view == view;
-                    if extension_activity_bar_button(
-                        ui, container, tex, selected, rail_w, on_right, palette,
-                    )
-                    .clicked()
-                    {
-                        self.dismiss_all_popups();
-                        if let Ok(mut l) = self.workbench.layout.write() {
-                            if l.active_activity == view {
-                                l.primary_sidebar_visible = !l.primary_sidebar_visible;
-                            } else {
-                                l.active_activity = view;
-                                l.primary_sidebar_visible = true;
-                            }
+                // Right-click on empty Activity Bar space opens general Activity Bar menu
+                if !item_right_clicked {
+                    let bg_right_click = ctx.input(|i| {
+                        i.pointer.secondary_clicked()
+                            && i.pointer
+                                .interact_pos()
+                                .is_some_and(|p| rect.contains(p))
+                    });
+                    if bg_right_click {
+                        if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                            self.dismiss_all_popups();
+                            self.activity_bar_ctx_menu = Some((pos, u64::MAX));
+                            self.activity_bar_ctx_submenu = 0;
+                            self.activity_bar_ctx_target_id = None;
                         }
                     }
                 }
@@ -3476,6 +3595,17 @@ impl OxideDesktopApp {
                     }
                 });
             });
+
+        if let Some((dragged_id, target_id, insert_after)) = reorder_op {
+            self.view_layout.reorder_within(
+                ViewContainerLocation::Sidebar,
+                &dragged_id,
+                &target_id,
+                insert_after,
+                &all_ids,
+            );
+            self.active_view_drag = None;
+        }
     }
 
     /// Authentic VS Code Activity Bar Right-Click Context Menu (`activitybarPart.ts` — Screenshot 1).
@@ -3507,6 +3637,11 @@ impl OxideDesktopApp {
         let mut toggle_key: Option<String> = None;
         let mut toggle_accounts = false;
         let mut swap_sidebar_side = false;
+        let mut move_step_op: Option<(String, isize)> = None;
+        let mut move_loc_op: Option<(String, ViewContainerLocation)> = None;
+        let mut reset_all_views = false;
+        let target_id = self.activity_bar_ctx_target_id.clone();
+        let all_ids = self.all_view_container_ids_with(&ext_containers);
 
         let main_resp = egui::Area::new(egui::Id::new("oxide_activity_bar_context_menu"))
             .order(egui::Order::Foreground)
@@ -3527,6 +3662,66 @@ impl OxideDesktopApp {
                         ui.set_min_width(menu_w);
                         ui.set_max_width(menu_w);
                         ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+
+                        if let Some(tid) = &target_id {
+                            let tname = self.container_title_with(tid, &ext_containers);
+                            if manage_menu_row(
+                                ui,
+                                &format!("    Move '{tname}' Up"),
+                                "",
+                                false,
+                                palette,
+                            )
+                            .clicked()
+                            {
+                                move_step_op = Some((tid.clone(), -1));
+                                close_menu = true;
+                            }
+                            if manage_menu_row(
+                                ui,
+                                &format!("    Move '{tname}' Down"),
+                                "",
+                                false,
+                                palette,
+                            )
+                            .clicked()
+                            {
+                                move_step_op = Some((tid.clone(), 1));
+                                close_menu = true;
+                            }
+                            if manage_menu_row(
+                                ui,
+                                "    Move to Secondary Side Bar",
+                                "",
+                                false,
+                                palette,
+                            )
+                            .clicked()
+                            {
+                                move_loc_op =
+                                    Some((tid.clone(), ViewContainerLocation::AuxiliaryBar));
+                                close_menu = true;
+                            }
+                            if manage_menu_row(ui, "    Move to Bottom Panel", "", false, palette)
+                                .clicked()
+                            {
+                                move_loc_op = Some((tid.clone(), ViewContainerLocation::Panel));
+                                close_menu = true;
+                            }
+                            if manage_menu_row(
+                                ui,
+                                "    Reset All View Locations",
+                                "",
+                                false,
+                                palette,
+                            )
+                            .clicked()
+                            {
+                                reset_all_views = true;
+                                close_menu = true;
+                            }
+                            ui.separator();
+                        }
 
                         let builtins = [
                             ("explorer", "Explorer", "Ctrl+Shift+E"),
@@ -3681,6 +3876,17 @@ impl OxideDesktopApp {
             sub_rect = Some(sr.response.rect);
         }
 
+        if let Some((tid, delta)) = move_step_op {
+            self.view_layout
+                .move_step(ViewContainerLocation::Sidebar, &tid, delta, &all_ids);
+        }
+        if let Some((tid, dest)) = move_loc_op {
+            self.move_container_to_location(&tid, dest);
+        }
+        if reset_all_views {
+            self.view_layout.reset_all();
+            self.active_aux_container = None;
+        }
         if let Some(k) = toggle_key {
             if !self.hidden_activity_items.remove(&k) {
                 self.hidden_activity_items.insert(k);
@@ -3708,6 +3914,554 @@ impl OxideDesktopApp {
         if close_menu {
             self.activity_bar_ctx_menu = None;
             self.activity_bar_ctx_submenu = 0;
+            self.activity_bar_ctx_target_id = None;
+        }
+    }
+
+    /// Returns all currently available view container IDs (built-in + mounted `.rvx` extensions).
+    fn all_view_container_ids_with(
+        &self,
+        ext_containers: &[crate::ui::extension_sidebar::ExtensionActivityContainer],
+    ) -> Vec<String> {
+        let mut ids: Vec<String> = BUILTIN_CONTAINER_IDS
+            .iter()
+            .map(|id| (*id).to_string())
+            .collect();
+        for c in ext_containers {
+            if !ids.contains(&c.container_id) {
+                ids.push(c.container_id.clone());
+            }
+        }
+        ids
+    }
+
+    /// Resolves the human-readable title for any built-in or `.rvx` extension container ID.
+    fn container_title_with(
+        &self,
+        id: &str,
+        ext_containers: &[crate::ui::extension_sidebar::ExtensionActivityContainer],
+    ) -> String {
+        if let Some(title) = builtin_container_title(id) {
+            return title.to_string();
+        }
+        ext_containers
+            .iter()
+            .find(|c| c.container_id == id)
+            .map(|c| c.title.clone())
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    /// Moves any built-in or `.rvx` extension container to `dest` (`Primary Side Bar`,
+    /// `Secondary Side Bar`, or `Bottom Panel`), persists `views.json`, and focuses it cleanly.
+    fn move_container_to_location(&mut self, id: &str, dest: ViewContainerLocation) {
+        let ext_containers = discover_extension_activity_containers(&self.workbench);
+        let all_ids = self.all_view_container_ids_with(&ext_containers);
+        let title = self.container_title_with(id, &ext_containers);
+
+        self.view_layout.move_to_location(id, dest, None, &all_ids);
+
+        let sidebar_ids = self
+            .view_layout
+            .ordered_ids_for(ViewContainerLocation::Sidebar, &all_ids);
+        let aux_ids = self
+            .view_layout
+            .ordered_ids_for(ViewContainerLocation::AuxiliaryBar, &all_ids);
+
+        // Keep Secondary Side Bar active container valid if we moved out of AuxiliaryBar
+        if dest != ViewContainerLocation::AuxiliaryBar
+            && self.active_aux_container.as_deref() == Some(id)
+        {
+            self.active_aux_container = aux_ids.first().cloned();
+        }
+
+        if let Ok(mut l) = self.workbench.layout.write() {
+            // If we moved the currently active Primary Side Bar view away, pick the first remaining one
+            if dest != ViewContainerLocation::Sidebar
+                && activity_view_to_id(&l.active_activity) == id
+            {
+                if let Some(next_id) = sidebar_ids.first() {
+                    l.active_activity = view_id_to_activity_view(next_id);
+                }
+            }
+            // If we moved the currently active Bottom Panel custom tab away, fall back to Terminal
+            if dest != ViewContainerLocation::Panel && l.active_panel == PanelTab::Custom(id.into())
+            {
+                l.active_panel = PanelTab::Terminal;
+            }
+
+            // Reveal & activate the container in its new destination region
+            match dest {
+                ViewContainerLocation::Sidebar => {
+                    l.active_activity = view_id_to_activity_view(id);
+                    l.primary_sidebar_visible = true;
+                }
+                ViewContainerLocation::AuxiliaryBar => {
+                    self.active_aux_container = Some(id.to_string());
+                    l.secondary_sidebar_visible = true;
+                }
+                ViewContainerLocation::Panel => {
+                    l.active_panel = PanelTab::Custom(id.to_string());
+                    l.panel_visible = true;
+                }
+            }
+        }
+
+        if id == "scm" || id == "gitgraph" {
+            self.refresh_git_status();
+            if let Some(root) = self.git_repo_root() {
+                self.git_pro.refresh_graph(&root);
+                if id == "gitgraph" {
+                    self.git_pro.refresh_pro_views(&root);
+                }
+            }
+        }
+
+        if let Ok(mut n) = self.workbench.notifications.write() {
+            n.info(format!("Moved '{title}' to {}.", dest.label()));
+        }
+    }
+
+    /// Unified renderer for any built-in or `.rvx` extension view container so it works
+    /// identically whether docked in Primary Side Bar, Secondary Side Bar, OR Bottom Panel!
+    fn render_view_container_body(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        palette: &ResolvedUiPalette,
+        container_id: &str,
+    ) {
+        match view_id_to_activity_view(container_id) {
+            ActivityView::Explorer => self.render_explorer_panel(ctx, ui, palette),
+            ActivityView::Search => self.render_search_panel(ctx, ui, palette),
+            ActivityView::SourceControl => {
+                let gl_outcome = egui::Frame::new()
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| self.render_git_panel(ui, palette))
+                    .inner;
+                self.apply_git_pro_outcome(ctx, gl_outcome);
+            }
+            ActivityView::RunAndDebug => {
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| self.render_debug_panel(ui, palette));
+            }
+            ActivityView::Extensions => {
+                let active_det_id = self
+                    .active_ext_detail
+                    .as_ref()
+                    .map(|d| d.extension_id.clone());
+                let ext_outcome = egui::Frame::new()
+                    .inner_margin(Margin::symmetric(8, 8))
+                    .show(ui, |ui| {
+                        self.marketplace.render_sidebar(
+                            ui,
+                            palette,
+                            &self.workbench,
+                            &self.handler,
+                            &self.rt_handle,
+                            &self.settings_store,
+                            active_det_id.as_deref(),
+                        )
+                    })
+                    .inner;
+                if let Some(id) = ext_outcome.activate_id {
+                    self.activate_extension_async(id);
+                }
+                if let Some(id) = ext_outcome.open_installed_detail {
+                    self.open_installed_extension_detail(&id);
+                }
+                if let Some(item) = ext_outcome.open_marketplace_detail {
+                    self.open_marketplace_extension_detail(&item);
+                }
+                if let Some((id, anchor)) = ext_outcome.open_gear_menu {
+                    self.dismiss_all_popups();
+                    self.ext_gear_menu = Some((id, anchor, u64::MAX));
+                }
+                if let Some(theme_id) = ext_outcome.apply_color_theme {
+                    self.workbench.set_active_theme(&theme_id);
+                    self.settings_store.set_key(
+                        SettingsScope::User,
+                        "workbench.colorTheme",
+                        serde_json::Value::String(theme_id),
+                        &self.workbench,
+                    );
+                }
+            }
+            ActivityView::GitGraph => {
+                let repo_root = self.git_repo_root();
+                let active_rel = self.active_file_repo_rel_path();
+                let sidebar_ctx = crate::ui::git_pro_view::GitLensSidebarCtx {
+                    repo_root: repo_root.as_deref(),
+                    active_rel_path: active_rel.as_deref(),
+                    active_cursor_line: self.active_cursor_line,
+                    inline_blame_on: self.prefs.gitlens_current_line_blame,
+                    heatmap_on: self.prefs.gitlens_heatmap_gutter,
+                };
+                let gl_outcome = egui::Frame::new()
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        self.git_pro
+                            .render_gitlens_sidebar(ui, palette, sidebar_ctx)
+                    })
+                    .inner;
+                self.apply_git_pro_outcome(ctx, gl_outcome);
+            }
+            ActivityView::Custom(cid) => {
+                let containers = discover_extension_activity_containers(&self.workbench);
+                if let Some(container) = containers.iter().find(|c| c.container_id == cid) {
+                    let out =
+                        render_extension_sidebar_panel(ui, container, &self.workbench, palette);
+                    if let Some(ext_id) = out.activate_extension {
+                        self.activate_extension_async(ext_id);
+                    }
+                    if let Some((ext_id, view_id, title)) = out.resolve_webview_view {
+                        self.ensure_webview_view_resolved(ext_id, view_id, title, false);
+                    }
+                    if let Some((handle, view_id, rect)) = out.webview_viewport {
+                        self.active_webview_target = Some(NativeWebviewTarget {
+                            handle,
+                            view_id,
+                            rect,
+                        });
+                    }
+                    if let Some(cmd_id) = out.run_command {
+                        self.execute_extension_command_async(cmd_id);
+                    }
+                    if let Some(ext_id) = out.open_extension_settings {
+                        self.settings_view.filter_for_extension(&ext_id);
+                        self.settings_tab_open = true;
+                        self.center_mode = ActiveCenterTab::Settings;
+                    }
+                    if let Some(ext_id) = out.open_extension_detail {
+                        self.open_installed_extension_detail(&ext_id);
+                    }
+                } else {
+                    egui::Frame::new()
+                        .inner_margin(Margin::symmetric(12, 12))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Extension view container was uninstalled.")
+                                    .size(12.0)
+                                    .color(palette.muted_fg),
+                            );
+                        });
+                }
+            }
+        }
+    }
+
+    /// Right-click context menu on any moved container tab in Secondary Side Bar or Bottom Panel.
+    fn render_dock_tab_context_menu(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
+        let Some((cid, loc, anchor, opened_frame)) = self.dock_tab_ctx_menu.clone() else {
+            return;
+        };
+        let frame_nr = ctx.cumulative_pass_nr();
+        if opened_frame == u64::MAX {
+            self.dock_tab_ctx_menu = Some((cid.clone(), loc, anchor, frame_nr));
+        }
+
+        let ext_containers = discover_extension_activity_containers(&self.workbench);
+        let all_ids = self.all_view_container_ids_with(&ext_containers);
+        let title = self.container_title_with(&cid, &ext_containers);
+        let sr = ctx.screen_rect();
+        let menu_w = 228.0;
+        let menu_x = anchor.x.min(sr.max.x - menu_w - 8.0).max(4.0);
+        let menu_y = anchor.y.min(sr.max.y - 230.0).max(38.0);
+
+        let mut close_menu = false;
+        let mut step_delta: Option<isize> = None;
+        let mut move_dest: Option<ViewContainerLocation> = None;
+        let mut do_reset_one = false;
+        let mut do_reset_all = false;
+
+        let resp = egui::Area::new(egui::Id::new("oxide_dock_tab_context_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2(menu_x, menu_y))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(0x25, 0x25, 0x26))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x45, 0x45, 0x45)))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::symmetric(4, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(menu_w - 8.0);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+
+                        let row = |ui: &mut egui::Ui, label: &str| -> bool {
+                            let (r, resp) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 24.0),
+                                Sense::click(),
+                            );
+                            if resp.hovered() {
+                                ui.painter().rect_filled(
+                                    r,
+                                    CornerRadius::same(3),
+                                    Color32::from_rgb(0x04, 0x39, 0x5E),
+                                );
+                            }
+                            ui.painter().text(
+                                pos2(r.min.x + 12.0, r.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                label,
+                                FontId::proportional(12.0),
+                                if resp.hovered() {
+                                    Color32::WHITE
+                                } else {
+                                    palette.editor_fg
+                                },
+                            );
+                            resp.clicked()
+                        };
+
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(format!("  {title}"))
+                                .size(11.0)
+                                .strong()
+                                .color(palette.muted_fg),
+                        );
+                        ui.add_space(2.0);
+                        ui.separator();
+
+                        if row(ui, "Move Left") {
+                            step_delta = Some(-1);
+                            close_menu = true;
+                        }
+                        if row(ui, "Move Right") {
+                            step_delta = Some(1);
+                            close_menu = true;
+                        }
+                        ui.separator();
+                        if loc != ViewContainerLocation::Sidebar
+                            && row(ui, "Move to Primary Side Bar")
+                        {
+                            move_dest = Some(ViewContainerLocation::Sidebar);
+                            close_menu = true;
+                        }
+                        if loc != ViewContainerLocation::AuxiliaryBar
+                            && row(ui, "Move to Secondary Side Bar")
+                        {
+                            move_dest = Some(ViewContainerLocation::AuxiliaryBar);
+                            close_menu = true;
+                        }
+                        if loc != ViewContainerLocation::Panel && row(ui, "Move to Bottom Panel") {
+                            move_dest = Some(ViewContainerLocation::Panel);
+                            close_menu = true;
+                        }
+                        ui.separator();
+                        if row(ui, "Reset Location") {
+                            do_reset_one = true;
+                            close_menu = true;
+                        }
+                        if row(ui, "Reset All View Locations") {
+                            do_reset_all = true;
+                            close_menu = true;
+                        }
+                    });
+            });
+
+        if let Some(delta) = step_delta {
+            self.view_layout.move_step(loc, &cid, delta, &all_ids);
+        }
+        if let Some(dest) = move_dest {
+            self.move_container_to_location(&cid, dest);
+        }
+        if do_reset_one {
+            self.view_layout.reset_container(&cid);
+            self.move_container_to_location(&cid, ViewContainerLocation::Sidebar);
+        }
+        if do_reset_all {
+            self.view_layout.reset_all();
+            self.active_aux_container = None;
+            if let Ok(mut l) = self.workbench.layout.write() {
+                if matches!(l.active_panel, PanelTab::Custom(_)) {
+                    l.active_panel = PanelTab::Terminal;
+                }
+            }
+        }
+
+        if opened_frame != u64::MAX && frame_nr > opened_frame {
+            let clicked_outside = ctx.input(|i| {
+                (i.pointer.primary_pressed() || i.pointer.secondary_pressed())
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|p| !resp.response.rect.contains(p))
+            });
+            if clicked_outside {
+                close_menu = true;
+            }
+        }
+        if close_menu {
+            self.dock_tab_ctx_menu = None;
+        }
+    }
+
+    /// VS Code `CompositeDragAndDrop` cross-workspace drop overlay (`T137`).
+    /// Drag any Activity Bar icon (built-in or installed `.rvx` extension), Secondary Side Bar tab,
+    /// or Bottom Panel view tab and drop it onto `Primary Side Bar`, `Secondary Side Bar`, or
+    /// `Bottom Panel` — works even when Secondary Side Bar or Bottom Panel is currently collapsed!
+    fn render_view_drag_overlay(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
+        let Some(drag) = self.active_view_drag.as_mut() else {
+            return;
+        };
+
+        let (pointer_down, pointer_pos) =
+            ctx.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
+
+        if !drag.active {
+            if let Some(p) = pointer_pos {
+                if (p - drag.start_pos).length() > 6.0 {
+                    drag.active = true;
+                }
+            }
+            if !pointer_down {
+                self.active_view_drag = None;
+                return;
+            }
+            if !drag.active {
+                return;
+            }
+        }
+
+        let drag_snapshot = drag.clone();
+        let sr = ctx.screen_rect();
+        let work_top = sr.min.y + 35.0;
+        let work_bottom = (sr.max.y - 22.0).max(work_top + 120.0);
+        let side_w = (sr.width() * 0.22).clamp(180.0, 270.0);
+        let panel_h = ((work_bottom - work_top) * 0.30).clamp(130.0, 250.0);
+
+        let left_zone = Rect::from_min_max(
+            pos2(sr.min.x, work_top),
+            pos2(sr.min.x + side_w, work_bottom),
+        );
+        let right_zone = Rect::from_min_max(
+            pos2(sr.max.x - side_w, work_top),
+            pos2(sr.max.x, work_bottom),
+        );
+        let (primary_zone, aux_zone) = if self.primary_sidebar_on_right {
+            (right_zone, left_zone)
+        } else {
+            (left_zone, right_zone)
+        };
+        let panel_zone = Rect::from_min_max(
+            pos2(left_zone.max.x + 8.0, work_bottom - panel_h),
+            pos2(
+                (right_zone.min.x - 8.0).max(left_zone.max.x + 120.0),
+                work_bottom,
+            ),
+        );
+
+        let zones = [
+            (ViewContainerLocation::Sidebar, primary_zone),
+            (ViewContainerLocation::AuxiliaryBar, aux_zone),
+            (ViewContainerLocation::Panel, panel_zone),
+        ];
+
+        let hovered_dest = pointer_pos.and_then(|p| {
+            zones
+                .iter()
+                .find(|(loc, rect)| *loc != drag_snapshot.source_location && rect.contains(p))
+                .map(|(loc, _)| *loc)
+        });
+
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::new("oxide_view_dnd_overlay"),
+        ));
+
+        for (loc, rect) in &zones {
+            if *loc == drag_snapshot.source_location {
+                continue;
+            }
+            let is_hovered = hovered_dest == Some(*loc);
+            let fill = if is_hovered {
+                Color32::from_rgba_unmultiplied(0x00, 0x78, 0xD4, 52)
+            } else {
+                Color32::from_rgba_unmultiplied(0x00, 0x78, 0xD4, 16)
+            };
+            let stroke_col = if is_hovered {
+                palette.accent
+            } else {
+                Color32::from_rgba_unmultiplied(0x00, 0x78, 0xD4, 105)
+            };
+            painter.rect_filled(*rect, CornerRadius::same(4), fill);
+            painter.rect_stroke(
+                *rect,
+                CornerRadius::same(4),
+                Stroke::new(if is_hovered { 2.0_f32 } else { 1.0_f32 }, stroke_col),
+                egui::StrokeKind::Inside,
+            );
+
+            let badge_text = if is_hovered {
+                format!("Drop in {}", loc.label())
+            } else {
+                loc.label().to_string()
+            };
+            let pill_w = (badge_text.len() as f32 * 7.2 + 24.0).clamp(116.0, rect.width() - 16.0);
+            let pill = Rect::from_center_size(rect.center(), vec2(pill_w, 28.0));
+            painter.rect_filled(
+                pill,
+                CornerRadius::same(4),
+                if is_hovered {
+                    palette.accent
+                } else {
+                    Color32::from_rgba_unmultiplied(0x1E, 0x1E, 0x1E, 225)
+                },
+            );
+            painter.rect_stroke(
+                pill,
+                CornerRadius::same(4),
+                Stroke::new(1.0_f32, stroke_col),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                pill.center(),
+                egui::Align2::CENTER_CENTER,
+                badge_text,
+                FontId::proportional(11.5),
+                Color32::WHITE,
+            );
+        }
+
+        // Floating drag chip attached to cursor
+        if let Some(p) = pointer_pos {
+            let chip_text = if let Some(dest) = hovered_dest {
+                format!("{}  ->  {}", drag_snapshot.title, dest.label())
+            } else {
+                drag_snapshot.title.clone()
+            };
+            let chip_w = (chip_text.len() as f32 * 7.0 + 24.0).clamp(96.0, 320.0);
+            let chip = Rect::from_min_size(p + vec2(14.0, 12.0), vec2(chip_w, 26.0));
+            painter.rect_filled(
+                chip,
+                CornerRadius::same(4),
+                Color32::from_rgb(0x25, 0x25, 0x26),
+            );
+            painter.rect_stroke(
+                chip,
+                CornerRadius::same(4),
+                Stroke::new(1.5_f32, palette.accent),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                chip.center(),
+                egui::Align2::CENTER_CENTER,
+                chip_text,
+                FontId::proportional(11.5),
+                Color32::WHITE,
+            );
+        }
+
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        ctx.request_repaint();
+
+        if !pointer_down {
+            let finished = self.active_view_drag.take();
+            if let (Some(drag), Some(dest)) = (finished, hovered_dest) {
+                if dest != drag.source_location {
+                    self.move_container_to_location(&drag.container_id, dest);
+                }
+            }
         }
     }
 
@@ -3827,130 +4581,8 @@ impl OxideDesktopApp {
                     ui.separator();
                 }
 
-                match active_view {
-                    ActivityView::Explorer => self.render_explorer_panel(ctx, ui, palette),
-                    ActivityView::Search => self.render_search_panel(ctx, ui, palette),
-                    ActivityView::SourceControl => {
-                        let gl_outcome = egui::Frame::new()
-                            .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| self.render_git_panel(ui, palette))
-                            .inner;
-                        self.apply_git_pro_outcome(ctx, gl_outcome);
-                    }
-                    ActivityView::RunAndDebug => {
-                        egui::Frame::new()
-                            .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| self.render_debug_panel(ui, palette));
-                    }
-                    ActivityView::Extensions => {
-                        let active_det_id = self
-                            .active_ext_detail
-                            .as_ref()
-                            .map(|d| d.extension_id.clone());
-                        let ext_outcome = egui::Frame::new()
-                            .inner_margin(Margin::symmetric(8, 8))
-                            .show(ui, |ui| {
-                                self.marketplace.render_sidebar(
-                                    ui,
-                                    palette,
-                                    &self.workbench,
-                                    &self.handler,
-                                    &self.rt_handle,
-                                    &self.settings_store,
-                                    active_det_id.as_deref(),
-                                )
-                            })
-                            .inner;
-                        if let Some(id) = ext_outcome.activate_id {
-                            self.activate_extension_async(id);
-                        }
-                        if let Some(id) = ext_outcome.open_installed_detail {
-                            self.open_installed_extension_detail(&id);
-                        }
-                        if let Some(item) = ext_outcome.open_marketplace_detail {
-                            self.open_marketplace_extension_detail(&item);
-                        }
-                        if let Some((id, anchor)) = ext_outcome.open_gear_menu {
-                            self.dismiss_all_popups();
-                            self.ext_gear_menu = Some((id, anchor, u64::MAX));
-                        }
-                        if let Some(theme_id) = ext_outcome.apply_color_theme {
-                            self.workbench.set_active_theme(&theme_id);
-                            self.settings_store.set_key(
-                                SettingsScope::User,
-                                "workbench.colorTheme",
-                                serde_json::Value::String(theme_id),
-                                &self.workbench,
-                            );
-                        }
-                    }
-                    ActivityView::GitGraph => {
-                        let repo_root = self.git_repo_root();
-                        let active_rel = self.active_file_repo_rel_path();
-                        let sidebar_ctx = crate::ui::git_pro_view::GitLensSidebarCtx {
-                            repo_root: repo_root.as_deref(),
-                            active_rel_path: active_rel.as_deref(),
-                            active_cursor_line: self.active_cursor_line,
-                            inline_blame_on: self.prefs.gitlens_current_line_blame,
-                            heatmap_on: self.prefs.gitlens_heatmap_gutter,
-                        };
-                        let gl_outcome = egui::Frame::new()
-                            .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                self.git_pro
-                                    .render_gitlens_sidebar(ui, palette, sidebar_ctx)
-                            })
-                            .inner;
-                        self.apply_git_pro_outcome(ctx, gl_outcome);
-                    }
-                    ActivityView::Custom(container_id) => {
-                        let containers = discover_extension_activity_containers(&self.workbench);
-                        if let Some(container) =
-                            containers.iter().find(|c| c.container_id == container_id)
-                        {
-                            let out = render_extension_sidebar_panel(
-                                ui,
-                                container,
-                                &self.workbench,
-                                palette,
-                            );
-                            if let Some(ext_id) = out.activate_extension {
-                                self.activate_extension_async(ext_id);
-                            }
-                            if let Some((ext_id, view_id, title)) = out.resolve_webview_view {
-                                self.ensure_webview_view_resolved(ext_id, view_id, title, false);
-                            }
-                            if let Some((handle, view_id, rect)) = out.webview_viewport {
-                                self.active_webview_target = Some(NativeWebviewTarget {
-                                    handle,
-                                    view_id,
-                                    rect,
-                                });
-                            }
-                            if let Some(cmd_id) = out.run_command {
-                                self.execute_extension_command_async(cmd_id);
-                            }
-                            if let Some(ext_id) = out.open_extension_settings {
-                                self.settings_view.filter_for_extension(&ext_id);
-                                self.settings_tab_open = true;
-                                self.center_mode = ActiveCenterTab::Settings;
-                            }
-                            if let Some(ext_id) = out.open_extension_detail {
-                                self.open_installed_extension_detail(&ext_id);
-                            }
-                        } else {
-                            egui::Frame::new()
-                                .inner_margin(Margin::symmetric(12, 12))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new("Extension view container was uninstalled.")
-                                            .size(12.0)
-                                            .color(palette.muted_fg),
-                                    );
-                                });
-                        }
-                    }
-                }
+                let active_id = activity_view_to_id(&active_view);
+                self.render_view_container_body(ctx, ui, palette, &active_id);
 
                 // Authentic VS Code 4px interactive Sash on inner border (drag to resize, double-click resets)
                 let sash_x = if on_right {
@@ -4061,7 +4693,8 @@ impl OxideDesktopApp {
         }
     }
 
-    /// Right Secondary Side Bar (`AuxiliaryBarPart` — Antigravity, Claude Code & Extension Views).
+    /// Right Secondary Side Bar (`AuxiliaryBarPart`) hosting both moved built-in/extension
+    /// containers (via drag-and-drop or context menu) and built-in Antigravity/Claude Code slots.
     fn render_secondary_sidebar(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
         let visible = self
             .workbench
@@ -4073,11 +4706,31 @@ impl OxideDesktopApp {
             return;
         }
 
+        let ext_containers = discover_extension_activity_containers(&self.workbench);
+        let all_ids = self.all_view_container_ids_with(&ext_containers);
+        let aux_ids = self
+            .view_layout
+            .ordered_ids_for(ViewContainerLocation::AuxiliaryBar, &all_ids);
+        if let Some(cur) = &self.active_aux_container {
+            if !aux_ids.contains(cur) {
+                self.active_aux_container = aux_ids.first().cloned();
+            }
+        } else if !aux_ids.is_empty() {
+            self.active_aux_container = aux_ids.first().cloned();
+        }
+
         let root = self.workspace_root();
         let mut outcome = Default::default();
+        let mut close_aux = false;
         let max_w = (ctx.screen_rect().width() * 0.48).max(280.0);
         self.secondary_sidebar_width = self.secondary_sidebar_width.clamp(220.0, max_w);
-        SidePanel::right("oxide_secondary_sidebar")
+        let aux_side_panel = if self.primary_sidebar_on_right {
+            SidePanel::left("oxide_secondary_sidebar")
+        } else {
+            SidePanel::right("oxide_secondary_sidebar")
+        };
+
+        aux_side_panel
             .resizable(false)
             .exact_width(self.secondary_sidebar_width)
             .frame(
@@ -4089,13 +4742,149 @@ impl OxideDesktopApp {
                 let panel_rect = ui.max_rect();
                 ui.set_clip_rect(panel_rect);
                 ui.set_max_width(panel_rect.width());
-                outcome = self
-                    .auxiliary_bar
-                    .render(ui, ctx, palette, &self.workbench, &root);
 
+                if !aux_ids.is_empty() {
+                    let mut aux_reorder_op: Option<(String, String, bool)> = None;
+                    let (aux_ptr_pos, aux_ptr_released) = ctx.input(|i| {
+                        (i.pointer.interact_pos(), i.pointer.primary_released())
+                    });
+                    // Composite tab bar for containers placed in Secondary Side Bar (draggable + right-clickable!)
+                    egui::Frame::new()
+                        .fill(palette.sidebar_bg)
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                                for cid in &aux_ids {
+                                    let title = self.container_title_with(cid, &ext_containers);
+                                    let active =
+                                        self.active_aux_container.as_deref() == Some(cid.as_str());
+                                    let resp = ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(&title).size(12.0).color(if active {
+                                                    Color32::WHITE
+                                                } else {
+                                                    palette.muted_fg
+                                                }),
+                                            )
+                                            .sense(Sense::click_and_drag()),
+                                        )
+                                        .on_hover_text(
+                                            "Drag to reorder or move across workspace, or right-click for options",
+                                        );
+                                    if active {
+                                        ui.painter().line_segment(
+                                            [
+                                                pos2(resp.rect.min.x, resp.rect.max.y + 4.0),
+                                                pos2(resp.rect.max.x, resp.rect.max.y + 4.0),
+                                            ],
+                                            Stroke::new(1.5_f32, palette.accent),
+                                        );
+                                    }
+                                    if let Some(drag) = &self.active_view_drag {
+                                        if drag.active && drag.container_id != *cid {
+                                            if let Some(p) = aux_ptr_pos {
+                                                if resp.rect.expand(4.0).contains(p) {
+                                                    let insert_after = p.x >= resp.rect.center().x;
+                                                    let line_x = if insert_after {
+                                                        resp.rect.max.x + 2.0
+                                                    } else {
+                                                        resp.rect.min.x - 2.0
+                                                    };
+                                                    ui.painter().line_segment(
+                                                        [
+                                                            pos2(line_x, resp.rect.min.y),
+                                                            pos2(line_x, resp.rect.max.y),
+                                                        ],
+                                                        Stroke::new(2.0_f32, palette.accent),
+                                                    );
+                                                    if aux_ptr_released {
+                                                        aux_reorder_op = Some((
+                                                            drag.container_id.clone(),
+                                                            cid.clone(),
+                                                            insert_after,
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if resp.clicked() {
+                                        self.active_aux_container = Some(cid.clone());
+                                    }
+                                    if resp.drag_started_by(egui::PointerButton::Primary) {
+                                        if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                                            self.dismiss_all_popups();
+                                            self.active_view_drag = Some(ActiveViewDrag {
+                                                container_id: cid.clone(),
+                                                title: title.clone(),
+                                                source_location:
+                                                    ViewContainerLocation::AuxiliaryBar,
+                                                start_pos: p,
+                                                active: false,
+                                            });
+                                        }
+                                    }
+                                    if resp.secondary_clicked() {
+                                        if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                                            self.dismiss_all_popups();
+                                            self.dock_tab_ctx_menu = Some((
+                                                cid.clone(),
+                                                ViewContainerLocation::AuxiliaryBar,
+                                                p,
+                                                u64::MAX,
+                                            ));
+                                        }
+                                    }
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if icon_button(
+                                        ui,
+                                        Codicon::CloseX,
+                                        20.0,
+                                        13.0,
+                                        "Hide Secondary Side Bar (Ctrl+Alt+B)",
+                                        palette.muted_fg,
+                                        palette.hover_bg,
+                                    )
+                                    .clicked()
+                                    {
+                                        close_aux = true;
+                                    }
+                                });
+                            });
+                        });
+                    if let Some((dragged_id, target_id, insert_after)) = aux_reorder_op {
+                        self.view_layout.reorder_within(
+                            ViewContainerLocation::AuxiliaryBar,
+                            &dragged_id,
+                            &target_id,
+                            insert_after,
+                            &all_ids,
+                        );
+                        self.active_aux_container = Some(dragged_id);
+                        self.active_view_drag = None;
+                    }
+                    ui.separator();
+
+                    if let Some(cid) = self.active_aux_container.clone() {
+                        self.render_view_container_body(ctx, ui, palette, &cid);
+                    }
+                } else {
+                    outcome = self
+                        .auxiliary_bar
+                        .render(ui, ctx, palette, &self.workbench, &root);
+                }
+
+                let sash_x = if self.primary_sidebar_on_right {
+                    panel_rect.max.x
+                } else {
+                    panel_rect.min.x
+                };
                 let sash_rect = Rect::from_min_max(
-                    pos2(panel_rect.min.x - 2.0, panel_rect.min.y),
-                    pos2(panel_rect.min.x + 3.0, panel_rect.max.y),
+                    pos2(sash_x - 2.0, panel_rect.min.y),
+                    pos2(sash_x + 3.0, panel_rect.max.y),
                 );
                 let sash_resp = ui.interact(
                     sash_rect,
@@ -4106,21 +4895,31 @@ impl OxideDesktopApp {
                     ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                     ui.painter().line_segment(
                         [
-                            pos2(panel_rect.min.x + 1.0, panel_rect.min.y),
-                            pos2(panel_rect.min.x + 1.0, panel_rect.max.y),
+                            pos2(sash_x, panel_rect.min.y),
+                            pos2(sash_x, panel_rect.max.y),
                         ],
                         Stroke::new(2.0_f32, palette.accent),
                     );
                 }
                 if sash_resp.dragged() {
-                    self.secondary_sidebar_width = (self.secondary_sidebar_width
-                        - sash_resp.drag_delta().x)
-                        .clamp(220.0, max_w);
+                    let dx = if self.primary_sidebar_on_right {
+                        sash_resp.drag_delta().x
+                    } else {
+                        -sash_resp.drag_delta().x
+                    };
+                    self.secondary_sidebar_width =
+                        (self.secondary_sidebar_width + dx).clamp(220.0, max_w);
                 }
                 if sash_resp.double_clicked() {
                     self.secondary_sidebar_width = 340.0;
                 }
             });
+
+        if close_aux {
+            if let Ok(mut l) = self.workbench.layout.write() {
+                l.secondary_sidebar_visible = false;
+            }
+        }
 
         if let Some((ext_id, view_id, title)) = outcome.resolve_webview_view {
             self.ensure_webview_view_resolved(ext_id, view_id, title, false);
@@ -4900,6 +5699,71 @@ impl OxideDesktopApp {
                                 ui.add_space(10.0);
                             }
 
+                            // Dynamically docked view containers placed in Bottom Panel (`T137`)
+                            let ext_c_panel =
+                                discover_extension_activity_containers(&self.workbench);
+                            let all_panel_ids = self.all_view_container_ids_with(&ext_c_panel);
+                            let panel_moved_ids = self
+                                .view_layout
+                                .ordered_ids_for(ViewContainerLocation::Panel, &all_panel_ids);
+                            for cid in &panel_moved_ids {
+                                let title = self.container_title_with(cid, &ext_c_panel);
+                                let tab = PanelTab::Custom(cid.clone());
+                                let sel = active_panel == tab;
+                                let resp = ui
+                                    .add(
+                                        egui::Label::new(RichText::new(&title).size(11.5).color(
+                                            if sel {
+                                                Color32::WHITE
+                                            } else {
+                                                palette.muted_fg
+                                            },
+                                        ))
+                                        .sense(Sense::click_and_drag()),
+                                    )
+                                    .on_hover_text(
+                                        "Drag to move to Side Bar or right-click for options",
+                                    );
+                                if sel {
+                                    ui.painter().line_segment(
+                                        [
+                                            pos2(resp.rect.min.x, resp.rect.max.y + 3.0),
+                                            pos2(resp.rect.max.x, resp.rect.max.y + 3.0),
+                                        ],
+                                        Stroke::new(1.5_f32, palette.accent),
+                                    );
+                                }
+                                if resp.clicked() {
+                                    if let Ok(mut l) = self.workbench.layout.write() {
+                                        l.active_panel = tab;
+                                    }
+                                }
+                                if resp.drag_started_by(egui::PointerButton::Primary) {
+                                    if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                                        self.dismiss_all_popups();
+                                        self.active_view_drag = Some(ActiveViewDrag {
+                                            container_id: cid.clone(),
+                                            title: title.clone(),
+                                            source_location: ViewContainerLocation::Panel,
+                                            start_pos: p,
+                                            active: false,
+                                        });
+                                    }
+                                }
+                                if resp.secondary_clicked() {
+                                    if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                                        self.dismiss_all_popups();
+                                        self.dock_tab_ctx_menu = Some((
+                                            cid.clone(),
+                                            ViewContainerLocation::Panel,
+                                            p,
+                                            u64::MAX,
+                                        ));
+                                    }
+                                }
+                                ui.add_space(10.0);
+                            }
+
                             // Right-aligned Panel toolbar (`+`, Clear, Trash, Maximize `^`/`v`, `×`)
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
@@ -4992,7 +5856,7 @@ impl OxideDesktopApp {
                         });
                         ui.add_space(6.0);
 
-                        self.render_bottom_panel_body(ui, palette, &active_panel);
+                        self.render_bottom_panel_body(ctx, ui, palette, &active_panel);
                     });
 
                 // Paint crisp top border / `#0078D4` hover highlight over the top sash line
@@ -5015,6 +5879,7 @@ impl OxideDesktopApp {
 
     fn render_bottom_panel_body(
         &mut self,
+        ctx: &egui::Context,
         ui: &mut egui::Ui,
         palette: &ResolvedUiPalette,
         active_panel: &PanelTab,
@@ -5342,7 +6207,9 @@ impl OxideDesktopApp {
                     }
                 }
             }
-            PanelTab::Custom(_) => {}
+            PanelTab::Custom(container_id) => {
+                self.render_view_container_body(ctx, ui, palette, container_id);
+            }
         }
     }
 
@@ -9398,8 +10265,10 @@ impl eframe::App for OxideDesktopApp {
 
         self.render_manage_gear_popup(ctx, &palette);
         self.render_activity_bar_context_menu(ctx, &palette);
+        self.render_dock_tab_context_menu(ctx, &palette);
         self.render_extension_gear_menu(ctx, &palette);
         self.render_header_and_editor_menus(ctx, &palette);
+        self.render_view_drag_overlay(ctx, &palette);
         if self
             .snap_layouts
             .render_flyout(ctx, &palette, &mut self.is_maximized)
@@ -9412,12 +10281,14 @@ impl eframe::App for OxideDesktopApp {
         self.render_notifications(ctx, &palette);
 
         // Sync native embedded OS WebView2/WKWebView child window (auto-hides when any egui
-        // popup, menu, quick pick, modal, or snap layout is open so overlays never clip behind it!)
+        // popup, menu, quick pick, modal, drag overlay, or snap layout is open!)
         let webview_occluded = self.quick_access_open
             || self.status_pick.is_open()
             || self.manage_menu_open
             || self.ext_gear_menu.is_some()
             || self.activity_bar_ctx_menu.is_some()
+            || self.dock_tab_ctx_menu.is_some()
+            || self.active_view_drag.as_ref().is_some_and(|d| d.active)
             || self.header_menu.is_open()
             || self.editor_ctx_menu.is_open()
             || self.snap_layouts.open
@@ -9496,6 +10367,30 @@ pub fn launch_desktop_app(
 fn clamp_bottom_panel_height(current: f32, drag_delta_y: f32, screen_height: f32) -> f32 {
     let max_h = (screen_height * 0.72).max(180.0);
     (current - drag_delta_y).clamp(110.0, max_h)
+}
+
+fn view_id_to_activity_view(id: &str) -> ActivityView {
+    match id {
+        "explorer" => ActivityView::Explorer,
+        "search" => ActivityView::Search,
+        "scm" => ActivityView::SourceControl,
+        "debug" => ActivityView::RunAndDebug,
+        "extensions" => ActivityView::Extensions,
+        "gitgraph" => ActivityView::GitGraph,
+        other => ActivityView::Custom(other.to_string()),
+    }
+}
+
+fn activity_view_to_id(view: &ActivityView) -> String {
+    match view {
+        ActivityView::Explorer => "explorer".to_string(),
+        ActivityView::Search => "search".to_string(),
+        ActivityView::SourceControl => "scm".to_string(),
+        ActivityView::RunAndDebug => "debug".to_string(),
+        ActivityView::Extensions => "extensions".to_string(),
+        ActivityView::GitGraph => "gitgraph".to_string(),
+        ActivityView::Custom(id) => id.clone(),
+    }
 }
 
 #[cfg(test)]
