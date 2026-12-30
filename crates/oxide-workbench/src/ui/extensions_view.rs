@@ -7,12 +7,12 @@
 //! - Collapsible **INSTALLED** section with Tier badges, **Activate**, **Apply Theme**,
 //!   and a full `.rvx` Capability & Security Audit modal.
 
-use crate::ui::icons::{icon_button, inline_icon, Codicon};
+use crate::ui::icons::{icon_button, paint_codicon, Codicon};
 use crate::ui::theme_bridge::ResolvedUiPalette;
 use crate::OxideWorkbench;
 use egui::{
-    pos2, vec2, Align, Color32, CornerRadius, Key, Layout, Margin, Rect, RichText, ScrollArea,
-    Stroke, Ui,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Rect, RichText,
+    ScrollArea, Sense, Stroke, Ui,
 };
 use oxide_ext_converter::{
     ConvertedExtension, ExecutionTier, ExtensionHandler, PullRequest, RegistrySearchItem,
@@ -362,20 +362,23 @@ impl ExtensionsMarketplaceState {
         if direct_id.contains('.') && !direct_id.contains(' ') {
             ui.add_space(4.0);
             let is_busy = self.installing_ids.contains(&direct_id);
-            let btn = egui::Button::new(
-                RichText::new(if is_busy {
-                    format!("Installing {direct_id}...")
-                } else {
-                    format!("Direct Install: {direct_id}")
-                })
-                .size(11.5)
-                .color(Color32::WHITE),
-            )
-            .fill(palette.button_bg)
-            .stroke(Stroke::NONE);
+            let label_txt = if is_busy {
+                format!("Installing {}...", truncate_ellipsis(&direct_id, 24))
+            } else {
+                format!("Install {}", truncate_ellipsis(&direct_id, 26))
+            };
+            let btn = egui::Button::new(RichText::new(label_txt).size(11.5).color(Color32::WHITE))
+                .fill(palette.button_bg)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(2));
             if ui
-                .add_enabled(!is_busy, btn)
-                .on_hover_text("Pull directly via API and convert .vsix -> .rvx")
+                .add_enabled(
+                    !is_busy,
+                    btn.min_size(vec2(ui.available_width().max(80.0), 24.0)),
+                )
+                .on_hover_text(format!(
+                    "Pull '{direct_id}' directly via API and convert .vsix -> .rvx"
+                ))
                 .clicked()
             {
                 self.trigger_install(direct_id, handler, rt);
@@ -397,89 +400,101 @@ impl ExtensionsMarketplaceState {
 
         let mut install_request: Option<String> = None;
 
-        ScrollArea::vertical().show(ui, |ui| {
-            // --- Section 1: INSTALLED ---
-            egui::CollapsingHeader::new(
-                RichText::new(format!("INSTALLED ({})", installed.len()))
-                    .size(11.0)
-                    .strong()
-                    .color(palette.muted_fg),
-            )
-            .default_open(true)
+        ScrollArea::vertical()
+            .id_salt("oxide_extensions_sidebar_scroll")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                if installed.is_empty() {
-                    ui.label(
-                        RichText::new("No .rvx extensions installed yet.")
-                            .size(11.5)
-                            .color(palette.muted_fg),
-                    );
-                } else {
-                    let mut sorted = installed.clone();
-                    sorted.sort_by(|a, b| a.manifest.extension_id.cmp(&b.manifest.extension_id));
-                    for ext in &sorted {
-                        self.render_installed_card(ui, palette, workbench, ext, on_activate);
-                        ui.add_space(4.0);
-                    }
-                }
-            });
+                let list_w = ui.available_width().max(140.0);
+                ui.set_max_width(list_w);
 
-            ui.add_space(6.0);
-
-            // --- Section 2: MARKETPLACE RESULTS ---
-            let mp_header = if self.search_in_flight {
-                "OPEN VSX MARKETPLACE (Searching...)".to_string()
-            } else {
-                format!("OPEN VSX MARKETPLACE ({})", self.search_results.len())
-            };
-            egui::CollapsingHeader::new(
-                RichText::new(mp_header)
-                    .size(11.0)
-                    .strong()
-                    .color(palette.muted_fg),
-            )
-            .default_open(true)
-            .show(ui, |ui| {
-                if let Some(err) = &self.search_error {
-                    ui.label(
-                        RichText::new(format!("Search offline/error: {err}"))
-                            .size(11.0)
-                            .color(Color32::from_rgb(0xF8, 0x71, 0x71)),
-                    );
-                } else if self.search_in_flight {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
+                // --- Section 1: INSTALLED ---
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("INSTALLED ({})", installed.len()))
+                        .size(11.0)
+                        .strong()
+                        .color(palette.muted_fg),
+                )
+                .default_open(true)
+                .show(ui, |ui| {
+                    if installed.is_empty() {
                         ui.label(
-                            RichText::new("Querying Open VSX registry...")
+                            RichText::new("No .rvx extensions installed yet.")
                                 .size(11.5)
                                 .color(palette.muted_fg),
                         );
-                    });
-                } else if self.search_results.is_empty() {
-                    ui.label(
-                        RichText::new("Type a keyword and press Enter to search Open VSX.")
-                            .size(11.5)
-                            .color(palette.muted_fg),
-                    );
-                } else {
-                    for item in &self.search_results {
-                        let ext_id = item.extension_id();
-                        let already = installed_ids.contains(&ext_id.to_ascii_lowercase());
-                        let busy = self.installing_ids.contains(&ext_id);
-                        if let Some(req) = render_marketplace_card(ui, palette, item, already, busy)
-                        {
-                            install_request = Some(req);
+                    } else {
+                        let mut sorted = installed.clone();
+                        sorted
+                            .sort_by(|a, b| a.manifest.extension_id.cmp(&b.manifest.extension_id));
+                        for ext in &sorted {
+                            self.render_installed_card(ui, palette, workbench, ext, on_activate);
                         }
-                        ui.add_space(4.0);
                     }
-                }
+                });
+
+                ui.add_space(4.0);
+
+                // --- Section 2: MARKETPLACE RESULTS ---
+                let mp_header = if self.search_in_flight {
+                    "OPEN VSX MARKETPLACE (Searching...)".to_string()
+                } else {
+                    format!("OPEN VSX MARKETPLACE ({})", self.search_results.len())
+                };
+                egui::CollapsingHeader::new(
+                    RichText::new(mp_header)
+                        .size(11.0)
+                        .strong()
+                        .color(palette.muted_fg),
+                )
+                .default_open(true)
+                .show(ui, |ui| {
+                    if let Some(err) = &self.search_error {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Search offline/error: {err}"))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(0xF8, 0x71, 0x71)),
+                            )
+                            .wrap(),
+                        );
+                    } else if self.search_in_flight {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Querying Open VSX...")
+                                    .size(11.5)
+                                    .color(palette.muted_fg),
+                            );
+                        });
+                    } else if self.search_results.is_empty() {
+                        ui.label(
+                            RichText::new("Type a keyword to search Open VSX.")
+                                .size(11.5)
+                                .color(palette.muted_fg),
+                        );
+                    } else {
+                        for item in &self.search_results {
+                            let ext_id = item.extension_id();
+                            let already = installed_ids.contains(&ext_id.to_ascii_lowercase());
+                            let busy = self.installing_ids.contains(&ext_id);
+                            if let Some(req) =
+                                render_marketplace_card(ui, palette, item, already, busy)
+                            {
+                                install_request = Some(req);
+                            }
+                        }
+                    }
+                });
             });
-        });
 
         if let Some(id) = install_request {
             self.trigger_install(id, handler, rt);
         }
     }
 
+    /// Flat 68px VS Code installed extension row modeled on
+    /// `microsoft/vscode/src/vs/workbench/contrib/extensions/browser/extensionsList.ts`.
+    /// Strictly clipped to `ui.available_width()` so it NEVER widens the sidebar!
     fn render_installed_card(
         &mut self,
         ui: &mut Ui,
@@ -489,103 +504,216 @@ impl ExtensionsMarketplaceState {
         on_activate: &mut Option<String>,
     ) {
         let ext_id = &ext.manifest.extension_id;
-        egui::Frame::new()
-            .fill(palette.editor_bg.gamma_multiply(0.85))
-            .stroke(Stroke::new(1.0_f32, palette.border))
-            .corner_radius(CornerRadius::same(3))
-            .inner_margin(6.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    paint_monogram_avatar(ui, &ext.manifest.publisher);
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(&ext.manifest.display_name)
-                                    .size(12.5)
-                                    .strong()
-                                    .color(palette.editor_fg),
-                            );
-                            ui.label(
-                                RichText::new(format!("v{}", ext.manifest.version))
-                                    .size(10.5)
-                                    .color(palette.muted_fg),
-                            );
-                        });
-                        ui.label(
-                            RichText::new(format!(
-                                "{} | {}",
-                                ext_id,
-                                short_tier_label(ext.manifest.execution_tier)
-                            ))
-                            .size(10.5)
-                            .color(palette.muted_fg),
-                        );
-                    });
-                });
+        let row_w = ui.available_width().max(140.0);
+        let (row_rect, row_resp) = ui.allocate_exact_size(vec2(row_w, 68.0), Sense::hover());
 
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    match &ext.state {
-                        ExtensionState::Active => {
-                            inline_icon(
-                                ui,
-                                Codicon::Check,
-                                12.0,
-                                Color32::from_rgb(0x4E, 0xC9, 0xB0),
-                            );
-                            ui.label(
-                                RichText::new("ACTIVE")
-                                    .size(10.5)
-                                    .strong()
-                                    .color(Color32::from_rgb(0x4E, 0xC9, 0xB0)),
-                            );
-                        }
-                        ExtensionState::Failed(msg) => {
-                            inline_icon(
-                                ui,
-                                Codicon::ErrorCircle,
-                                12.0,
-                                Color32::from_rgb(0xF1, 0x4C, 0x4C),
-                            );
-                            ui.label(
-                                RichText::new("FAILED")
-                                    .size(10.5)
-                                    .strong()
-                                    .color(Color32::from_rgb(0xF1, 0x4C, 0x4C)),
-                            )
-                            .on_hover_text(msg);
-                        }
-                        _ => {
-                            let btn = egui::Button::new(
-                                RichText::new("Activate").size(10.5).color(Color32::WHITE),
-                            )
-                            .fill(palette.button_bg)
-                            .stroke(Stroke::NONE);
-                            if ui.add(btn).clicked() {
-                                *on_activate = Some(ext_id.clone());
-                            }
-                        }
-                    }
+        let hovered = row_resp.hovered()
+            || ui
+                .ctx()
+                .pointer_hover_pos()
+                .is_some_and(|p| row_rect.contains(p));
+        if hovered {
+            ui.painter()
+                .rect_filled(row_rect, CornerRadius::same(3), palette.hover_bg);
+        }
+        // Subtle bottom hairline separator
+        ui.painter().line_segment(
+            [
+                pos2(row_rect.min.x + 6.0, row_rect.max.y),
+                pos2(row_rect.max.x - 6.0, row_rect.max.y),
+            ],
+            Stroke::new(1.0_f32, palette.border.gamma_multiply(0.55)),
+        );
 
-                    // If this extension contributed a Color Theme, offer 1-click Apply Theme!
-                    if let Some(first_theme) = ext.contributes.themes.first() {
-                        if ui
-                            .small_button("Apply Theme")
-                            .on_hover_text(format!("Switch theme to {}", first_theme.label))
-                            .clicked()
-                        {
-                            let theme_id = first_theme.id.as_deref().unwrap_or(&first_theme.label);
-                            workbench.set_active_theme(theme_id);
-                        }
-                    }
+        // Left 34x34 monogram avatar
+        let avatar_rect = Rect::from_min_size(
+            pos2(row_rect.min.x + 4.0, row_rect.center().y - 17.0),
+            vec2(34.0, 34.0),
+        );
+        paint_monogram_avatar_in(ui.painter(), avatar_rect, &ext.manifest.publisher);
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Audit").clicked() {
-                            self.inspected_ext_id = Some(ext_id.clone());
-                        }
-                    });
-                });
-            });
+        let text_left = avatar_rect.max.x + 8.0;
+        let right_edge = row_rect.max.x - 4.0;
+
+        // Line 1: Bold Display Name (left, clipped) + Version (right)
+        let ver_str = format!("v{}", ext.manifest.version);
+        let ver_w = 46.0_f32;
+        ui.painter().text(
+            pos2(right_edge, row_rect.min.y + 13.0),
+            Align2::RIGHT_CENTER,
+            &ver_str,
+            FontId::proportional(10.5),
+            palette.muted_fg,
+        );
+        let title_clip = Rect::from_min_max(
+            pos2(text_left, row_rect.min.y + 3.0),
+            pos2(
+                (right_edge - ver_w).max(text_left + 20.0),
+                row_rect.min.y + 23.0,
+            ),
+        );
+        ui.painter().with_clip_rect(title_clip).text(
+            pos2(text_left, row_rect.min.y + 13.0),
+            Align2::LEFT_CENTER,
+            &ext.manifest.display_name,
+            FontId::proportional(12.5),
+            palette.editor_fg,
+        );
+
+        // Line 2: Extension ID + Execution Tier (single-line clipped)
+        let sub_clip = Rect::from_min_max(
+            pos2(text_left, row_rect.min.y + 23.0),
+            pos2(right_edge, row_rect.min.y + 40.0),
+        );
+        ui.painter().with_clip_rect(sub_clip).text(
+            pos2(text_left, row_rect.min.y + 31.0),
+            Align2::LEFT_CENTER,
+            format!(
+                "{} · {}",
+                ext_id,
+                short_tier_label(ext.manifest.execution_tier)
+            ),
+            FontId::proportional(11.0),
+            palette.muted_fg,
+        );
+
+        // Line 3: Status/Actions row (Activate / Apply Theme / Audit Gear — always inside right_edge!)
+        let row3_y = row_rect.min.y + 52.0;
+
+        // Far-right Audit gear button (exact VS Code extension manage gear!)
+        let gear_r = Rect::from_center_size(pos2(right_edge - 10.0, row3_y), vec2(20.0, 20.0));
+        let gear_resp = ui.interact(
+            gear_r,
+            ui.id().with(("ext_audit_gear", ext_id)),
+            Sense::click(),
+        );
+        if gear_resp.hovered() {
+            ui.painter()
+                .rect_filled(gear_r, CornerRadius::same(3), palette.selection_bg);
+        }
+        paint_codicon(
+            ui.painter(),
+            Rect::from_center_size(gear_r.center(), vec2(13.0, 13.0)),
+            Codicon::Settings,
+            palette.muted_fg,
+        );
+        if gear_resp
+            .on_hover_text("Inspect .rvx Capability & Security Audit")
+            .clicked()
+        {
+            self.inspected_ext_id = Some(ext_id.clone());
+        }
+
+        let mut action_right = gear_r.min.x - 4.0;
+
+        // Optional 1-click Apply Theme pill
+        if let Some(first_theme) = ext.contributes.themes.first() {
+            let theme_w = 50.0_f32;
+            if action_right - theme_w > text_left + 44.0 {
+                let tr = Rect::from_min_max(
+                    pos2(action_right - theme_w, row3_y - 9.0),
+                    pos2(action_right, row3_y + 9.0),
+                );
+                let tresp = ui.interact(
+                    tr,
+                    ui.id().with(("ext_apply_theme", ext_id)),
+                    Sense::click(),
+                );
+                let bg = if tresp.hovered() {
+                    palette.button_hover_bg
+                } else {
+                    palette.hover_bg
+                };
+                ui.painter().rect_filled(tr, CornerRadius::same(2), bg);
+                ui.painter().text(
+                    tr.center(),
+                    Align2::CENTER_CENTER,
+                    "Theme",
+                    FontId::proportional(10.5),
+                    palette.editor_fg,
+                );
+                if tresp
+                    .on_hover_text(format!("Apply Color Theme: {}", first_theme.label))
+                    .clicked()
+                {
+                    let theme_id = first_theme.id.as_deref().unwrap_or(&first_theme.label);
+                    workbench.set_active_theme(theme_id);
+                }
+                action_right = tr.min.x - 4.0;
+            }
+        }
+
+        // Left status or Activate pill
+        match &ext.state {
+            ExtensionState::Active => {
+                paint_codicon(
+                    ui.painter(),
+                    Rect::from_center_size(pos2(text_left + 6.0, row3_y), vec2(12.0, 12.0)),
+                    Codicon::Check,
+                    Color32::from_rgb(0x4E, 0xC9, 0xB0),
+                );
+                ui.painter().text(
+                    pos2(text_left + 16.0, row3_y),
+                    Align2::LEFT_CENTER,
+                    "Active",
+                    FontId::proportional(10.5),
+                    Color32::from_rgb(0x4E, 0xC9, 0xB0),
+                );
+            }
+            ExtensionState::Failed(msg) => {
+                let fail_r = Rect::from_min_max(
+                    pos2(text_left, row3_y - 9.0),
+                    pos2((text_left + 58.0).min(action_right), row3_y + 9.0),
+                );
+                paint_codicon(
+                    ui.painter(),
+                    Rect::from_center_size(pos2(text_left + 6.0, row3_y), vec2(12.0, 12.0)),
+                    Codicon::ErrorCircle,
+                    Color32::from_rgb(0xF1, 0x4C, 0x4C),
+                );
+                ui.painter().text(
+                    pos2(text_left + 16.0, row3_y),
+                    Align2::LEFT_CENTER,
+                    "Failed",
+                    FontId::proportional(10.5),
+                    Color32::from_rgb(0xF1, 0x4C, 0x4C),
+                );
+                let _ = ui
+                    .interact(
+                        fail_r,
+                        ui.id().with(("ext_fail_tip", ext_id)),
+                        Sense::hover(),
+                    )
+                    .on_hover_text(msg);
+            }
+            _ => {
+                let act_r = Rect::from_min_max(
+                    pos2(text_left, row3_y - 9.0),
+                    pos2((text_left + 56.0).min(action_right), row3_y + 9.0),
+                );
+                let aresp = ui.interact(
+                    act_r,
+                    ui.id().with(("ext_activate", ext_id)),
+                    Sense::click(),
+                );
+                let bg = if aresp.hovered() {
+                    palette.button_hover_bg
+                } else {
+                    palette.button_bg
+                };
+                ui.painter().rect_filled(act_r, CornerRadius::same(2), bg);
+                ui.painter().text(
+                    act_r.center(),
+                    Align2::CENTER_CENTER,
+                    "Activate",
+                    FontId::proportional(10.5),
+                    Color32::WHITE,
+                );
+                if aresp.clicked() {
+                    *on_activate = Some(ext_id.clone());
+                }
+            }
+        }
     }
 
     /// Renders the Capability & Security Audit Inspector Modal when an extension's `Audit` button is clicked.
@@ -666,6 +794,8 @@ impl ExtensionsMarketplaceState {
     }
 }
 
+/// Authentic 72px VS Code Extension List Row (`extensionsList.ts` `EXTENSION_LIST_ELEMENT_HEIGHT = 72`).
+/// Strictly constrained to `ui.available_width()` with exact rect clipping — NEVER expands sidebar width!
 fn render_marketplace_card(
     ui: &mut Ui,
     palette: &ResolvedUiPalette,
@@ -681,91 +811,174 @@ fn render_marketplace_card(
         .filter(|s| !s.is_empty())
         .unwrap_or(&item.name);
     let desc = item.description.as_deref().unwrap_or("");
-    let short_desc: String = if desc.chars().count() > 84 {
-        format!("{}...", desc.chars().take(84).collect::<String>())
-    } else {
-        desc.to_string()
-    };
 
-    egui::Frame::new()
-        .fill(palette.editor_bg.gamma_multiply(0.75))
-        .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(3))
-        .inner_margin(6.0)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                paint_monogram_avatar(ui, &item.namespace);
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(title)
-                                .size(12.5)
-                                .strong()
-                                .color(palette.editor_fg),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format_downloads(item.download_count))
-                                    .size(10.0)
-                                    .color(palette.muted_fg),
-                            );
-                            inline_icon(ui, Codicon::CloudDownload, 11.0, palette.muted_fg);
-                        });
-                    });
-                    if !short_desc.is_empty() {
-                        ui.label(RichText::new(short_desc).size(11.0).color(palette.muted_fg));
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("{} v{}", item.namespace, item.version))
-                                .size(10.5)
-                                .color(palette.muted_fg),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if already_installed {
-                                ui.label(
-                                    RichText::new("Installed")
-                                        .size(10.5)
-                                        .strong()
-                                        .color(Color32::from_rgb(0x4E, 0xC9, 0xB0)),
-                                );
-                                inline_icon(
-                                    ui,
-                                    Codicon::Check,
-                                    11.0,
-                                    Color32::from_rgb(0x4E, 0xC9, 0xB0),
-                                );
-                            } else if installing {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(
-                                        RichText::new("Installing...")
-                                            .size(10.5)
-                                            .color(palette.accent),
-                                    );
-                                });
-                            } else {
-                                let btn = egui::Button::new(
-                                    RichText::new("Install").size(10.5).color(Color32::WHITE),
-                                )
-                                .fill(palette.button_bg)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(2));
-                                if ui.add(btn).clicked() {
-                                    install_clicked = Some(ext_id.clone());
-                                }
-                            }
-                        });
-                    });
-                });
-            });
-        });
+    let row_w = ui.available_width().max(140.0);
+    let (row_rect, row_resp) = ui.allocate_exact_size(vec2(row_w, 72.0), Sense::hover());
+
+    let hovered = row_resp.hovered()
+        || ui
+            .ctx()
+            .pointer_hover_pos()
+            .is_some_and(|p| row_rect.contains(p));
+    if hovered {
+        ui.painter()
+            .rect_filled(row_rect, CornerRadius::same(3), palette.hover_bg);
+    }
+    ui.painter().line_segment(
+        [
+            pos2(row_rect.min.x + 6.0, row_rect.max.y),
+            pos2(row_rect.max.x - 6.0, row_rect.max.y),
+        ],
+        Stroke::new(1.0_f32, palette.border.gamma_multiply(0.55)),
+    );
+
+    // Left 36x36 rounded monogram avatar
+    let avatar_rect = Rect::from_min_size(
+        pos2(row_rect.min.x + 4.0, row_rect.center().y - 18.0),
+        vec2(36.0, 36.0),
+    );
+    paint_monogram_avatar_in(ui.painter(), avatar_rect, &item.namespace);
+
+    let text_left = avatar_rect.max.x + 8.0;
+    let right_edge = row_rect.max.x - 4.0;
+
+    // Line 1 (Header): Clipped Title + right-aligned CloudDownload + Count
+    let dl_txt = format_downloads(item.download_count);
+    let dl_galley =
+        ui.painter()
+            .layout_no_wrap(dl_txt, FontId::proportional(10.5), palette.muted_fg);
+    let dl_w = dl_galley.size().x;
+    let dl_x = right_edge - dl_w;
+    ui.painter().galley(
+        pos2(dl_x, row_rect.min.y + 13.0 - dl_galley.size().y * 0.5),
+        dl_galley,
+        palette.muted_fg,
+    );
+    paint_codicon(
+        ui.painter(),
+        Rect::from_center_size(pos2(dl_x - 8.0, row_rect.min.y + 13.0), vec2(11.0, 11.0)),
+        Codicon::CloudDownload,
+        palette.muted_fg,
+    );
+
+    let title_clip = Rect::from_min_max(
+        pos2(text_left, row_rect.min.y + 3.0),
+        pos2((dl_x - 18.0).max(text_left + 16.0), row_rect.min.y + 23.0),
+    );
+    ui.painter().with_clip_rect(title_clip).text(
+        pos2(text_left, row_rect.min.y + 13.0),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(12.5),
+        palette.editor_fg,
+    );
+
+    // Line 2 (Description): Single-line clipped description (matching `.description.ellipsis`)
+    if !desc.is_empty() {
+        let desc_clip = Rect::from_min_max(
+            pos2(text_left, row_rect.min.y + 23.0),
+            pos2(right_edge, row_rect.min.y + 42.0),
+        );
+        ui.painter().with_clip_rect(desc_clip).text(
+            pos2(text_left, row_rect.min.y + 32.0),
+            Align2::LEFT_CENTER,
+            desc,
+            FontId::proportional(11.0),
+            palette.muted_fg,
+        );
+    }
+
+    // Line 3 (Footer): Clipped Publisher on left + crisp Install / Installed pill on right
+    let row3_y = row_rect.min.y + 54.0;
+    let action_w: f32 = if already_installed {
+        66.0
+    } else if installing {
+        68.0
+    } else {
+        48.0
+    };
+    let pub_clip = Rect::from_min_max(
+        pos2(text_left, row3_y - 10.0),
+        pos2(
+            (right_edge - action_w - 6.0).max(text_left + 16.0),
+            row3_y + 10.0,
+        ),
+    );
+    ui.painter().with_clip_rect(pub_clip).text(
+        pos2(text_left, row3_y),
+        Align2::LEFT_CENTER,
+        &item.namespace,
+        FontId::proportional(10.5),
+        palette.muted_fg,
+    );
+
+    if already_installed {
+        paint_codicon(
+            ui.painter(),
+            Rect::from_center_size(pos2(right_edge - 56.0, row3_y), vec2(11.0, 11.0)),
+            Codicon::Check,
+            Color32::from_rgb(0x4E, 0xC9, 0xB0),
+        );
+        ui.painter().text(
+            pos2(right_edge, row3_y),
+            Align2::RIGHT_CENTER,
+            "Installed",
+            FontId::proportional(10.5),
+            Color32::from_rgb(0x4E, 0xC9, 0xB0),
+        );
+    } else if installing {
+        ui.painter().text(
+            pos2(right_edge, row3_y),
+            Align2::RIGHT_CENTER,
+            "Installing...",
+            FontId::proportional(10.5),
+            palette.accent,
+        );
+    } else {
+        let btn_r = Rect::from_min_max(
+            pos2(right_edge - 48.0, row3_y - 9.5),
+            pos2(right_edge, row3_y + 9.5),
+        );
+        let btn_resp = ui.interact(
+            btn_r,
+            ui.id().with(("ext_install_btn", &ext_id)),
+            Sense::click(),
+        );
+        let bg = if btn_resp.hovered() {
+            palette.button_hover_bg
+        } else {
+            palette.button_bg
+        };
+        ui.painter().rect_filled(btn_r, CornerRadius::same(2), bg);
+        ui.painter().text(
+            btn_r.center(),
+            Align2::CENTER_CENTER,
+            "Install",
+            FontId::proportional(11.0),
+            Color32::WHITE,
+        );
+        if btn_resp
+            .on_hover_text(format!("Install {ext_id} (.vsix -> .rvx)"))
+            .clicked()
+        {
+            install_clicked = Some(ext_id.clone());
+        }
+    }
+
+    if !desc.is_empty() && row_resp.hovered() {
+        let on_action = ui
+            .ctx()
+            .pointer_hover_pos()
+            .is_some_and(|p| p.y >= row3_y - 11.0 && p.x >= right_edge - action_w - 4.0);
+        if !on_action {
+            let _ = row_resp.on_hover_text(format!("{title} ({ext_id})\n{desc}"));
+        }
+    }
 
     install_clicked
 }
 
-fn paint_monogram_avatar(ui: &mut Ui, publisher: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::hover());
+fn paint_monogram_avatar_in(painter: &egui::Painter, rect: Rect, publisher: &str) {
     let hash = publisher
         .bytes()
         .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
@@ -783,14 +996,27 @@ fn paint_monogram_avatar(ui: &mut Ui, publisher: &str) {
         .take(2)
         .collect::<String>()
         .to_ascii_uppercase();
-    ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
-    ui.painter().text(
+    painter.rect_filled(rect, CornerRadius::same(4), bg);
+    painter.text(
         rect.center(),
-        egui::Align2::CENTER_CENTER,
+        Align2::CENTER_CENTER,
         if initials.is_empty() { "OX" } else { &initials },
-        egui::FontId::proportional(11.0),
+        FontId::proportional(12.0),
         Color32::WHITE,
     );
+}
+
+fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        format!(
+            "{}...",
+            s.chars()
+                .take(max_chars.saturating_sub(3))
+                .collect::<String>()
+        )
+    }
 }
 
 pub fn format_downloads(n: u64) -> String {
@@ -832,5 +1058,14 @@ mod tests {
         state.schedule_debounced_search();
         assert!(state.has_pending_work());
         assert!(state.debounce_deadline.is_some());
+    }
+
+    #[test]
+    fn truncates_long_extension_ids_without_expanding_sidebar() {
+        assert_eq!(truncate_ellipsis("short.id", 20), "short.id");
+        assert_eq!(
+            truncate_ellipsis("very-long-publisher.super-long-extension-name", 16),
+            "very-long-pub..."
+        );
     }
 }
