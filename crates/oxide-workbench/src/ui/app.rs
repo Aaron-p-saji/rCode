@@ -32,8 +32,9 @@ use crate::ui::git_pro_view::{
     GitProSubTab, GitProUiOutcome, GitProViewState,
 };
 use crate::ui::icons::{
-    activity_bar_icon_button, icon_button, inline_icon, inline_seti_file_icon, paint_code_minimap,
-    paint_codicon, paint_seti_file_icon, window_control_button, Codicon,
+    activity_bar_icon_button, icon_button, inline_icon, inline_seti_file_icon,
+    load_rcode_logo_texture, load_rcode_window_icon, paint_code_minimap, paint_codicon,
+    paint_seti_file_icon, window_control_button, Codicon,
 };
 use crate::ui::keybindings_store::{capture_pressed_stroke, KeybindingsStore};
 use crate::ui::notifications_center::{convert_eol, detect_eol_label, NotificationCenterState};
@@ -131,6 +132,8 @@ pub struct OxideDesktopApp {
     manage_submenu: ManageSubmenu,
     manage_opened_frame: u64,
     ext_gear_menu: Option<(String, egui::Pos2, u64)>,
+    snap_layouts: crate::ui::snap_layouts::SnapLayoutsState,
+    rcode_logo_tex: Option<egui::TextureHandle>,
     compact_density: bool,
     active_icon_theme: String,
     primary_sidebar_width: f32,
@@ -267,6 +270,8 @@ impl OxideDesktopApp {
             manage_submenu: ManageSubmenu::None,
             manage_opened_frame: 0,
             ext_gear_menu: None,
+            snap_layouts: crate::ui::snap_layouts::SnapLayoutsState::default(),
+            rcode_logo_tex: None,
             compact_density: initial_compact,
             active_icon_theme: initial_icon_theme,
             primary_sidebar_width: 255.0,
@@ -769,6 +774,7 @@ impl OxideDesktopApp {
         self.manage_menu_open = false;
         self.manage_submenu = ManageSubmenu::None;
         self.ext_gear_menu = None;
+        self.snap_layouts.close();
         self.notifications_center.drawer_open = false;
         self.suggest_widget.open = false;
     }
@@ -2598,7 +2604,14 @@ impl OxideDesktopApp {
                         |ui| {
                             ui.set_clip_rect(left_rect);
                             ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
-                            inline_icon(ui, Codicon::OxideLogo, 18.0, palette.link_fg);
+                            if let Some(tex) = &self.rcode_logo_tex {
+                                ui.add(
+                                    egui::Image::new((tex.id(), vec2(18.0, 18.0)))
+                                        .fit_to_exact_size(vec2(18.0, 18.0)),
+                                );
+                            } else {
+                                inline_icon(ui, Codicon::OxideLogo, 18.0, palette.link_fg);
+                            }
                             ui.add_space(6.0);
 
                             egui::menu::bar(ui, |ui| {
@@ -3005,16 +3018,22 @@ impl OxideDesktopApp {
                         } else {
                             "Maximize"
                         };
-                        if window_control_button(
+                        let max_resp = window_control_button(
                             ui,
                             max_icon,
                             palette.editor_fg,
                             palette.hover_bg,
                             Color32::WHITE,
-                        )
-                        .on_hover_text(max_tip)
-                        .clicked()
-                        {
+                        );
+                        self.snap_layouts
+                            .update_button_hover(ctx, max_resp.rect, max_resp.hovered());
+                        let max_clicked = if self.snap_layouts.open {
+                            max_resp.clicked()
+                        } else {
+                            max_resp.on_hover_text(max_tip).clicked()
+                        };
+                        if max_clicked {
+                            self.snap_layouts.close();
                             let next =
                                 !ctx.input(|i| i.viewport().maximized.unwrap_or(self.is_maximized));
                             self.is_maximized = next;
@@ -5092,6 +5111,32 @@ impl OxideDesktopApp {
                     bottom: 24,
                 })
                 .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(12.0, 0.0);
+                        if let Some(tex) = &self.rcode_logo_tex {
+                            ui.add(
+                                egui::Image::new((tex.id(), vec2(36.0, 36.0)))
+                                    .fit_to_exact_size(vec2(36.0, 36.0)),
+                            );
+                        } else {
+                            inline_icon(ui, Codicon::OxideLogo, 34.0, palette.accent);
+                        }
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                            ui.label(
+                                RichText::new("rCode")
+                                    .size(24.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            ui.label(
+                                RichText::new("OxideCode — Visual Studio Code Rebuilt in Rust")
+                                    .size(12.0)
+                                    .color(palette.muted_fg),
+                            );
+                        });
+                    });
+                    ui.add_space(18.0);
                     ui.columns(2, |cols| {
                         // --- LEFT COLUMN: Start + Recent ---
                         cols[0].label(
@@ -8634,6 +8679,13 @@ impl eframe::App for OxideDesktopApp {
         self.render_status_quick_picks(ctx, &palette);
         self.render_manage_gear_popup(ctx, &palette);
         self.render_extension_gear_menu(ctx, &palette);
+        if self
+            .snap_layouts
+            .render_flyout(ctx, &palette, &mut self.is_maximized)
+        {
+            self.pending_crisp_repaints = 4;
+            ctx.request_repaint();
+        }
         self.marketplace
             .render_audit_modal(ctx, &palette, &self.workbench);
         self.render_notifications(ctx, &palette);
@@ -8641,6 +8693,8 @@ impl eframe::App for OxideDesktopApp {
         if self.pending_crisp_repaints > 0 {
             self.pending_crisp_repaints -= 1;
             ctx.request_repaint();
+        } else if self.snap_layouts.is_animating_or_open() {
+            ctx.request_repaint_after(Duration::from_millis(50));
         } else if self.marketplace.has_pending_work()
             || self.git_pro.has_pending_work()
             || self
@@ -8659,25 +8713,30 @@ pub fn launch_desktop_app(
     handler: Arc<ExtensionHandler>,
     rt_handle: tokio::runtime::Handle,
 ) -> Result<(), String> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1480.0, 900.0])
+        .with_min_inner_size([600.0, 360.0])
+        .with_decorations(false)
+        .with_resizable(true)
+        .with_title("rCode — OxideCode");
+    if let Some(icon) = load_rcode_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1480.0, 900.0])
-            .with_min_inner_size([600.0, 360.0])
-            .with_decorations(false)
-            .with_resizable(true)
-            .with_title("OxideCode"),
+        viewport,
         centered: true,
         dithering: false,
         multisampling: 0,
         ..Default::default()
     };
 
-    let app = OxideDesktopApp::new(workbench, handler, rt_handle);
+    let mut app = OxideDesktopApp::new(workbench, handler, rt_handle);
     eframe::run_native(
-        "OxideCode",
+        "rCode",
         options,
         Box::new(move |cc| {
             install_vscode_fonts(&cc.egui_ctx);
+            app.rcode_logo_tex = load_rcode_logo_texture(&cc.egui_ctx);
             cc.egui_ctx.tessellation_options_mut(|o| {
                 o.round_text_to_pixels = true;
                 o.round_line_segments_to_pixels = true;
