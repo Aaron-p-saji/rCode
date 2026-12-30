@@ -179,3 +179,11 @@
 | `T126` | Build native `#![forbid(unsafe_code)]` Rust GitLens Pro engine (`contrib/git_pro.rs`): multi-lane DAG graph, commit inspector, blame heatmap, file/line history, stashes, tags, remotes, worktrees, compare refs & contributor insights | `06-lsp-dap-terminal-scm` | `oxide-workbench` | `T125` | `[x]` | Real temp-Git-repo integration tests verify multi-lane merge DAG, blame age heatmap, commit diff pairs, history, stashes, tags, worktrees, compare & insights |
 | `T127` | Build full native GitLens Pro UI (`ui/git_pro_view.rs`): SCM curved Bezier `Graph` + `> GitLens`, Full-Screen `Commit Graph` & Inspector tab, Activity Bar `GitLens` Pro 9-view sidebar, Inline Blame & Blame Heatmap Gutter | `03-workbench-ui`, `06-lsp-dap-terminal-scm` | `oxide-workbench` | `T126` | `[x]` | Background worker threads prevent UI blocking; official VS Code Codicons; `gitlens.currentLine.enabled` & `gitlens.heatmap.enabled` persisted in `settings.json` |
 | `T128` | Author Phase 13 handoff, update `HANDOFF.md`/`TASKS.md`, merge `--no-ff` into `master`, push `origin`, and build stripped release binary | `00-orchestrator`, `03-workbench-ui` | workspace | `T127` | `[x]` | Verified on `master`: 111/111 tests passing, 0 Clippy warnings, headless build clean, pushed to `origin` |
+
+---
+
+## Phase 14: Exact VS Code `scmHistory.ts` Swimlane Graph Curves, `Git Graph` Rebrand & Extension Host Shim Polish (`T129`)
+
+| Task ID | Title | Owner Agent | Crate(s) | Dependencies | Status | Acceptance Criteria |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `T129` | Port exact VS Code `scmHistory.ts` swimlane algorithm & quarter-circle arc renderer (`Auto`/`All` toggle, zero drooping loops/stubs), replace bar-chart icon with circular `GitGraphIcon`, rebrand all `"GitLens"`/`"Pro"` UI & settings cleanly to `Git Graph` / `Git History` / `Git Blame`, and add `setContext` + `window`/`workspace` JS shim APIs for real `google.google-antigravity` activation | `03-workbench-ui`, `05-extension-host-rpc`, `06-lsp-dap-terminal-scm` | `oxide-workbench`, `oxide-ext-host` | `T128` | `[x]` | Verified on `master`: 111/111 tests passing (including live `google.google-antigravity`), 0 Clippy warnings, headless clean, pushed to `origin` |

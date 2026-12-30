@@ -630,6 +630,85 @@ const vscodeApi = {
     onDidChangeTextEditorVisibleRanges: onDidChangeTextEditorVisibleRanges.event,
     onDidChangeWindowState: onDidChangeWindowState.event,
     onDidChangeActiveColorTheme: onDidChangeActiveColorTheme.event,
+    terminals: [],
+    activeTerminal: undefined,
+    onDidOpenTerminal: new EventEmitter().event,
+    onDidCloseTerminal: new EventEmitter().event,
+    onDidChangeActiveTerminal: new EventEmitter().event,
+    onDidChangeTerminalState: new EventEmitter().event,
+    onDidChangeTerminalShellIntegration: new EventEmitter().event,
+    onDidStartTerminalShellExecution: new EventEmitter().event,
+    onDidEndTerminalShellExecution: new EventEmitter().event,
+    activeNotebookEditor: undefined,
+    visibleNotebookEditors: [],
+    onDidChangeActiveNotebookEditor: new EventEmitter().event,
+    onDidChangeVisibleNotebookEditors: new EventEmitter().event,
+    tabGroups: {
+      all: [],
+      activeTabGroup: { isActive: true, viewColumn: 1, activeTab: undefined, tabs: [] },
+      onDidChangeTabGroups: new EventEmitter().event,
+      onDidChangeTabs: new EventEmitter().event,
+      async close() { return true; },
+    },
+    createTerminal(nameOrOpts) {
+      const name = typeof nameOrOpts === 'string' ? nameOrOpts : (nameOrOpts && nameOrOpts.name) || 'Oxide Terminal';
+      return {
+        name,
+        processId: Promise.resolve(process.pid),
+        creationOptions: nameOrOpts || {},
+        exitStatus: undefined,
+        state: { isInteractedWith: false },
+        sendText() {},
+        show() {},
+        hide() {},
+        dispose() {},
+      };
+    },
+    createTreeView(viewId, _options = {}) {
+      callMain(MAIN_CTX.MainThreadTreeViews, '$registerTreeViewDataProvider', [viewId]).catch(() => {});
+      return {
+        visible: true,
+        selection: [],
+        onDidExpandElement: new EventEmitter().event,
+        onDidCollapseElement: new EventEmitter().event,
+        onDidChangeSelection: new EventEmitter().event,
+        onDidChangeVisibility: new EventEmitter().event,
+        onDidChangeCheckboxState: new EventEmitter().event,
+        async reveal() {},
+        dispose() {},
+      };
+    },
+    createQuickPick() {
+      return {
+        value: '', placeholder: '', items: [], activeItems: [], selectedItems: [],
+        title: '', step: undefined, totalSteps: undefined, enabled: true, busy: false,
+        ignoreFocusOut: false, canSelectMany: false, matchOnDescription: false, matchOnDetail: false,
+        buttons: [],
+        onDidChangeValue: new EventEmitter().event,
+        onDidAccept: new EventEmitter().event,
+        onDidChangeActive: new EventEmitter().event,
+        onDidChangeSelection: new EventEmitter().event,
+        onDidTriggerButton: new EventEmitter().event,
+        onDidTriggerItemButton: new EventEmitter().event,
+        onDidHide: new EventEmitter().event,
+        show() {}, hide() {}, dispose() {},
+      };
+    },
+    createInputBox() {
+      return {
+        value: '', placeholder: '', password: false, prompt: '', validationMessage: undefined,
+        title: '', step: undefined, totalSteps: undefined, enabled: true, busy: false,
+        ignoreFocusOut: false, buttons: [],
+        onDidChangeValue: new EventEmitter().event,
+        onDidAccept: new EventEmitter().event,
+        onDidTriggerButton: new EventEmitter().event,
+        onDidHide: new EventEmitter().event,
+        show() {}, hide() {}, dispose() {},
+      };
+    },
+    setStatusBarMessage(_text, _hideAfterTimeout) {
+      return new Disposable(() => {});
+    },
     showInformationMessage(message, ...items) {
       return callMain(MAIN_CTX.MainThreadMessageService, '$showMessage', ['info', String(message), items]);
     },
@@ -791,6 +870,24 @@ const vscodeApi = {
       ]).catch(() => {});
       return new Disposable(() => {});
     },
+    registerUriHandler(_handler) {
+      return new Disposable(() => {});
+    },
+    registerWebviewViewProvider(_viewId, _provider, _options = {}) {
+      return new Disposable(() => {});
+    },
+    registerWebviewPanelSerializer(_viewType, _serializer) {
+      return new Disposable(() => {});
+    },
+    registerFileDecorationProvider(_provider) {
+      return new Disposable(() => {});
+    },
+    registerTerminalLinkProvider(_provider) {
+      return new Disposable(() => {});
+    },
+    registerTerminalProfileProvider(_id, _provider) {
+      return new Disposable(() => {});
+    },
   },
 
   workspace: {
@@ -890,6 +987,31 @@ const vscodeApi = {
       }
       return wrapTextDocument({ uri: u.toJSON(), languageId: 'plaintext', version: 1, text: '' });
     },
+    registerTextDocumentContentProvider(_scheme, _provider) {
+      return new Disposable(() => {});
+    },
+    registerFileSystemProvider(_scheme, _provider, _options = {}) {
+      return new Disposable(() => {});
+    },
+    registerNotebookSerializer(_notebookType, _serializer, _options = {}) {
+      return new Disposable(() => {});
+    },
+    onDidCreateFiles: new EventEmitter().event,
+    onDidDeleteFiles: new EventEmitter().event,
+    onDidRenameFiles: new EventEmitter().event,
+    onWillCreateFiles: new EventEmitter().event,
+    onWillDeleteFiles: new EventEmitter().event,
+    onWillRenameFiles: new EventEmitter().event,
+    notebookDocuments: [],
+    onDidOpenNotebookDocument: new EventEmitter().event,
+    onDidCloseNotebookDocument: new EventEmitter().event,
+    onDidChangeNotebookDocument: new EventEmitter().event,
+    onDidSaveNotebookDocument: new EventEmitter().event,
+    onWillSaveNotebookDocument: new EventEmitter().event,
+    async openNotebookDocument(uri) {
+      return { uri, notebookType: 'jupyter-notebook', version: 1, isDirty: false, isUntitled: false, isClosed: false, metadata: {}, cellCount: 0, cellAt: () => undefined, getCells: () => [], save: async () => true };
+    },
+    async saveAll() { return true; },
   },
 
   languages: {

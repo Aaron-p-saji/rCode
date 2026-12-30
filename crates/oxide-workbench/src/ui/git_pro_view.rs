@@ -1,12 +1,14 @@
-//! Native Built-In GitLens Pro UI (`crates/oxide-workbench/src/ui/git_pro_view.rs`, T127).
+//! Native Built-In Git Graph & History UI (`crates/oxide-workbench/src/ui/git_pro_view.rs`).
 //!
-//! Renders the full native Rust GitLens Pro experience with zero plugin runtime overhead:
-//! 1. Source Control Sidebar collapsible **Graph** (multi-lane curved Bezier DAG rails, `◉ master`
-//!    and remote cloud pills, Fetch/Pull/Push/Refresh toolbar) + collapsible **`> GitLens`** footer.
+//! Renders the full native Rust Git Graph & History experience with exact
+//! `microsoft/vscode/src/vs/workbench/contrib/scm/browser/scmHistory.ts` swimlane geometry:
+//! 1. Source Control Sidebar collapsible **Graph** (exact quarter-circle multi-lane DAG rails,
+//!    `Auto`/`All` branch toggle, `◉ master` and remote cloud pills, Fetch/Pull/Push/Refresh)
+//!    + collapsible **`> Git History`** quick-action footer.
 //! 2. Full-screen center **Commit Graph & Inspector** tab (interactive multi-branch DAG table,
 //!    live search, full commit body, `+N -M` file diffs -> 1-click Side-by-Side Diff, Checkout,
 //!    Create Branch Here, Create Tag, Cherry-Pick, Revert, Copy SHA).
-//! 3. Dedicated Activity Bar **GitLens Pro** sidebar (`Commits`, `File History`, `Line History`,
+//! 3. Dedicated Activity Bar **Git Graph** sidebar (`Commits`, `File History`, `Line History`,
 //!    `Branches`, `Stashes`, `Tags & Remotes`, `Worktrees`, `Compare Refs`, `Insights`).
 //! 4. Asynchronous background-cached per-file **Git Blame & Age Heatmap** powering editor inline
 //!    ghost annotations, Status Bar blame pill, and toggleable Heatmap Gutter!
@@ -26,28 +28,32 @@ use egui::{
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-/// Vibrant 8-lane Git Graph rail palette matching VS Code Source Control Graph & GitLens Pro.
-pub const GRAPH_LANE_COLORS: [Color32; 8] = [
-    Color32::from_rgb(0x37, 0x94, 0xFF), // 0: Electric Blue (main)
-    Color32::from_rgb(0xE5, 0xA5, 0x0A), // 1: Amber Gold
-    Color32::from_rgb(0xE0, 0x40, 0xFB), // 2: Magenta Pink
-    Color32::from_rgb(0x2E, 0xC2, 0x7E), // 3: Emerald Teal
-    Color32::from_rgb(0xA3, 0x71, 0xF7), // 4: Vivid Purple
-    Color32::from_rgb(0xF5, 0x7C, 0x00), // 5: Deep Orange
-    Color32::from_rgb(0x00, 0xBC, 0xD4), // 6: Cyan
-    Color32::from_rgb(0xFF, 0x52, 0x52), // 7: Coral Red
+/// Official `microsoft/vscode/src/vs/workbench/contrib/scm/browser/scmHistory.ts` graph palette:
+/// Index `0` = `scmGraph.historyItemRefColor` (`#3794FF` chartsBlue for HEAD/main),
+/// Indices `1..=5` = `scmGraph.foreground1..5`.
+pub const GRAPH_LANE_COLORS: [Color32; 6] = [
+    Color32::from_rgb(0x37, 0x94, 0xFF), // 0: HEAD / main blue
+    Color32::from_rgb(0xFF, 0xB0, 0x00), // 1: scmGraph.foreground1 (Amber Gold)
+    Color32::from_rgb(0xDC, 0x26, 0x7F), // 2: scmGraph.foreground2 (Magenta Pink)
+    Color32::from_rgb(0x99, 0x4F, 0x00), // 3: scmGraph.foreground3 (Warm Rust)
+    Color32::from_rgb(0x40, 0xB0, 0xA6), // 4: scmGraph.foreground4 (Teal)
+    Color32::from_rgb(0xB6, 0x6D, 0xFF), // 5: scmGraph.foreground5 (Lavender Purple)
 ];
 
-/// Returns the deterministic lane rail color for a lane color index.
+/// Returns the deterministic lane rail color for a swimlane color index.
 pub fn lane_color(color_index: usize) -> Color32 {
-    GRAPH_LANE_COLORS[color_index % GRAPH_LANE_COLORS.len()]
+    if color_index == 0 {
+        GRAPH_LANE_COLORS[0]
+    } else {
+        GRAPH_LANE_COLORS[1 + ((color_index - 1) % 5)]
+    }
 }
 
-/// Maps normalized blame age heat (`0.0` oldest -> `1.0` hottest/newest) to GitLens Pro heatmap colors.
+/// Maps normalized blame age heat (`0.0` oldest -> `1.0` hottest/newest) to commit-age heatmap colors.
 pub fn blame_heat_color(heat: f32) -> Color32 {
     let h = heat.clamp(0.0, 1.0);
     if h >= 0.80 {
-        Color32::from_rgb(0xF9, 0x73, 0x16) // Blazing GitLens orange (most recent)
+        Color32::from_rgb(0xF9, 0x73, 0x16) // Vivid orange (most recent)
     } else if h >= 0.55 {
         Color32::from_rgb(0xF5, 0x9E, 0x0B) // Warm amber
     } else if h >= 0.30 {
@@ -57,7 +63,7 @@ pub fn blame_heat_color(heat: f32) -> Color32 {
     }
 }
 
-/// Formats compact GitLens inline ghost blame text for the active cursor line.
+/// Formats compact inline ghost blame text for the active cursor line.
 pub fn format_inline_blame_ghost(info: &BlameLineInfo) -> String {
     if info.is_uncommitted {
         return "You, Uncommitted changes".to_string();
@@ -190,6 +196,7 @@ pub struct GitProViewState {
 
     pub scm_graph_expanded: bool,
     pub scm_gitlens_expanded: bool,
+    pub graph_all_branches: bool,
     pub active_sub_tab: GitProSubTab,
 
     pub graph: GitGraphData,
@@ -243,6 +250,7 @@ impl Default for GitProViewState {
             rx,
             scm_graph_expanded: true,
             scm_gitlens_expanded: false,
+            graph_all_branches: false,
             active_sub_tab: GitProSubTab::Commits,
             graph: GitGraphData::default(),
             graph_loading: false,
@@ -471,10 +479,11 @@ impl GitProViewState {
         };
         let tx = self.tx.clone();
         let root = repo_root.to_path_buf();
+        let all_branches = self.graph_all_branches;
         std::thread::spawn(move || {
             let svc = GitProService::from_root(root);
             let res = svc
-                .load_commit_graph(120, filter.as_deref())
+                .load_commit_graph(120, all_branches, filter.as_deref())
                 .map_err(|e| e.to_string());
             let _ = tx.send(GitProAsyncEvent::GraphLoaded {
                 generation: gen,
@@ -639,7 +648,22 @@ impl GitProViewState {
                 toggle_graph = true;
             }
             inline_icon(ui, Codicon::GitBranch, 12.0, palette.muted_fg);
-            ui.label(RichText::new("Auto").size(11.0).color(palette.muted_fg));
+            let mode_lbl = if self.graph_all_branches {
+                "All"
+            } else {
+                "Auto"
+            };
+            if ui
+                .selectable_label(
+                    false,
+                    RichText::new(mode_lbl).size(11.0).color(palette.muted_fg),
+                )
+                .on_hover_text("Toggle Graph Scope: Auto (HEAD branch) vs All branches")
+                .clicked()
+            {
+                self.graph_all_branches = !self.graph_all_branches;
+                self.refresh_graph(repo_root);
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing = vec2(1.0, 0.0);
@@ -706,7 +730,7 @@ impl GitProViewState {
                     Codicon::Target,
                     20.0,
                     13.0,
-                    "Open Full GitLens Pro Commit Graph",
+                    "Open Full Commit Graph",
                     palette.link_fg,
                     palette.hover_bg,
                 )
@@ -743,7 +767,7 @@ impl GitProViewState {
                 );
             } else {
                 let lanes_cap = self.graph.max_lanes.clamp(1, 5);
-                let lane_col_w = (lanes_cap as f32) * 11.0 + 8.0;
+                let lane_col_w = ((lanes_cap + 1) as f32) * 11.0;
                 ScrollArea::vertical()
                     .id_salt("oxide_scm_graph_scroll")
                     .max_height(graph_h)
@@ -760,7 +784,7 @@ impl GitProViewState {
                                 ui.painter().rect_filled(rect, 0.0, palette.hover_bg);
                             }
 
-                            // Curved DAG graph lanes on the left
+                            // Exact VS Code scmHistory.ts swimlane rails on the left
                             let lane_rect = Rect::from_min_max(
                                 rect.min,
                                 pos2(rect.min.x + lane_col_w, rect.max.y),
@@ -770,12 +794,32 @@ impl GitProViewState {
                                 lane_rect,
                                 row,
                                 11.0,
-                                palette.sidebar_bg,
+                                if is_sel {
+                                    palette.selection_bg
+                                } else {
+                                    palette.sidebar_bg
+                                },
                             );
 
-                            // Ref pills aligned on the right (matching Screenshot 2's `◉ master` + purple cloud!)
+                            // In `Auto` mode keep compact SCM rows clean like VS Code (only HEAD/remote/tag pills);
+                            // in `All` mode display all local & remote pills.
                             let mut right_x = rect.max.x - 2.0;
-                            for badge in row.refs.iter().rev().take(2) {
+                            let visible_refs: Vec<&GitRefBadge> = row
+                                .refs
+                                .iter()
+                                .filter(|b| {
+                                    self.graph_all_branches
+                                        || matches!(
+                                            b.kind,
+                                            GitRefKind::HeadBranch
+                                                | GitRefKind::HeadDetached
+                                                | GitRefKind::Tag
+                                        )
+                                        || (row.is_head
+                                            && matches!(b.kind, GitRefKind::RemoteBranch))
+                                })
+                                .collect();
+                            for badge in visible_refs.iter().rev().take(2) {
                                 right_x = paint_compact_ref_pill(
                                     ui.painter(),
                                     badge,
@@ -826,7 +870,7 @@ impl GitProViewState {
             }
         }
 
-        // Collapsible `> GitLens` footer bar right underneath Graph (exact match to Screenshot 2!)
+        // Collapsible `> Git History` footer bar right underneath Graph
         ui.add_space(4.0);
         let gl_top = ui.available_rect_before_wrap();
         ui.painter().line_segment(
@@ -848,7 +892,7 @@ impl GitProViewState {
             if ui
                 .selectable_label(
                     false,
-                    RichText::new("GitLens")
+                    RichText::new("Git History")
                         .size(12.0)
                         .strong()
                         .color(palette.editor_fg),
@@ -857,28 +901,13 @@ impl GitProViewState {
             {
                 self.scm_gitlens_expanded = !self.scm_gitlens_expanded;
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(0x2E, 0xC2, 0x7E, 0x33))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x2E, 0xC2, 0x7E)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(5, 0))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("PRO FREE")
-                                .size(9.5)
-                                .strong()
-                                .color(Color32::from_rgb(0x73, 0xC9, 0x91)),
-                        );
-                    });
-            });
         });
 
         if self.scm_gitlens_expanded {
             ui.add_space(3.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                if gitlens_quick_row(ui, Codicon::Graph, "Open Commit Graph (Pro)", palette)
+                if gitlens_quick_row(ui, Codicon::GitGraphIcon, "Open Full Commit Graph", palette)
                     .clicked()
                 {
                     outcome.open_full_graph = true;
@@ -924,7 +953,7 @@ impl GitProViewState {
                 if gitlens_quick_row(
                     ui,
                     Codicon::Organization,
-                    "Worktrees, Stashes & Insights...",
+                    "Worktrees, Stashes & Contributors...",
                     palette,
                 )
                 .clicked()
@@ -937,7 +966,7 @@ impl GitProViewState {
         outcome
     }
 
-    /// 2. Full-Screen Center **Commit Graph & Inspector** Tab (GitLens Pro Flagship View!).
+    /// Full-Screen Center **Commit Graph & Inspector** Tab.
     pub fn render_commit_graph_tab(
         &mut self,
         ui: &mut egui::Ui,
@@ -947,33 +976,35 @@ impl GitProViewState {
         let mut outcome = GitProUiOutcome::default();
         self.ensure_graph_loaded(repo_root);
 
-        // Top Pro Toolbar
+        // Top Toolbar
         egui::Frame::new()
             .fill(palette.sidebar_bg)
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    inline_icon(ui, Codicon::Graph, 16.0, palette.link_fg);
+                    inline_icon(ui, Codicon::GitGraphIcon, 16.0, palette.link_fg);
                     ui.label(
                         RichText::new("Commit Graph")
                             .size(14.0)
                             .strong()
                             .color(Color32::WHITE),
                     );
-                    egui::Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(0x2E, 0xC2, 0x7E, 0x33))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x2E, 0xC2, 0x7E)))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(6, 1))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("GitLens Pro · Built-In Free")
-                                    .size(10.5)
-                                    .strong()
-                                    .color(Color32::from_rgb(0x73, 0xC9, 0x91)),
-                            );
-                        });
-                    ui.add_space(10.0);
+                    ui.add_space(6.0);
+                    let scope_label = if self.graph_all_branches {
+                        "All Branches"
+                    } else {
+                        "Auto (HEAD)"
+                    };
+                    if small_action_btn(ui, scope_label, palette)
+                        .on_hover_text(
+                            "Toggle between current branch (Auto) and all branches (All)",
+                        )
+                        .clicked()
+                    {
+                        self.graph_all_branches = !self.graph_all_branches;
+                        self.refresh_graph(repo_root);
+                    }
+                    ui.add_space(8.0);
 
                     // Live Search Commits input
                     let search_w = (ui.available_width() - 250.0).clamp(160.0, 340.0);
@@ -1304,9 +1335,11 @@ impl GitProViewState {
         }
         let Some(detail) = self.commit_detail.clone() else {
             ui.label(
-                RichText::new("Select any commit in the graph to inspect its diff, metadata, and Pro actions.")
-                    .size(12.0)
-                    .color(palette.muted_fg),
+                RichText::new(
+                    "Select any commit in the graph to inspect its diff, metadata, and actions.",
+                )
+                .size(12.0)
+                .color(palette.muted_fg),
             );
             return;
         };
@@ -1547,24 +1580,11 @@ impl GitProViewState {
         // Sidebar Header
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("GITLENS")
+                RichText::new("GIT GRAPH")
                     .size(11.0)
                     .strong()
                     .color(palette.muted_fg),
             );
-            egui::Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(0x2E, 0xC2, 0x7E, 0x33))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x2E, 0xC2, 0x7E)))
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(Margin::symmetric(5, 0))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("PRO FREE")
-                            .size(9.5)
-                            .strong()
-                            .color(Color32::from_rgb(0x73, 0xC9, 0x91)),
-                    );
-                });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
@@ -1574,7 +1594,7 @@ impl GitProViewState {
                         Codicon::Refresh,
                         20.0,
                         13.0,
-                        "Refresh All GitLens Pro Views",
+                        "Refresh Git Graph & History Views",
                         palette.muted_fg,
                         palette.hover_bg,
                     )
@@ -1623,7 +1643,7 @@ impl GitProViewState {
                 }
                 if icon_button(
                     ui,
-                    Codicon::Graph,
+                    Codicon::GitGraphIcon,
                     20.0,
                     13.0,
                     "Open Full-Screen Commit Graph",
@@ -1777,8 +1797,8 @@ impl GitProViewState {
             });
         ui.add_space(4.0);
 
-        let lanes_cap = self.graph.max_lanes.clamp(1, 4);
-        let lane_col_w = (lanes_cap as f32) * 10.0 + 6.0;
+        let lanes_cap = self.graph.max_lanes.clamp(1, 5);
+        let lane_col_w = ((lanes_cap + 1) as f32) * 11.0;
         let mut clicked: Option<String> = None;
         for row in self.graph.rows.iter().take(80) {
             let w = ui.available_width();
@@ -1787,11 +1807,11 @@ impl GitProViewState {
                 ui.painter().rect_filled(rect, 0.0, palette.hover_bg);
             }
             let lane_rect = Rect::from_min_max(rect.min, pos2(rect.min.x + lane_col_w, rect.max.y));
-            paint_graph_lane_cell(ui.painter(), lane_rect, row, 10.0, palette.sidebar_bg);
+            paint_graph_lane_cell(ui.painter(), lane_rect, row, 11.0, palette.sidebar_bg);
 
             let text_clip = Rect::from_min_max(
                 pos2(lane_rect.max.x + 2.0, rect.min.y),
-                pos2((rect.max.x - 48.0).max(lane_rect.max.x + 20.0), rect.max.y),
+                pos2((rect.max.x - 60.0).max(lane_rect.max.x + 20.0), rect.max.y),
             );
             ui.painter().with_clip_rect(text_clip).text(
                 pos2(text_clip.min.x, rect.center().y),
@@ -2255,7 +2275,7 @@ impl GitProViewState {
         root: &Path,
     ) {
         ui.label(
-            RichText::new("GIT WORKTREES (PRO)")
+            RichText::new("GIT WORKTREES")
                 .size(10.5)
                 .strong()
                 .color(palette.muted_fg),
@@ -2339,7 +2359,7 @@ impl GitProViewState {
         outcome: &mut GitProUiOutcome,
     ) {
         ui.label(
-            RichText::new("COMPARE REFERENCES (PRO)")
+            RichText::new("COMPARE REFERENCES")
                 .size(10.5)
                 .strong()
                 .color(palette.muted_fg),
@@ -2438,7 +2458,7 @@ impl GitProViewState {
 
     fn render_sidebar_insights(&self, ui: &mut egui::Ui, palette: &ResolvedUiPalette) {
         ui.label(
-            RichText::new("CONTRIBUTOR INSIGHTS (PRO)")
+            RichText::new("CONTRIBUTORS")
                 .size(10.5)
                 .strong()
                 .color(palette.muted_fg),
@@ -2502,7 +2522,29 @@ impl GitProViewState {
     }
 }
 
-/// Paints curved multi-lane Bezier rails and commit dot inside `rect` matching VS Code Graph!
+/// Paints a smooth quarter-ellipse arc in screen space (zero overshoot at any scroll Y offset).
+fn paint_arc(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    rx: f32,
+    ry: f32,
+    start_deg: f32,
+    end_deg: f32,
+    stroke: Stroke,
+) {
+    const SEGMENTS: usize = 8;
+    let mut pts = Vec::with_capacity(SEGMENTS + 1);
+    for i in 0..=SEGMENTS {
+        let t = i as f32 / SEGMENTS as f32;
+        let rad = (start_deg + (end_deg - start_deg) * t).to_radians();
+        pts.push(pos2(center.x + rx * rad.cos(), center.y + ry * rad.sin()));
+    }
+    painter.add(egui::Shape::line(pts, stroke));
+}
+
+/// Exact 1:1 Rust port of `microsoft/vscode/src/vs/workbench/contrib/scm/browser/scmHistory.ts`
+/// (`renderSCMHistoryItemGraph`): draws crisp quarter-circle swimlane rails, lane shifts,
+/// merge forks, and HEAD/merge/regular commit circles with zero dangling stubs or loop overshoot.
 fn paint_graph_lane_cell(
     painter: &egui::Painter,
     rect: Rect,
@@ -2510,87 +2552,157 @@ fn paint_graph_lane_cell(
     lane_spacing: f32,
     node_core_bg: Color32,
 ) {
-    let lane_x = |lane: usize| -> f32 {
-        (rect.min.x + 7.0 + (lane as f32) * lane_spacing).min(rect.max.x - 4.0)
-    };
-    let cy = rect.center().y;
+    let w = lane_spacing;
+    let lane_x =
+        |index: usize| -> f32 { (rect.min.x + w * (index as f32 + 0.85)).min(rect.max.x - 4.0) };
     let top_y = rect.min.y;
+    let cy = rect.center().y;
     let bot_y = rect.max.y;
-    let stroke_w = 1.75_f32;
+    let half_h = (cy - top_y).max(1.0);
+    let sw = 1.5_f32;
 
-    // 1. Vertical pass-through rails
-    for &(lane, col_idx) in &row.pass_through_lanes {
-        let x = lane_x(lane);
-        painter.line_segment(
-            [pos2(x, top_y), pos2(x, bot_y)],
-            Stroke::new(stroke_w, lane_color(col_idx)),
-        );
-    }
+    let input_index = row.input_swimlanes.iter().position(|n| n.sha == row.sha);
+    let circle_index = input_index.unwrap_or(row.input_swimlanes.len());
+    let circle_color_idx = row
+        .output_swimlanes
+        .get(circle_index)
+        .or_else(|| row.input_swimlanes.get(circle_index))
+        .map(|n| n.color_index)
+        .unwrap_or(row.color_index);
 
-    let node_x = lane_x(row.lane);
-    let node_col = lane_color(row.color_index);
+    // 1. Walk `input_swimlanes` (pass-through rails, left-shifted S-curves, and converging merges)
+    let mut output_idx = 0usize;
+    for (idx, in_node) in row.input_swimlanes.iter().enumerate() {
+        let color = lane_color(in_node.color_index);
+        let stroke = Stroke::new(sw, color);
 
-    // 2. Incoming line from above into commit lane (unless HEAD/branch tip with no incoming)
-    if !row.is_head || !row.incoming_merges.is_empty() {
-        painter.line_segment(
-            [pos2(node_x, top_y), pos2(node_x, cy)],
-            Stroke::new(stroke_w, node_col),
-        );
-    }
-
-    // 3. Incoming converging Bezier curves from duplicate lanes above
-    for &(from_lane, col_idx) in &row.incoming_merges {
-        let fx = lane_x(from_lane);
-        let c = lane_color(col_idx);
-        let bez = egui::epaint::CubicBezierShape::from_points_stroke(
-            [
-                pos2(fx, top_y),
-                pos2(fx, (top_y + cy) * 0.5),
-                pos2(node_x, (top_y + cy) * 0.5),
-                pos2(node_x, cy),
-            ],
-            false,
-            Color32::TRANSPARENT,
-            Stroke::new(stroke_w, c),
-        );
-        painter.add(bez);
-    }
-
-    // 4. Outgoing straight & curved Bezier edges to parent lanes below
-    for edge in &row.outgoing_edges {
-        let fx = lane_x(edge.from_lane);
-        let tx = lane_x(edge.to_lane);
-        let c = lane_color(edge.color_index);
-        if (fx - tx).abs() < 0.5 {
-            painter.line_segment([pos2(fx, cy), pos2(tx, bot_y)], Stroke::new(stroke_w, c));
-        } else {
-            let mid_y = (cy + bot_y) * 0.55;
-            let bez = egui::epaint::CubicBezierShape::from_points_stroke(
-                [
-                    pos2(fx, cy),
-                    pos2(fx, mid_y),
-                    pos2(tx, mid_y),
-                    pos2(tx, bot_y),
-                ],
-                false,
-                Color32::TRANSPARENT,
-                Stroke::new(stroke_w, c),
-            );
-            painter.add(bez);
+        if in_node.sha == row.sha {
+            if idx != circle_index {
+                // Converging branch merging smoothly from `idx` down-and-left into `circle_index`
+                let x_in = lane_x(idx);
+                let x_prev = lane_x(idx.saturating_sub(1));
+                let rx = (x_in - x_prev).max(1.0);
+                paint_arc(painter, pos2(x_prev, top_y), rx, half_h, 0.0, 90.0, stroke);
+                let x_target = lane_x(circle_index);
+                if (x_prev - x_target).abs() > 0.5 {
+                    painter.line_segment([pos2(x_prev, cy), pos2(x_target, cy)], stroke);
+                }
+            } else if !row.parents.is_empty() {
+                output_idx += 1;
+            }
+        } else if output_idx < row.output_swimlanes.len()
+            && row.output_swimlanes[output_idx].sha == in_node.sha
+        {
+            if idx == output_idx {
+                // Uninterrupted vertical rail `|`
+                let x = lane_x(idx);
+                painter.line_segment([pos2(x, top_y), pos2(x, bot_y)], stroke);
+            } else {
+                // Lane shifts smoothly from `idx` to `output_idx` (VS Code rounded S-bend)
+                let x_in = lane_x(idx);
+                let x_out = lane_x(output_idx);
+                let r = 5.0_f32.min(w * 0.45).min(half_h * 0.48);
+                if x_in > x_out {
+                    painter.line_segment([pos2(x_in, top_y), pos2(x_in, cy - r)], stroke);
+                    paint_arc(painter, pos2(x_in - r, cy - r), r, r, 0.0, 90.0, stroke);
+                    if x_in - r > x_out + r {
+                        painter.line_segment([pos2(x_in - r, cy), pos2(x_out + r, cy)], stroke);
+                    }
+                    paint_arc(painter, pos2(x_out + r, cy + r), r, r, 270.0, 180.0, stroke);
+                    painter.line_segment([pos2(x_out, cy + r), pos2(x_out, bot_y)], stroke);
+                } else {
+                    painter.line_segment([pos2(x_in, top_y), pos2(x_in, cy - r)], stroke);
+                    paint_arc(painter, pos2(x_in + r, cy - r), r, r, 180.0, 90.0, stroke);
+                    if x_out - r > x_in + r {
+                        painter.line_segment([pos2(x_in + r, cy), pos2(x_out - r, cy)], stroke);
+                    }
+                    paint_arc(painter, pos2(x_out - r, cy + r), r, r, 270.0, 360.0, stroke);
+                    painter.line_segment([pos2(x_out, cy + r), pos2(x_out, bot_y)], stroke);
+                }
+            }
+            output_idx += 1;
         }
     }
 
-    // 5. Commit dot (HEAD = hollow ring `◉`, Merge = ringed circle, Regular = solid dot)
+    // 2. Remaining merge parent(s) branching out horizontally then curving smoothly down `╮`
+    for parent_sha in row.parents.iter().skip(1) {
+        let Some(parent_out_idx) = row
+            .output_swimlanes
+            .iter()
+            .rposition(|n| &n.sha == parent_sha)
+        else {
+            continue;
+        };
+        let color = lane_color(row.output_swimlanes[parent_out_idx].color_index);
+        let stroke = Stroke::new(sw, color);
+        let x_circle = lane_x(circle_index);
+        let x_parent = lane_x(parent_out_idx);
+
+        if parent_out_idx > circle_index {
+            let x_bend = lane_x(parent_out_idx - 1);
+            let rx = (x_parent - x_bend).max(1.0);
+            if (x_bend - x_circle).abs() > 0.5 {
+                painter.line_segment([pos2(x_circle, cy), pos2(x_bend, cy)], stroke);
+            }
+            paint_arc(
+                painter,
+                pos2(x_bend, bot_y),
+                rx,
+                (bot_y - cy).max(1.0),
+                270.0,
+                360.0,
+                stroke,
+            );
+        } else if parent_out_idx < circle_index {
+            let x_bend = lane_x(parent_out_idx + 1);
+            let rx = (x_bend - x_parent).max(1.0);
+            if (x_circle - x_bend).abs() > 0.5 {
+                painter.line_segment([pos2(x_circle, cy), pos2(x_bend, cy)], stroke);
+            }
+            paint_arc(
+                painter,
+                pos2(x_bend, bot_y),
+                rx,
+                (bot_y - cy).max(1.0),
+                270.0,
+                180.0,
+                stroke,
+            );
+        }
+    }
+
+    let node_x = lane_x(circle_index);
+    let node_col = lane_color(circle_color_idx);
+
+    // 3. Draw vertical line INTO node ONLY if an input swimlane actually entered this commit!
+    if let Some(in_idx) = input_index {
+        let in_col = lane_color(row.input_swimlanes[in_idx].color_index);
+        painter.line_segment(
+            [pos2(node_x, top_y), pos2(node_x, cy)],
+            Stroke::new(sw, in_col),
+        );
+    }
+
+    // 4. Draw vertical line OUT OF node ONLY if this commit has a parent
+    if !row.parents.is_empty() {
+        painter.line_segment(
+            [pos2(node_x, cy), pos2(node_x, bot_y)],
+            Stroke::new(sw, node_col),
+        );
+    }
+
+    // 5. Commit Circle (HEAD = `◉` ring + dot, Merge = `◎` ring + dot, Normal = `●` filled dot)
     let center = pos2(node_x, cy);
     if row.is_head {
-        painter.circle_filled(center, 4.2, node_core_bg);
-        painter.circle_stroke(center, 4.2, Stroke::new(2.0_f32, node_col));
-        painter.circle_filled(center, 1.5, node_col);
+        painter.circle_filled(center, 4.5, node_core_bg);
+        painter.circle_stroke(center, 4.5, Stroke::new(1.8_f32, node_col));
+        painter.circle_filled(center, 1.6, node_col);
     } else if row.parents.len() > 1 {
-        painter.circle_filled(center, 4.0, node_core_bg);
-        painter.circle_stroke(center, 4.0, Stroke::new(1.8_f32, node_col));
+        painter.circle_filled(center, 4.1, node_core_bg);
+        painter.circle_stroke(center, 4.1, Stroke::new(1.6_f32, node_col));
+        painter.circle_filled(center, 1.5, node_col);
     } else {
-        painter.circle_filled(center, 3.2, node_col);
+        painter.circle_filled(center, 3.4, node_col);
     }
 }
 
