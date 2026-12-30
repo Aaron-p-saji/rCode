@@ -1028,6 +1028,22 @@ pub fn bind_main_thread_rpc(workbench: &Arc<OxideWorkbench>) {
                                     .to_string();
                                 wv.set_html(h, html);
                             }
+                            "$setWebviewOptions" => {
+                                let h = args.first().and_then(Value::as_str).unwrap_or("");
+                                let opts = args
+                                    .get(1)
+                                    .and_then(|v| {
+                                        serde_json::from_value::<WebviewPanelOptions>(v.clone())
+                                            .ok()
+                                    })
+                                    .unwrap_or_default();
+                                wv.set_options(h, opts);
+                            }
+                            "$registerWebviewViewProvider" => {
+                                if let Some(view_id) = args.first().and_then(Value::as_str) {
+                                    wv.register_view_provider(view_id.to_string());
+                                }
+                            }
                             "$setTitle" => {
                                 let h = args.first().and_then(Value::as_str).unwrap_or("");
                                 let t = args
@@ -1511,6 +1527,11 @@ mod tests {
         for ext in &installed {
             wb.mount_converted_extension(ext).expect("mount");
         }
+        let ws_uri = Uri::file(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        wb.ext_host
+            .initialize_workspace_folder(&ws_uri, "rust-vscode")
+            .await;
+
         for ext in &installed {
             let id = &ext.manifest.extension_id;
             wb.ext_host
@@ -1518,7 +1539,21 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("Real extension '{id}' failed to activate: {e}"));
         }
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let providers = wb.webviews.read().expect("wv").list_view_providers();
+        for view_id in &providers {
+            let handle = format!("wvview.{view_id}");
+            let ok = wb
+                .ext_host
+                .resolve_webview_view(view_id, &handle, view_id)
+                .await
+                .unwrap_or_else(|e| panic!("Real webviewView '{view_id}' failed to resolve: {e}"));
+            assert!(ok, "expected webviewView '{view_id}' to resolve");
+        }
+        if !providers.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        }
+        let panels = wb.webviews.read().expect("wv").list_panels();
         let cmds: Vec<String> = wb
             .ext_commands
             .read()
@@ -1529,12 +1564,23 @@ mod tests {
         let sb = wb.status_bar.read().expect("sb").list();
         let out = wb.output_channels.read().expect("out").channel_names();
         eprintln!(
-            "Activated {} real extensions | commands={} | statusBar={} | outputChannels={:?}",
+            "Activated {} real extensions | commands={} | statusBar={} | webviewProviders={:?} | resolvedPanels={} | outputChannels={:?}",
             installed.len(),
             cmds.len(),
             sb.len(),
+            providers,
+            panels.len(),
             out
         );
+        for p in &panels {
+            eprintln!(
+                "  WebView '{}' (viewType={}) html_len={} has_jetski_iframe={}",
+                p.handle,
+                p.view_type,
+                p.html.len(),
+                p.html.contains("jetski-frame")
+            );
+        }
         wb.ext_host.js_host().shutdown().await;
     }
 
@@ -1765,6 +1811,100 @@ mod tests {
             assert_eq!(ai.list_tools().len(), 1);
             assert_eq!(ai.list_chat_participants().len(), 1);
             assert_eq!(ai.list_mcp_servers().len(), 1);
+        }
+
+        wb.ext_host.js_host().shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn webview_view_provider_resolves_html_and_exchanges_bidirectional_messages() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let handler = ExtensionHandler::new(ConverterConfig {
+            store_dir: tmp.path().join("store"),
+            ..ConverterConfig::default()
+        })
+        .expect("handler");
+
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("extension/package.json", opts).expect("pkg");
+            zip.write_all(
+                br#"{
+                "name": "agent-wv",
+                "publisher": "qa",
+                "version": "1.0.0",
+                "main": "./extension.js",
+                "contributes": {
+                    "viewsContainers": {
+                        "activitybar": [{ "id": "qa-agent", "title": "QA Agent", "icon": "icon.svg" }]
+                    },
+                    "views": {
+                        "qa-agent": [{ "id": "qa.agentView", "name": "QA Agent", "type": "webview" }]
+                    }
+                }
+            }"#,
+            )
+            .expect("write pkg");
+            zip.start_file("extension/extension.js", opts).expect("js");
+            zip.write_all(
+                br##"
+                const vscode = require('vscode');
+                exports.activate = (ctx) => {
+                    ctx.subscriptions.push(
+                        vscode.window.registerWebviewViewProvider('qa.agentView', {
+                            resolveWebviewView(webviewView) {
+                                webviewView.webview.options = { enableScripts: true };
+                                webviewView.webview.html = '<!DOCTYPE html><html><body><div id="agent">Live Agent UI</div></body></html>';
+                                webviewView.webview.onDidReceiveMessage((msg) => {
+                                    webviewView.webview.postMessage({ echo: msg.prompt || 'none' });
+                                });
+                            }
+                        })
+                    );
+                };
+                "##,
+            )
+            .expect("write js");
+            zip.finish().expect("finish");
+        }
+
+        let converted = handler
+            .convert_vsix_bytes(&cursor.into_inner(), true)
+            .expect("convert");
+        let wb = Arc::new(OxideWorkbench::new(WorkspaceTrustState::Trusted));
+        bind_main_thread_rpc(&wb);
+        wb.mount_converted_extension(&converted).expect("mount");
+
+        let resolved = wb
+            .ext_host
+            .resolve_webview_view("qa.agentView", "wvview.qa.agentView", "QA Agent")
+            .await
+            .expect("resolve webview view");
+        assert!(resolved);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        {
+            let wv = wb.webviews.read().expect("wv");
+            let panel = wv
+                .find_panel_by_view_type("qa.agentView")
+                .expect("panel created");
+            assert!(panel.html.contains("Live Agent UI"));
+            assert!(panel.html_version >= 1);
+        }
+
+        wb.ext_host
+            .post_message_to_webview("wvview.qa.agentView", json!({ "prompt": "hello-rust" }))
+            .await
+            .expect("post message");
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        {
+            let mut wv = wb.webviews.write().expect("wv write");
+            let replies = wv.drain_host_to_webview_messages("wvview.qa.agentView");
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0]["echo"], json!("hello-rust"));
         }
 
         wb.ext_host.js_host().shutdown().await;

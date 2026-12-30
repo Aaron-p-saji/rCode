@@ -168,6 +168,72 @@ impl ProcessJsHostBackend {
         Ok(())
     }
 
+    /// Initializes `vscode.workspace.workspaceFolders` inside the isolated JS Extension Host.
+    pub async fn initialize_workspace(
+        &self,
+        uri: &Uri,
+        name: &str,
+    ) -> Result<(), ExtensionHostError> {
+        let peer = self.ensure_peer().await?;
+        let _ = peer
+            .call(
+                ExtHostContextId::ExtHostWorkspace as u16,
+                "$initializeWorkspace",
+                vec![json!([{
+                    "uri": uri.to_components(),
+                    "name": name,
+                }])],
+                CancellationToken::none(),
+            )
+            .await;
+        Ok(())
+    }
+
+    /// Resolves a registered `vscode.window.registerWebviewViewProvider(viewId, ...)` inside the
+    /// JS Extension Host so the extension populates `webviewView.webview.html` and message handlers.
+    pub async fn resolve_webview_view(
+        &self,
+        view_id: &str,
+        handle: &str,
+        title: &str,
+    ) -> Result<bool, ExtensionHostError> {
+        let peer = self.ensure_peer().await?;
+        let res = peer
+            .call(
+                ExtHostContextId::ExtHostWebviews as u16,
+                "$resolveWebviewView",
+                vec![json!(view_id), json!(handle), json!(title)],
+                CancellationToken::none(),
+            )
+            .await
+            .map_err(|e| ExtensionHostError::ActivationFailed {
+                id: view_id.to_string(),
+                reason: e.to_string(),
+            })?;
+        Ok(res
+            .get("resolved")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
+
+    /// Delivers a `window.acquireVsCodeApi().postMessage(msg)` payload from WebView2 to ExtHost.
+    pub async fn post_message_to_webview(
+        &self,
+        handle: &str,
+        message: Value,
+    ) -> Result<(), ExtensionHostError> {
+        let peer = self.ensure_peer().await?;
+        let _ = peer
+            .call(
+                ExtHostContextId::ExtHostWebviews as u16,
+                "$onMessage",
+                vec![json!(handle), message],
+                CancellationToken::none(),
+            )
+            .await;
+        Ok(())
+    }
+
     /// Synchronizes document edits into `vscode.workspace.onDidChangeTextDocument`.
     pub async fn notify_document_changed(
         &self,

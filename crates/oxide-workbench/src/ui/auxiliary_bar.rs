@@ -29,6 +29,8 @@ pub enum AuxiliaryTab {
 pub struct AuxiliaryBarOutcome {
     pub close_bar: bool,
     pub search_marketplace: Option<String>,
+    pub resolve_webview_view: Option<(String, String, String)>,
+    pub webview_viewport: Option<(String, String, egui::Rect)>,
     pub notify_info: Option<String>,
     pub notify_error: Option<String>,
 }
@@ -208,22 +210,76 @@ impl AuxiliaryBarState {
         // 2. Active Agent / Extension View Body
         match self.active_tab.clone() {
             AuxiliaryTab::Antigravity => {
-                self.render_agent_slot(
-                    ui,
-                    ctx,
-                    palette,
-                    workbench,
-                    workspace_root,
-                    AgentSlotConfig {
-                        name: "Antigravity",
-                        cli_cmd: "agy",
-                        cli_available: has_agy,
-                        marketplace_query: "antigravity",
-                        description: "Host Google Antigravity directly inside OxideCode's Secondary Side Bar via native ConPTY / MCP / .rvx extension view.",
-                        is_claude: false,
-                    },
-                    &mut outcome,
-                );
+                // If the real Google Antigravity VS Code extension is installed, host its genuine
+                // live WebView2 UI (`antigravity.panel`) seamlessly right inside the Secondary Side Bar!
+                let installed_agy = workbench.ext_host.list_extensions().into_iter().find(|e| {
+                    e.manifest
+                        .extension_id
+                        .eq_ignore_ascii_case("google.google-antigravity")
+                });
+                if let Some(ext) = installed_agy {
+                    let view_id = "antigravity.panel";
+                    let panel = workbench
+                        .webviews
+                        .read()
+                        .ok()
+                        .and_then(|wv| wv.find_panel_by_view_type(view_id));
+                    if let Some(p) = panel.filter(|p| !p.html.trim().is_empty()) {
+                        let avail = ui.available_size();
+                        let (wv_rect, _) = ui.allocate_exact_size(
+                            vec2(avail.x.max(40.0), avail.y.max(40.0)),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter()
+                            .rect_filled(wv_rect, CornerRadius::ZERO, palette.sidebar_bg);
+                        outcome.webview_viewport = Some((p.handle, view_id.to_string(), wv_rect));
+                    } else {
+                        outcome.resolve_webview_view = Some((
+                            ext.manifest.extension_id.clone(),
+                            view_id.to_string(),
+                            "Antigravity".to_string(),
+                        ));
+                        egui::Frame::new()
+                            .inner_margin(Margin::symmetric(14, 18))
+                            .show(ui, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space(24.0);
+                                    ui.spinner();
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new("Starting Google Antigravity...")
+                                            .size(13.0)
+                                            .strong()
+                                            .color(palette.editor_fg),
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            "Connecting WebviewView 'antigravity.panel' to local agy hub",
+                                        )
+                                        .size(11.0)
+                                        .color(palette.muted_fg),
+                                    );
+                                });
+                            });
+                    }
+                } else {
+                    self.render_agent_slot(
+                        ui,
+                        ctx,
+                        palette,
+                        workbench,
+                        workspace_root,
+                        AgentSlotConfig {
+                            name: "Antigravity",
+                            cli_cmd: "agy",
+                            cli_available: has_agy,
+                            marketplace_query: "antigravity",
+                            description: "Host Google Antigravity directly inside rCode's Secondary Side Bar via native ConPTY / MCP / .rvx extension view.",
+                            is_claude: false,
+                        },
+                        &mut outcome,
+                    );
+                }
             }
             AuxiliaryTab::ClaudeCode => {
                 self.render_agent_slot(

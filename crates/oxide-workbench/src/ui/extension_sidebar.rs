@@ -10,8 +10,8 @@ use crate::ui::icons::{icon_button, inline_icon, Codicon};
 use crate::ui::theme_bridge::ResolvedUiPalette;
 use crate::OxideWorkbench;
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect, Response,
-    RichText, ScrollArea, Sense, Stroke, Ui,
+    pos2, vec2, Align, Color32, CornerRadius, Layout, Margin, Rect, Response, RichText, ScrollArea,
+    Sense, Stroke, Ui,
 };
 use oxide_ext_converter::VsCodePackageJson;
 use oxide_ext_host::{ExtensionState, LoadedExtension};
@@ -85,6 +85,8 @@ pub struct ExtensionEditorContextEntry {
 #[derive(Debug, Default)]
 pub struct ExtensionSidebarPanelOutcome {
     pub activate_extension: Option<String>,
+    pub resolve_webview_view: Option<(String, String, String)>,
+    pub webview_viewport: Option<(String, String, Rect)>,
     pub run_command: Option<String>,
     pub open_extension_settings: Option<String>,
     pub open_extension_detail: Option<String>,
@@ -340,17 +342,24 @@ pub fn discover_extension_editor_context_menus(
     out
 }
 
-/// Renders an extension's dynamic Activity Bar icon button (with 2px accent indicator & tooltip).
+/// Loaded Activity Bar icon texture for an extension (`is_monochrome_mask` tints to Activity Bar fg).
+#[derive(Clone)]
+pub struct LoadedExtensionIcon {
+    pub texture: egui::TextureHandle,
+    pub is_monochrome_mask: bool,
+}
+
+/// Renders an extension's dynamic Activity Bar icon button using its real SVG/PNG logo!
 pub fn extension_activity_bar_button(
     ui: &mut Ui,
     container: &ExtensionActivityContainer,
-    icon_tex: Option<&egui::TextureHandle>,
+    icon_tex: Option<&LoadedExtensionIcon>,
     selected: bool,
     rail_w: f32,
     on_right: bool,
     palette: &ResolvedUiPalette,
 ) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(rail_w, rail_w), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(rail_w, rail_w), Sense::click_and_drag());
     let painter = ui.painter();
 
     if selected {
@@ -368,46 +377,26 @@ pub fn extension_activity_bar_button(
         palette.activity_bar_inactive_fg
     };
 
-    if let Some(tex) = icon_tex {
-        let img_rect = Rect::from_center_size(rect.center(), vec2(22.0, 22.0));
+    if let Some(loaded_icon) = icon_tex {
+        let icon_sz = (rail_w * 0.50).clamp(18.0, 24.0);
+        let img_rect = Rect::from_center_size(rect.center(), vec2(icon_sz, icon_sz));
+        let tint = if loaded_icon.is_monochrome_mask {
+            fg
+        } else if selected || response.hovered() {
+            Color32::WHITE
+        } else {
+            Color32::from_rgba_unmultiplied(215, 215, 215, 215)
+        };
         painter.image(
-            tex.id(),
+            loaded_icon.texture.id(),
             img_rect,
             Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-            if selected || response.hovered() {
-                Color32::WHITE
-            } else {
-                Color32::from_rgba_unmultiplied(215, 215, 215, 215)
-            },
+            tint,
         );
     } else {
-        // Crisp rounded monogram outline badge matching VS Code extension icon geometry
-        let box_r = Rect::from_center_size(rect.center(), vec2(22.0, 22.0));
-        painter.rect_stroke(
-            box_r,
-            CornerRadius::same(5),
-            Stroke::new(1.5_f32, fg),
-            egui::StrokeKind::Inside,
-        );
-        let initials: String = container
-            .title
-            .split_whitespace()
-            .filter_map(|w| w.chars().next())
-            .take(2)
-            .collect::<String>()
-            .to_uppercase();
-        let monogram = if initials.is_empty() {
-            "EX".to_string()
-        } else {
-            initials
-        };
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            monogram,
-            FontId::proportional(9.5),
-            fg,
-        );
+        // Fallback only if extension declared neither an SVG nor a PNG/JPEG icon
+        let glyph_rect = Rect::from_center_size(rect.center(), vec2(22.0, 22.0));
+        crate::ui::icons::paint_codicon(painter, glyph_rect, Codicon::Extensions, fg);
     }
 
     response.on_hover_text(format!("{} ({})", container.title, container.extension_id))
@@ -477,20 +466,88 @@ pub fn render_extension_sidebar_panel(
                     }
                     if icon_button(
                         ui,
-                        Codicon::Play,
+                        Codicon::Refresh,
                         20.0,
                         12.5,
-                        "Activate Extension",
+                        "Reload / Activate Extension View",
                         palette.link_fg,
                         palette.hover_bg,
                     )
                     .clicked()
                     {
-                        out.activate_extension = Some(container.extension_id.clone());
+                        if let Some(wv) = container
+                            .views
+                            .iter()
+                            .find(|v| v.view_type.eq_ignore_ascii_case("webview"))
+                        {
+                            out.resolve_webview_view = Some((
+                                container.extension_id.clone(),
+                                wv.id.clone(),
+                                wv.name.clone(),
+                            ));
+                        } else {
+                            out.activate_extension = Some(container.extension_id.clone());
+                        }
                     }
                 });
             });
         });
+
+    // If this extension container hosts a WebviewView (e.g. `antigravity.panel`), give it the
+    // FULL remaining panel rectangle and auto-resolve its real native WebView2 UI just like VS Code!
+    if let Some(wv_view) = container
+        .views
+        .iter()
+        .find(|v| v.view_type.eq_ignore_ascii_case("webview"))
+    {
+        let resolved_panel = workbench
+            .webviews
+            .read()
+            .ok()
+            .and_then(|wv| wv.find_panel_by_view_type(&wv_view.id));
+
+        if let Some(panel) = resolved_panel.filter(|p| !p.html.trim().is_empty()) {
+            let avail = ui.available_size();
+            let (wv_rect, _) =
+                ui.allocate_exact_size(vec2(avail.x.max(40.0), avail.y.max(40.0)), Sense::hover());
+            ui.painter()
+                .rect_filled(wv_rect, CornerRadius::ZERO, palette.sidebar_bg);
+            out.webview_viewport = Some((panel.handle, wv_view.id.clone(), wv_rect));
+            return out;
+        }
+
+        // Auto-activate and resolve the extension's WebviewView immediately on open!
+        out.resolve_webview_view = Some((
+            container.extension_id.clone(),
+            wv_view.id.clone(),
+            wv_view.name.clone(),
+        ));
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(14, 18))
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(24.0);
+                    ui.spinner();
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(format!("Loading {}...", container.title))
+                            .size(13.0)
+                            .strong()
+                            .color(palette.editor_fg),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Resolving WebviewView '{}' ({state_label})",
+                            wv_view.id
+                        ))
+                        .size(11.0)
+                        .color(palette.muted_fg),
+                    );
+                });
+            });
+        return out;
+    }
 
     ScrollArea::vertical()
         .id_salt(("oxide_ext_sidebar_scroll", &container.container_id))
@@ -631,33 +688,142 @@ pub fn render_extension_sidebar_panel(
     out
 }
 
-/// Resolves an extension container icon path on disk if it is a raster PNG/JPEG/ICO/WEBP.
-pub fn resolve_container_raster_icon(
+/// Resolves and loads an extension container's ACTUAL logo (`.svg`, `.png`, `.jpg`, `.webp`,
+/// falling back to `package.json`'s `"icon"` field) into a high-DPI GPU [`LoadedExtensionIcon`].
+pub fn load_container_icon_texture(
+    ctx: &egui::Context,
     workbench: &OxideWorkbench,
     container: &ExtensionActivityContainer,
-) -> Option<PathBuf> {
-    let rel = container.icon_rel.as_deref()?;
+) -> Option<LoadedExtensionIcon> {
     let ext = workbench
         .ext_host
         .list_extensions()
         .into_iter()
         .find(|e| e.manifest.extension_id == container.extension_id)?;
-    let cand = ext
-        .rvx_dir
-        .join("payload")
-        .join("extension")
-        .join(rel.trim_start_matches("./"));
-    let lower = cand.to_string_lossy().to_ascii_lowercase();
-    if cand.exists()
-        && (lower.ends_with(".png")
+    let ext_root = ext.rvx_dir.join("payload").join("extension");
+
+    // 1. Try explicit container icon (`viewsContainers.activitybar[].icon`, usually `.svg` or `.png`)
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(rel) = container.icon_rel.as_deref() {
+        candidates.push(ext_root.join(rel.trim_start_matches("./")));
+    }
+    // 2. Fallback to extension package.json top-level `"icon"` (e.g. `icon.png` / `img/icon.png`)
+    if let Ok(raw_pkg) = std::fs::read_to_string(ext_root.join("package.json")) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw_pkg) {
+            if let Some(icon_str) = val.get("icon").and_then(Value::as_str) {
+                candidates.push(ext_root.join(icon_str.trim_start_matches("./")));
+            }
+        }
+    }
+
+    for cand in candidates {
+        if !cand.is_file() {
+            continue;
+        }
+        let lower = cand.to_string_lossy().to_ascii_lowercase();
+        if lower.ends_with(".svg") {
+            if let Some(icon) = rasterize_svg_icon(ctx, &cand, &container.container_id) {
+                return Some(icon);
+            }
+        } else if lower.ends_with(".png")
             || lower.ends_with(".jpg")
             || lower.ends_with(".jpeg")
-            || lower.ends_with(".webp"))
-    {
-        Some(cand)
-    } else {
-        None
+            || lower.ends_with(".webp")
+        {
+            if let Ok(bytes) = std::fs::read(&cand) {
+                if let Ok(img) = image::load_from_memory(&bytes) {
+                    let rgba = img.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    let ci = egui::ColorImage::from_rgba_unmultiplied(
+                        [w as usize, h as usize],
+                        rgba.as_raw(),
+                    );
+                    let tex = ctx.load_texture(
+                        format!("ext_act_icon_{}", container.container_id),
+                        ci,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    return Some(LoadedExtensionIcon {
+                        texture: tex,
+                        is_monochrome_mask: false,
+                    });
+                }
+            }
+        }
     }
+    None
+}
+
+/// Rasterizes an extension's real `.svg` Activity Bar icon at 48×48 high-DPI via `resvg`.
+/// Replaces `currentColor` with `#FFFFFF` so VS Code monochrome icons tint cleanly to the theme!
+fn rasterize_svg_icon(
+    ctx: &egui::Context,
+    svg_path: &std::path::Path,
+    cache_key: &str,
+) -> Option<LoadedExtensionIcon> {
+    let raw_svg = std::fs::read_to_string(svg_path).ok()?;
+    let uses_current_color = raw_svg.contains("currentColor");
+    let normalized = if uses_current_color {
+        raw_svg.replace("currentColor", "#FFFFFF")
+    } else {
+        raw_svg
+    };
+
+    let opt = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_str(&normalized, &opt).ok()?;
+    let size_px: u32 = 48;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(size_px, size_px)?;
+    let tree_sz = tree.size();
+    let scale_x = (size_px as f32) / tree_sz.width().max(1.0);
+    let scale_y = (size_px as f32) / tree_sz.height().max(1.0);
+    let scale = scale_x.min(scale_y);
+    let dx = ((size_px as f32) - tree_sz.width() * scale) * 0.5;
+    let dy = ((size_px as f32) - tree_sz.height() * scale) * 0.5;
+    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(dx, dy);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    // Convert premultiplied RGBA from tiny-skia into unmultiplied RGBA for egui::ColorImage
+    let mut rgba = pixmap.take();
+    let mut is_mono = uses_current_color;
+    let mut non_white_colored = false;
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3];
+        if a > 0 && a < 255 {
+            let af = a as f32 / 255.0;
+            px[0] = ((px[0] as f32 / af).round()).min(255.0) as u8;
+            px[1] = ((px[1] as f32 / af).round()).min(255.0) as u8;
+            px[2] = ((px[2] as f32 / af).round()).min(255.0) as u8;
+        }
+        if a > 32 && !uses_current_color {
+            let max_c = px[0].max(px[1]).max(px[2]);
+            let min_c = px[0].min(px[1]).min(px[2]);
+            if max_c.saturating_sub(min_c) > 20 {
+                non_white_colored = true;
+            }
+        }
+    }
+    // Monochrome dark-only SVGs (e.g. fill="#000" or default black) invert to white mask for dark theme
+    if !uses_current_color && !non_white_colored {
+        is_mono = true;
+        for px in rgba.chunks_exact_mut(4) {
+            if px[3] > 0 {
+                px[0] = 255;
+                px[1] = 255;
+                px[2] = 255;
+            }
+        }
+    }
+
+    let ci = egui::ColorImage::from_rgba_unmultiplied([size_px as usize, size_px as usize], &rgba);
+    let tex = ctx.load_texture(
+        format!("ext_svg_icon_{cache_key}"),
+        ci,
+        egui::TextureOptions::LINEAR,
+    );
+    Some(LoadedExtensionIcon {
+        texture: tex,
+        is_monochrome_mask: is_mono,
+    })
 }
 
 #[cfg(test)]
