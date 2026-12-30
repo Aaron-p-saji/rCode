@@ -15,6 +15,7 @@ pub mod icons;
 pub mod keybindings_store;
 pub mod markdown_preview;
 pub mod menus;
+pub mod native_webview;
 pub mod notifications_center;
 pub mod quick_access;
 pub mod quick_pick_popups;
@@ -23,6 +24,7 @@ pub mod settings_store;
 pub mod settings_view;
 pub mod snap_layouts;
 pub mod theme_bridge;
+pub mod view_layout;
 
 pub use app::{launch_desktop_app, OxideDesktopApp};
 pub use auxiliary_bar::{AuxiliaryBarOutcome, AuxiliaryBarState, AuxiliaryTab};

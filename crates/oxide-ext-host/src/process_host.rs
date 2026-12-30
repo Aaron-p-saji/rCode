@@ -12,7 +12,10 @@ use oxide_rpc::{ExtHostContextId, RpcPeer, RpcRouter};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+static NEXT_EXT_HOST_BOOTSTRAP_SEQ: AtomicU64 = AtomicU64::new(1);
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -54,8 +57,12 @@ impl ProcessJsHostBackend {
             warn!("Isolated Extension Host worker disconnected; respawning via watchdog");
         }
 
-        let bootstrap_path =
-            std::env::temp_dir().join(format!("oxide-ext-host-runtime-{}.cjs", std::process::id()));
+        let seq = NEXT_EXT_HOST_BOOTSTRAP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let bootstrap_path = std::env::temp_dir().join(format!(
+            "oxide-ext-host-runtime-{}-{}.cjs",
+            std::process::id(),
+            seq
+        ));
         std::fs::write(&bootstrap_path, OXIDE_EXT_HOST_RUNTIME_CJS)?;
 
         let mut cmd = Command::new(&self.runtime_program);
@@ -162,6 +169,72 @@ impl ProcessJsHostBackend {
                     "text": text,
                     "isDirty": false
                 })],
+                CancellationToken::none(),
+            )
+            .await;
+        Ok(())
+    }
+
+    /// Initializes `vscode.workspace.workspaceFolders` inside the isolated JS Extension Host.
+    pub async fn initialize_workspace(
+        &self,
+        uri: &Uri,
+        name: &str,
+    ) -> Result<(), ExtensionHostError> {
+        let peer = self.ensure_peer().await?;
+        let _ = peer
+            .call(
+                ExtHostContextId::ExtHostWorkspace as u16,
+                "$initializeWorkspace",
+                vec![json!([{
+                    "uri": uri.to_components(),
+                    "name": name,
+                }])],
+                CancellationToken::none(),
+            )
+            .await;
+        Ok(())
+    }
+
+    /// Resolves a registered `vscode.window.registerWebviewViewProvider(viewId, ...)` inside the
+    /// JS Extension Host so the extension populates `webviewView.webview.html` and message handlers.
+    pub async fn resolve_webview_view(
+        &self,
+        view_id: &str,
+        handle: &str,
+        title: &str,
+    ) -> Result<bool, ExtensionHostError> {
+        let peer = self.ensure_peer().await?;
+        let res = peer
+            .call(
+                ExtHostContextId::ExtHostWebviews as u16,
+                "$resolveWebviewView",
+                vec![json!(view_id), json!(handle), json!(title)],
+                CancellationToken::none(),
+            )
+            .await
+            .map_err(|e| ExtensionHostError::ActivationFailed {
+                id: view_id.to_string(),
+                reason: e.to_string(),
+            })?;
+        Ok(res
+            .get("resolved")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
+
+    /// Delivers a `window.acquireVsCodeApi().postMessage(msg)` payload from WebView2 to ExtHost.
+    pub async fn post_message_to_webview(
+        &self,
+        handle: &str,
+        message: Value,
+    ) -> Result<(), ExtensionHostError> {
+        let peer = self.ensure_peer().await?;
+        let _ = peer
+            .call(
+                ExtHostContextId::ExtHostWebviews as u16,
+                "$onMessage",
+                vec![json!(handle), message],
                 CancellationToken::none(),
             )
             .await;

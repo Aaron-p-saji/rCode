@@ -8,7 +8,7 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -39,6 +39,79 @@ pub struct TerminalSnapshot {
     pub cursor_col: u16,
     pub alive: bool,
     pub lines: Vec<String>,
+}
+
+/// Detailed OS process metadata for a live PTY session, powering VS Code's Terminal Tabs
+/// hover card (`microsoft/vscode/src/vs/workbench/contrib/terminal/browser/terminalTooltip.ts`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalProcessInfo {
+    pub id: u64,
+    pub title: String,
+    pub pid: Option<u32>,
+    pub executable: String,
+    pub command_line: String,
+    pub cwd: PathBuf,
+    pub alive: bool,
+    pub rows: u16,
+    pub cols: u16,
+    pub shell_integration: String,
+}
+
+impl TerminalProcessInfo {
+    /// Formats the command line following VS Code's `getShellProcessTooltip` rule:
+    /// shortens long executable paths to `...\<basename>` unless `show_detailed` is enabled.
+    pub fn format_command_line(&self, show_detailed: bool) -> String {
+        if show_detailed || self.executable.len() <= 32 {
+            return self.command_line.clone();
+        }
+        let path = Path::new(&self.executable);
+        let Some(base) = path.file_name().and_then(|n| n.to_str()) else {
+            return self.command_line.clone();
+        };
+        let sep = if self.executable.contains('\\') {
+            '\\'
+        } else {
+            '/'
+        };
+        let rest = self
+            .command_line
+            .strip_prefix(&self.executable)
+            .unwrap_or("");
+        format!("...{sep}{base}{rest}")
+    }
+}
+
+/// Resolves a shell name like `powershell.exe` into its full executable path when available on PATH.
+pub fn resolve_shell_executable_path(shell: &str) -> String {
+    let candidate = Path::new(shell);
+    if candidate.is_absolute() && candidate.exists() {
+        return candidate.to_string_lossy().into_owned();
+    }
+    if cfg!(windows)
+        && (shell.eq_ignore_ascii_case("powershell.exe")
+            || shell.eq_ignore_ascii_case("powershell"))
+    {
+        if let Ok(sysroot) = std::env::var("SystemRoot") {
+            let ps = PathBuf::from(sysroot)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe");
+            if ps.is_file() {
+                return ps.to_string_lossy().into_owned();
+            }
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let full = dir.join(shell);
+            if full.is_file() {
+                return full.to_string_lossy().into_owned();
+            }
+        }
+    }
+    shell.to_string()
 }
 
 /// Returns the default interactive shell executable for the current OS.
@@ -98,6 +171,10 @@ impl TerminalScreenBuffer {
 struct TerminalSession {
     id: u64,
     title: String,
+    pid: Option<u32>,
+    executable: String,
+    command_line: String,
+    cwd: PathBuf,
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
@@ -149,6 +226,8 @@ impl PtyHostService {
         let shell = shell_override
             .map(str::to_string)
             .unwrap_or_else(default_shell_program);
+        let resolved_executable = resolve_shell_executable_path(&shell);
+        let command_line = resolved_executable.clone();
         let mut cmd = CommandBuilder::new(&shell);
         if cwd.is_dir() {
             cmd.cwd(cwd);
@@ -158,6 +237,7 @@ impl PtyHostService {
             .slave
             .spawn_command(cmd)
             .map_err(|e| TerminalError::Pty(e.to_string()))?;
+        let pid = child.process_id();
 
         let mut reader = pair
             .master
@@ -196,6 +276,10 @@ impl PtyHostService {
         let session = Arc::new(TerminalSession {
             id,
             title: title.into(),
+            pid,
+            executable: resolved_executable,
+            command_line,
+            cwd: cwd.to_path_buf(),
             master: Mutex::new(pair.master),
             writer: Mutex::new(writer),
             child: Mutex::new(child),
@@ -251,6 +335,31 @@ impl PtyHostService {
         Ok(screen.snapshot(session.id, &session.title, alive))
     }
 
+    /// Returns rich process metadata (PID, executable, command line, cwd, shell integration)
+    /// for VS Code's Terminal Tabs hover tooltip.
+    pub fn process_info(&self, id: u64) -> Option<TerminalProcessInfo> {
+        let session = self.get_session(id).ok()?;
+        let alive = session.alive.load(Ordering::Relaxed);
+        let (rows, cols) = session
+            .buffer
+            .lock()
+            .ok()
+            .map(|b| b.parser.screen().size())
+            .unwrap_or((16, 110));
+        Some(TerminalProcessInfo {
+            id: session.id,
+            title: session.title.clone(),
+            pid: session.pid,
+            executable: session.executable.clone(),
+            command_line: session.command_line.clone(),
+            cwd: session.cwd.clone(),
+            alive,
+            rows,
+            cols,
+            shell_integration: "Rich".to_string(),
+        })
+    }
+
     pub fn list_ids(&self) -> Vec<u64> {
         let mut ids: Vec<u64> = self
             .sessions
@@ -292,5 +401,30 @@ mod tests {
         assert_eq!(snap.lines[1].trim_end(), "ready>");
         assert_eq!(snap.cursor_row, 1);
         assert_eq!(snap.cursor_col, 7);
+    }
+
+    #[test]
+    fn terminal_process_info_formats_short_and_detailed_command_line() {
+        let info = TerminalProcessInfo {
+            id: 1,
+            title: "powershell".into(),
+            pid: Some(5436),
+            executable: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into(),
+            command_line: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile"
+                .into(),
+            cwd: PathBuf::from(r"D:\Other Proj\rust-vscode"),
+            alive: true,
+            rows: 24,
+            cols: 120,
+            shell_integration: "Rich".into(),
+        };
+        assert_eq!(
+            info.format_command_line(false),
+            r"...\powershell.exe -NoProfile"
+        );
+        assert_eq!(
+            info.format_command_line(true),
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile"
+        );
     }
 }

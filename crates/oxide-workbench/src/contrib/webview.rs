@@ -7,7 +7,7 @@
 use crate::ColorTheme;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
@@ -186,6 +186,8 @@ pub struct WebviewPanelRecord {
     pub view_type: String,
     pub title: String,
     pub html: String,
+    #[serde(default)]
+    pub html_version: u64,
     pub options: WebviewPanelOptions,
     pub persisted_state: Value,
     pub host_to_webview_messages: Vec<Value>,
@@ -223,11 +225,12 @@ pub struct CustomEditorRegistration {
     pub supports_multiple_editors: bool,
 }
 
-/// Central store of active Tier 5 WebView panels and Custom Editor providers.
+/// Central store of active Tier 5 WebView panels, WebviewView providers, and Custom Editors.
 #[derive(Debug, Default, Clone)]
 pub struct WebviewPanelStore {
     panels: HashMap<String, WebviewPanelRecord>,
     custom_editors: HashMap<String, CustomEditorRegistration>,
+    view_providers: HashSet<String>,
 }
 
 impl WebviewPanelStore {
@@ -245,6 +248,7 @@ impl WebviewPanelStore {
                 view_type,
                 title,
                 html: String::new(),
+                html_version: 0,
                 options,
                 persisted_state: Value::Null,
                 host_to_webview_messages: Vec::new(),
@@ -256,7 +260,42 @@ impl WebviewPanelStore {
     pub fn set_html(&mut self, handle: &str, html: String) {
         if let Some(p) = self.panels.get_mut(handle) {
             p.html = html;
+            p.html_version = p.html_version.saturating_add(1);
         }
+    }
+
+    pub fn set_options(&mut self, handle: &str, options: WebviewPanelOptions) {
+        if let Some(p) = self.panels.get_mut(handle) {
+            p.options = options;
+        }
+    }
+
+    pub fn register_view_provider(&mut self, view_id: String) {
+        self.view_providers.insert(view_id);
+    }
+
+    pub fn has_view_provider(&self, view_id: &str) -> bool {
+        self.view_providers.contains(view_id)
+    }
+
+    pub fn list_view_providers(&self) -> Vec<String> {
+        let mut out: Vec<_> = self.view_providers.iter().cloned().collect();
+        out.sort();
+        out
+    }
+
+    pub fn find_panel_by_view_type(&self, view_type: &str) -> Option<WebviewPanelRecord> {
+        self.panels
+            .values()
+            .find(|p| p.view_type == view_type)
+            .cloned()
+    }
+
+    pub fn drain_host_to_webview_messages(&mut self, handle: &str) -> Vec<Value> {
+        self.panels
+            .get_mut(handle)
+            .map(|p| std::mem::take(&mut p.host_to_webview_messages))
+            .unwrap_or_default()
     }
 
     pub fn set_title(&mut self, handle: &str, title: String) {

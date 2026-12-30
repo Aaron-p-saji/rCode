@@ -413,7 +413,7 @@ pub fn activity_bar_icon_button(
 ) -> Response {
     let sz = ui.available_width().clamp(36.0, 48.0);
     let glyph_sz = (sz * 0.5).clamp(18.0, 24.0);
-    let (rect, response) = ui.allocate_exact_size(vec2(sz, sz), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(sz, sz), Sense::click_and_drag());
     let painter = ui.painter();
 
     if selected {
