@@ -113,6 +113,7 @@ pub struct OxideDesktopApp {
     manage_menu_open: bool,
     manage_submenu: ManageSubmenu,
     manage_opened_frame: u64,
+    ext_gear_menu: Option<(String, egui::Pos2, u64)>,
     compact_density: bool,
     active_icon_theme: String,
     primary_sidebar_width: f32,
@@ -226,6 +227,7 @@ impl OxideDesktopApp {
             manage_menu_open: false,
             manage_submenu: ManageSubmenu::None,
             manage_opened_frame: 0,
+            ext_gear_menu: None,
             compact_density: initial_compact,
             active_icon_theme: initial_icon_theme,
             primary_sidebar_width: 255.0,
@@ -612,6 +614,7 @@ impl OxideDesktopApp {
         }
         self.manage_menu_open = false;
         self.manage_submenu = ManageSubmenu::None;
+        self.ext_gear_menu = None;
         self.notifications_center.drawer_open = false;
         self.suggest_widget.open = false;
     }
@@ -2305,8 +2308,9 @@ impl OxideDesktopApp {
                         if let Some(item) = ext_outcome.open_marketplace_detail {
                             self.open_marketplace_extension_detail(&item);
                         }
-                        if let Some((id, _anchor)) = ext_outcome.open_gear_menu {
-                            self.open_installed_extension_detail(&id);
+                        if let Some((id, anchor)) = ext_outcome.open_gear_menu {
+                            self.dismiss_all_popups();
+                            self.ext_gear_menu = Some((id, anchor, u64::MAX));
                         }
                         if let Some(theme_id) = ext_outcome.apply_color_theme {
                             self.workbench.set_active_theme(&theme_id);
@@ -6192,6 +6196,293 @@ impl OxideDesktopApp {
         }
     }
 
+    /// Authentic VS Code Extension Gear (`⚙`) Context Menu matching Screenshot 10:
+    /// Enable/Disable (User & Workspace), Auto Update, Set Theme/Icon Theme, Activate,
+    /// Uninstall, Copy / ID / Link, Extension Settings (`@ext:`), Audit, and Workspace Recommendations.
+    fn render_extension_gear_menu(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
+        let Some((ext_id, anchor, mut opened_frame)) = self.ext_gear_menu.clone() else {
+            return;
+        };
+        let frame_nr = ctx.cumulative_pass_nr();
+        if opened_frame == u64::MAX {
+            opened_frame = frame_nr;
+            self.ext_gear_menu = Some((ext_id.clone(), anchor, opened_frame));
+        }
+        let can_dismiss_outside = frame_nr > opened_frame;
+
+        let ext = self
+            .workbench
+            .ext_host
+            .list_extensions()
+            .into_iter()
+            .find(|e| e.manifest.extension_id.eq_ignore_ascii_case(&ext_id));
+        let Some(ext) = ext else {
+            self.ext_gear_menu = None;
+            return;
+        };
+
+        let is_disabled = self.settings_store.is_extension_disabled(&ext_id);
+        let screen = ctx.screen_rect();
+        let menu_w = 248.0_f32;
+        let est_h = 370.0_f32;
+        let pos = pos2(
+            anchor.x.min(screen.max.x - menu_w - 8.0).max(8.0),
+            anchor.y.min(screen.max.y - est_h - 26.0).max(38.0),
+        );
+
+        let mut close_menu = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut chosen: Option<&'static str> = None;
+
+        let area_resp = egui::Area::new(egui::Id::new("oxide_extension_gear_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(palette.quick_input_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.input_border))
+                    .corner_radius(CornerRadius::same(6))
+                    .shadow(egui::Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_black_alpha(165),
+                    })
+                    .inner_margin(Margin::symmetric(4, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(menu_w);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+
+                        if ext_menu_row(ui, "Enable", is_disabled, palette).clicked() && is_disabled
+                        {
+                            chosen = Some("enable_user");
+                        }
+                        if ext_menu_row(ui, "Enable (Workspace)", is_disabled, palette).clicked()
+                            && is_disabled
+                        {
+                            chosen = Some("enable_ws");
+                        }
+                        ui.separator();
+                        if ext_menu_row(ui, "Disable", !is_disabled, palette).clicked()
+                            && !is_disabled
+                        {
+                            chosen = Some("disable_user");
+                        }
+                        if ext_menu_row(ui, "Disable (Workspace)", !is_disabled, palette).clicked()
+                            && !is_disabled
+                        {
+                            chosen = Some("disable_ws");
+                        }
+                        ui.separator();
+                        let au_lbl = if self.prefs.auto_update_extensions {
+                            "✓  Auto Update"
+                        } else {
+                            "     Auto Update"
+                        };
+                        if ext_menu_row(ui, au_lbl, true, palette).clicked() {
+                            chosen = Some("toggle_auto_update");
+                        }
+                        ui.separator();
+                        if !ext.contributes.themes.is_empty()
+                            && ext_menu_row(ui, "Set Color Theme", true, palette).clicked()
+                        {
+                            chosen = Some("apply_theme");
+                        }
+                        if !ext.contributes.icon_themes.is_empty()
+                            && ext_menu_row(ui, "Set File Icon Theme", true, palette).clicked()
+                        {
+                            chosen = Some("apply_icon_theme");
+                        }
+                        if ext_menu_row(ui, "Activate Extension Now", !is_disabled, palette)
+                            .clicked()
+                            && !is_disabled
+                        {
+                            chosen = Some("activate");
+                        }
+                        if ext_menu_row(ui, "Uninstall", true, palette).clicked() {
+                            chosen = Some("uninstall");
+                        }
+                        ui.separator();
+                        if ext_menu_row(ui, "Copy", true, palette).clicked() {
+                            chosen = Some("copy_full");
+                        }
+                        if ext_menu_row(ui, "Copy Extension ID", true, palette).clicked() {
+                            chosen = Some("copy_id");
+                        }
+                        if ext_menu_row(ui, "Copy Link", true, palette).clicked() {
+                            chosen = Some("copy_link");
+                        }
+                        ui.separator();
+                        if ext_menu_row(ui, "Extension Settings", true, palette).clicked() {
+                            chosen = Some("ext_settings");
+                        }
+                        if ext_menu_row(ui, "Open Extension Page (README)", true, palette).clicked()
+                        {
+                            chosen = Some("open_readme");
+                        }
+                        if ext_menu_row(ui, "Inspect .rvx Security Audit", true, palette).clicked()
+                        {
+                            chosen = Some("audit");
+                        }
+                        ui.separator();
+                        if ext_menu_row(ui, "Add to Workspace Recommendations", true, palette)
+                            .clicked()
+                        {
+                            chosen = Some("add_rec");
+                        }
+                    });
+            });
+
+        if can_dismiss_outside && chosen.is_none() {
+            let outside = ctx.input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|p| !area_resp.response.rect.contains(p))
+            });
+            if outside {
+                close_menu = true;
+            }
+        }
+
+        if let Some(act) = chosen {
+            self.ext_gear_menu = None;
+            let (ns, name) = ext_id
+                .split_once('.')
+                .unwrap_or((&ext.manifest.publisher, &ext_id));
+            match act {
+                "enable_user" => {
+                    self.settings_store.set_extension_disabled(
+                        &ext_id,
+                        SettingsScope::User,
+                        false,
+                        &self.workbench,
+                    );
+                    if let Ok(mut n) = self.workbench.notifications.write() {
+                        n.info(format!("Enabled '{ext_id}' globally."));
+                    }
+                }
+                "enable_ws" => {
+                    self.settings_store.set_extension_disabled(
+                        &ext_id,
+                        SettingsScope::Workspace,
+                        false,
+                        &self.workbench,
+                    );
+                    if let Ok(mut n) = self.workbench.notifications.write() {
+                        n.info(format!("Enabled '{ext_id}' for Workspace."));
+                    }
+                }
+                "disable_user" => {
+                    self.settings_store.set_extension_disabled(
+                        &ext_id,
+                        SettingsScope::User,
+                        true,
+                        &self.workbench,
+                    );
+                    if let Ok(mut n) = self.workbench.notifications.write() {
+                        n.info(format!(
+                            "Disabled '{ext_id}' (saved to User settings.json)."
+                        ));
+                    }
+                }
+                "disable_ws" => {
+                    self.settings_store.set_extension_disabled(
+                        &ext_id,
+                        SettingsScope::Workspace,
+                        true,
+                        &self.workbench,
+                    );
+                    if let Ok(mut n) = self.workbench.notifications.write() {
+                        n.info(format!(
+                            "Disabled '{ext_id}' (saved to .vscode/settings.json)."
+                        ));
+                    }
+                }
+                "toggle_auto_update" => {
+                    self.prefs.auto_update_extensions = !self.prefs.auto_update_extensions;
+                    self.settings_store.set_key(
+                        SettingsScope::User,
+                        "extensions.autoUpdate",
+                        serde_json::Value::Bool(self.prefs.auto_update_extensions),
+                        &self.workbench,
+                    );
+                }
+                "apply_theme" => {
+                    if let Some(t) = ext.contributes.themes.first() {
+                        let tid = t.id.as_deref().unwrap_or(&t.label).to_string();
+                        self.workbench.set_active_theme(&tid);
+                        self.settings_store.set_key(
+                            SettingsScope::User,
+                            "workbench.colorTheme",
+                            serde_json::Value::String(tid),
+                            &self.workbench,
+                        );
+                    }
+                }
+                "apply_icon_theme" => {
+                    if let Some(it) = ext.contributes.icon_themes.first() {
+                        let itid = if it.id.is_empty() {
+                            it.label.clone()
+                        } else {
+                            it.id.clone()
+                        };
+                        self.active_icon_theme = itid.clone();
+                        self.prefs.icon_theme = itid.clone();
+                        self.settings_store.set_key(
+                            SettingsScope::User,
+                            "workbench.iconTheme",
+                            serde_json::Value::String(itid),
+                            &self.workbench,
+                        );
+                    }
+                }
+                "activate" => self.activate_extension_async(ext_id),
+                "uninstall" => self.uninstall_extension_live(&ext_id),
+                "copy_full" => {
+                    ctx.copy_text(format!(
+                        "{} ({} v{})",
+                        ext.manifest.display_name, ext_id, ext.manifest.version
+                    ));
+                }
+                "copy_id" => ctx.copy_text(ext_id),
+                "copy_link" => {
+                    ctx.copy_text(format!("https://open-vsx.org/extension/{ns}/{name}"));
+                }
+                "ext_settings" => {
+                    self.settings_view.filter_for_extension(&ext_id);
+                    self.settings_tab_open = true;
+                    self.center_mode = ActiveCenterTab::Settings;
+                }
+                "open_readme" => self.open_installed_extension_detail(&ext_id),
+                "audit" => {
+                    self.open_installed_extension_detail(&ext_id);
+                    if let Some(det) = self.active_ext_detail.as_mut() {
+                        det.active_subtab =
+                            crate::ui::extension_detail::ExtensionDetailSubTab::Audit;
+                    }
+                }
+                "add_rec" => {
+                    let root = self.workspace_root();
+                    match SettingsStore::add_workspace_recommendation(&root, &ext_id) {
+                        Ok(p) => {
+                            if let Ok(mut n) = self.workbench.notifications.write() {
+                                n.info(format!("Added '{ext_id}' to {}", p.display()));
+                            }
+                        }
+                        Err(err) => {
+                            if let Ok(mut n) = self.workbench.notifications.write() {
+                                n.error(format!("Failed updating extensions.json: {err}"));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if close_menu {
+            self.ext_gear_menu = None;
+        }
+    }
+
     fn render_notifications(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
         self.notifications_center
             .render(ctx, &self.workbench, palette);
@@ -6475,6 +6766,42 @@ fn status_bar_problems_pill(
     resp.on_hover_text("Problems (Errors & Warnings)")
 }
 
+fn ext_menu_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    enabled: bool,
+    palette: &ResolvedUiPalette,
+) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(w, 24.0),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if enabled && resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), palette.selection_bg);
+    }
+    let fg = if !enabled {
+        palette.muted_fg.gamma_multiply(0.55)
+    } else if resp.hovered() {
+        Color32::WHITE
+    } else {
+        palette.editor_fg
+    };
+    ui.painter().text(
+        pos2(rect.min.x + 14.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        fg,
+    );
+    resp
+}
+
 fn manage_menu_row(
     ui: &mut egui::Ui,
     label: &str,
@@ -6697,6 +7024,7 @@ impl eframe::App for OxideDesktopApp {
         self.render_quick_pick_modal(ctx, &palette);
         self.render_status_quick_picks(ctx, &palette);
         self.render_manage_gear_popup(ctx, &palette);
+        self.render_extension_gear_menu(ctx, &palette);
         self.marketplace
             .render_audit_modal(ctx, &palette, &self.workbench);
         self.render_notifications(ctx, &palette);
