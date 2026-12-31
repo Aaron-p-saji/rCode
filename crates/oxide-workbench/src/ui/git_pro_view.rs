@@ -614,143 +614,140 @@ impl GitProViewState {
         let mut outcome = GitProUiOutcome::default();
         self.ensure_graph_loaded(repo_root);
 
-        // Top separator hairline above Graph section
-        let sep_r = ui.available_rect_before_wrap();
-        ui.painter().line_segment(
-            [
-                pos2(sep_r.min.x - 10.0, sep_r.min.y),
-                pos2(sep_r.max.x + 10.0, sep_r.min.y),
-            ],
-            Stroke::new(1.0_f32, palette.border),
-        );
-        ui.add_space(4.0);
-
-        // Collapsible `v Graph  $(git-branch) Auto` header + VS Code action toolbar
+        // Collapsible `v Graph  $(git-branch) Auto` header + VS Code action toolbar (full-bleed edge-to-edge)
         let mut toggle_graph = false;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(3.0, 0.0);
-            let chev = if self.scm_graph_expanded {
-                Codicon::ChevronDown
-            } else {
-                Codicon::ChevronRight
-            };
-            inline_icon(ui, chev, 12.0, palette.muted_fg);
-            if ui
-                .selectable_label(
-                    false,
-                    RichText::new("Graph")
-                        .size(12.0)
-                        .strong()
-                        .color(palette.editor_fg),
-                )
-                .clicked()
-            {
-                toggle_graph = true;
-            }
-            inline_icon(ui, Codicon::GitBranch, 12.0, palette.muted_fg);
-            let mode_lbl = if self.graph_all_branches {
-                "All"
-            } else {
-                "Auto"
-            };
-            if ui
-                .selectable_label(
-                    false,
-                    RichText::new(mode_lbl).size(11.0).color(palette.muted_fg),
-                )
-                .on_hover_text("Toggle Graph Scope: Auto (HEAD branch) vs All branches")
-                .clicked()
-            {
-                self.graph_all_branches = !self.graph_all_branches;
-                self.refresh_graph(repo_root);
-            }
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(8, 3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(3.0, 0.0);
+                    let chev = if self.scm_graph_expanded {
+                        Codicon::ChevronDown
+                    } else {
+                        Codicon::ChevronRight
+                    };
+                    inline_icon(ui, chev, 12.0, palette.muted_fg);
+                    if ui
+                        .selectable_label(
+                            false,
+                            RichText::new("Graph")
+                                .size(12.0)
+                                .strong()
+                                .color(palette.editor_fg),
+                        )
+                        .clicked()
+                    {
+                        toggle_graph = true;
+                    }
+                    inline_icon(ui, Codicon::GitBranch, 12.0, palette.muted_fg);
+                    let mode_lbl = if self.graph_all_branches {
+                        "All"
+                    } else {
+                        "Auto"
+                    };
+                    if ui
+                        .selectable_label(
+                            false,
+                            RichText::new(mode_lbl).size(11.0).color(palette.muted_fg),
+                        )
+                        .on_hover_text("Toggle Graph Scope: Auto (HEAD branch) vs All branches")
+                        .clicked()
+                    {
+                        self.graph_all_branches = !self.graph_all_branches;
+                        self.refresh_graph(repo_root);
+                    }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing = vec2(1.0, 0.0);
-                if icon_button(
-                    ui,
-                    Codicon::Refresh,
-                    20.0,
-                    13.0,
-                    "Refresh Graph",
-                    palette.muted_fg,
-                    palette.hover_bg,
-                )
-                .clicked()
-                {
-                    self.refresh_graph(repo_root);
-                }
-                if icon_button(
-                    ui,
-                    Codicon::CloudUpload,
-                    20.0,
-                    13.0,
-                    "Push",
-                    palette.muted_fg,
-                    palette.hover_bg,
-                )
-                .clicked()
-                {
-                    self.spawn_git_action(repo_root, "Pushed branch to remote.".into(), |s| {
-                        s.push_current()
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing = vec2(1.0, 0.0);
+                        if icon_button(
+                            ui,
+                            Codicon::Refresh,
+                            20.0,
+                            13.0,
+                            "Refresh Graph",
+                            palette.muted_fg,
+                            palette.hover_bg,
+                        )
+                        .clicked()
+                        {
+                            self.refresh_graph(repo_root);
+                        }
+                        if icon_button(
+                            ui,
+                            Codicon::CloudUpload,
+                            20.0,
+                            13.0,
+                            "Push",
+                            palette.muted_fg,
+                            palette.hover_bg,
+                        )
+                        .clicked()
+                        {
+                            self.spawn_git_action(
+                                repo_root,
+                                "Pushed branch to remote.".into(),
+                                |s| s.push_current(),
+                            );
+                        }
+                        if icon_button(
+                            ui,
+                            Codicon::CloudDownload,
+                            20.0,
+                            13.0,
+                            "Pull",
+                            palette.muted_fg,
+                            palette.hover_bg,
+                        )
+                        .clicked()
+                        {
+                            self.spawn_git_action(
+                                repo_root,
+                                "Pulled latest changes.".into(),
+                                |s| s.pull_current(),
+                            );
+                        }
+                        if icon_button(
+                            ui,
+                            Codicon::Sync,
+                            20.0,
+                            13.0,
+                            "Fetch All Remotes",
+                            palette.muted_fg,
+                            palette.hover_bg,
+                        )
+                        .clicked()
+                        {
+                            self.spawn_git_action(repo_root, "Fetched all remotes.".into(), |s| {
+                                s.fetch_all()
+                            });
+                        }
+                        if icon_button(
+                            ui,
+                            Codicon::Target,
+                            20.0,
+                            13.0,
+                            "Open Full Commit Graph",
+                            palette.link_fg,
+                            palette.hover_bg,
+                        )
+                        .clicked()
+                        {
+                            outcome.open_full_graph = true;
+                        }
                     });
-                }
-                if icon_button(
-                    ui,
-                    Codicon::CloudDownload,
-                    20.0,
-                    13.0,
-                    "Pull",
-                    palette.muted_fg,
-                    palette.hover_bg,
-                )
-                .clicked()
-                {
-                    self.spawn_git_action(repo_root, "Pulled latest changes.".into(), |s| {
-                        s.pull_current()
-                    });
-                }
-                if icon_button(
-                    ui,
-                    Codicon::Sync,
-                    20.0,
-                    13.0,
-                    "Fetch All Remotes",
-                    palette.muted_fg,
-                    palette.hover_bg,
-                )
-                .clicked()
-                {
-                    self.spawn_git_action(repo_root, "Fetched all remotes.".into(), |s| {
-                        s.fetch_all()
-                    });
-                }
-                if icon_button(
-                    ui,
-                    Codicon::Target,
-                    20.0,
-                    13.0,
-                    "Open Full Commit Graph",
-                    palette.link_fg,
-                    palette.hover_bg,
-                )
-                .clicked()
-                {
-                    outcome.open_full_graph = true;
-                }
+                });
             });
-        });
         if toggle_graph {
             self.scm_graph_expanded = !self.scm_graph_expanded;
         }
 
         if self.scm_graph_expanded {
             let reserved_footer = if self.scm_gitlens_expanded {
-                132.0
+                136.0
             } else {
-                30.0
+                28.0
             };
-            let graph_h = (ui.available_height() - reserved_footer).max(110.0);
+            let graph_h = (ui.available_height() - reserved_footer).max(80.0);
             let mut clicked_sha: Option<String> = None;
 
             if self.graph_loading && self.graph.rows.is_empty() {
@@ -870,38 +867,40 @@ impl GitProViewState {
             }
         }
 
-        // Collapsible `> Git History` footer bar right underneath Graph
-        ui.add_space(4.0);
+        // Collapsible `> Git History` footer bar right underneath Graph (full-bleed edge-to-edge)
         let gl_top = ui.available_rect_before_wrap();
         ui.painter().line_segment(
             [
-                pos2(gl_top.min.x - 10.0, gl_top.min.y),
-                pos2(gl_top.max.x + 10.0, gl_top.min.y),
+                pos2(gl_top.min.x, gl_top.min.y),
+                pos2(gl_top.max.x, gl_top.min.y),
             ],
             Stroke::new(1.0_f32, palette.border),
         );
-        ui.add_space(3.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
-            let chev = if self.scm_gitlens_expanded {
-                Codicon::ChevronDown
-            } else {
-                Codicon::ChevronRight
-            };
-            inline_icon(ui, chev, 12.0, palette.muted_fg);
-            if ui
-                .selectable_label(
-                    false,
-                    RichText::new("Git History")
-                        .size(12.0)
-                        .strong()
-                        .color(palette.editor_fg),
-                )
-                .clicked()
-            {
-                self.scm_gitlens_expanded = !self.scm_gitlens_expanded;
-            }
-        });
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                    let chev = if self.scm_gitlens_expanded {
+                        Codicon::ChevronDown
+                    } else {
+                        Codicon::ChevronRight
+                    };
+                    inline_icon(ui, chev, 12.0, palette.muted_fg);
+                    if ui
+                        .selectable_label(
+                            false,
+                            RichText::new("Git History")
+                                .size(12.0)
+                                .strong()
+                                .color(palette.editor_fg),
+                        )
+                        .clicked()
+                    {
+                        self.scm_gitlens_expanded = !self.scm_gitlens_expanded;
+                    }
+                });
+            });
 
         if self.scm_gitlens_expanded {
             ui.add_space(3.0);

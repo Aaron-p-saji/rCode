@@ -27,6 +27,25 @@ pub enum TerminalError {
     Io(#[from] std::io::Error),
 }
 
+/// ANSI / RGB terminal foreground color emitted by the VT100 emulator.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TerminalColor {
+    #[default]
+    Default,
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
+
+/// Contiguous run of terminal cells sharing identical ANSI styling on a single row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalCellSpan {
+    pub text: String,
+    pub fg: TerminalColor,
+    pub bold: bool,
+}
+
 /// Immutable snapshot of a terminal screen ready for GPU rendering.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +58,8 @@ pub struct TerminalSnapshot {
     pub cursor_col: u16,
     pub alive: bool,
     pub lines: Vec<String>,
+    #[serde(default)]
+    pub styled_lines: Vec<Vec<TerminalCellSpan>>,
 }
 
 /// Detailed OS process metadata for a live PTY session, powering VS Code's Terminal Tabs
@@ -155,6 +176,60 @@ impl TerminalScreenBuffer {
         let (rows, cols) = screen.size();
         let (cursor_row, cursor_col) = screen.cursor_position();
         let lines: Vec<String> = screen.rows(0, cols).collect();
+        let mut styled_lines = Vec::with_capacity(rows as usize);
+        for r in 0..rows {
+            let mut spans: Vec<TerminalCellSpan> = Vec::new();
+            let mut cur_fg = TerminalColor::Default;
+            let mut cur_bold = false;
+            let mut cur_text = String::new();
+            for c in 0..cols {
+                let (ch, fg, bold) = if let Some(cell) = screen.cell(r, c) {
+                    if cell.is_wide_continuation() {
+                        continue;
+                    }
+                    let txt = cell.contents();
+                    let ch = if txt.is_empty() { " ".to_string() } else { txt };
+                    let fg = match cell.fgcolor() {
+                        vt100::Color::Default => TerminalColor::Default,
+                        vt100::Color::Idx(idx) => TerminalColor::Indexed(idx),
+                        vt100::Color::Rgb(rr, gg, bb) => TerminalColor::Rgb(rr, gg, bb),
+                    };
+                    (ch, fg, cell.bold())
+                } else {
+                    (" ".to_string(), TerminalColor::Default, false)
+                };
+                if !cur_text.is_empty() && (fg != cur_fg || bold != cur_bold) {
+                    spans.push(TerminalCellSpan {
+                        text: std::mem::take(&mut cur_text),
+                        fg: cur_fg,
+                        bold: cur_bold,
+                    });
+                }
+                cur_fg = fg;
+                cur_bold = bold;
+                cur_text.push_str(&ch);
+            }
+            if !cur_text.is_empty() {
+                spans.push(TerminalCellSpan {
+                    text: cur_text,
+                    fg: cur_fg,
+                    bold: cur_bold,
+                });
+            }
+            // Trim trailing spaces from the final default-colored span cleanly
+            while let Some(last) = spans.last_mut() {
+                let trimmed = last.text.trim_end_matches(' ');
+                if trimmed.is_empty() {
+                    spans.pop();
+                } else {
+                    if trimmed.len() != last.text.len() {
+                        last.text.truncate(trimmed.len());
+                    }
+                    break;
+                }
+            }
+            styled_lines.push(spans);
+        }
         TerminalSnapshot {
             id,
             title: title.to_string(),
@@ -164,6 +239,7 @@ impl TerminalScreenBuffer {
             cursor_col,
             alive,
             lines,
+            styled_lines,
         }
     }
 }

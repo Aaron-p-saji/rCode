@@ -82,6 +82,24 @@ pub struct OxideWorkbench {
     models: RwLock<HashMap<Uri, TextModel>>,
 }
 
+/// Strips Windows `\\?\` / `\\?\UNC\` verbatim path prefixes produced by `fs::canonicalize()`
+/// so PowerShell prompts (`PS D:\...`), `Uri::file`, and extension CLI flags (`--add-dir=...`)
+/// receive clean standard paths.
+pub fn normalize_fs_path(path: &Path) -> PathBuf {
+    let raw = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let s = raw.to_string_lossy();
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    raw
+}
+
 impl OxideWorkbench {
     pub fn new(initial_trust: WorkspaceTrustState) -> Self {
         Self::with_storage(initial_trust, Arc::new(StorageService::in_memory()))
@@ -175,7 +193,7 @@ impl OxideWorkbench {
 
     /// Opens a workspace folder, initializing Explorer tree, Git SCM discovery, and saved theme.
     pub fn open_workspace_folder(&self, root: &Path) {
-        let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let canonical = normalize_fs_path(root);
         if let Ok(mut ws) = self.workspace_root.write() {
             *ws = Some(canonical.clone());
         }
@@ -198,7 +216,7 @@ impl OxideWorkbench {
 
     /// Opens a file on disk into an editor tab with automatic language detection.
     pub fn open_file_from_disk(&self, path: &Path) -> Result<Uri, WorkbenchError> {
-        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let canonical = normalize_fs_path(path);
         let uri = Uri::file(&canonical);
         let already_open = self
             .models

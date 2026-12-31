@@ -166,7 +166,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Open { path, headless } => {
-            let abs = std::fs::canonicalize(&path).unwrap_or(path);
+            let abs = oxide_workbench::normalize_fs_path(&path);
             let uri = Uri::file(&abs);
             let ws_root = if abs.is_file() {
                 abs.parent().unwrap_or(&abs).to_path_buf()
@@ -344,7 +344,7 @@ async fn main() -> Result<()> {
         },
         Commands::Remote { action } => match action {
             RemoteCommands::Serve { path, bind, token } => {
-                let abs = std::fs::canonicalize(&path).unwrap_or(path);
+                let abs = oxide_workbench::normalize_fs_path(&path);
                 workbench.open_workspace_folder(&abs);
                 let running = start_remote_server(
                     RemoteServerConfig {

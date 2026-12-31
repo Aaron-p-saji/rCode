@@ -54,8 +54,8 @@ pub use contrib::search::{
 };
 pub use contrib::tasks::{TaskDefinition, TaskExecutionStatus, TaskRunRecord, TaskService};
 pub use contrib::terminal::{
-    default_shell_program, PtyHostService, TerminalError, TerminalProcessInfo,
-    TerminalScreenBuffer, TerminalSnapshot,
+    default_shell_program, PtyHostService, TerminalCellSpan, TerminalColor, TerminalError,
+    TerminalProcessInfo, TerminalScreenBuffer, TerminalSnapshot,
 };
 pub use contrib::testing::{
     CommentThreadRecord, CommentThreadStore, ReviewComment, ScmProviderRecord, ScmProviderStore,
@@ -80,4 +80,4 @@ pub use output::{
 pub use quick_open::{fuzzy_score, QuickPickCategory, QuickPickItem, QuickPickModel};
 pub use rpc_handlers::bind_main_thread_rpc;
 pub use themes::{ColorTheme, ThemeRegistry};
-pub use workbench::{detect_language_id, OxideWorkbench, WorkbenchError};
+pub use workbench::{detect_language_id, normalize_fs_path, OxideWorkbench, WorkbenchError};

@@ -33,6 +33,8 @@ struct LiveWebviewInstance {
     last_html_version: u64,
     last_rect: egui::Rect,
     visible: bool,
+    page_ready: bool,
+    pending_messages: Vec<Value>,
 }
 
 /// Manages real embedded child WebView2/WKWebView/WebKitGTK instances attached to `eframe::Frame`.
@@ -79,8 +81,30 @@ impl NativeWebviewHost {
         workbench: &Arc<OxideWorkbench>,
         rt_handle: &tokio::runtime::Handle,
     ) {
-        // 1. Drain any incoming messages from WebView2 -> forward to isolated JS ExtHost
+        // 1. Drain any incoming messages from WebView2 -> handle internal lifecycle signals or forward to ExtHost
         while let Ok((handle, msg)) = self.ipc_rx.try_recv() {
+            if let Some(kind) = msg.get("__oxide_internal").and_then(|v| v.as_str()) {
+                match kind {
+                    "page_ready" => {
+                        if let Some(inst) = self.instances.get_mut(&handle) {
+                            inst.page_ready = true;
+                            let queued = std::mem::take(&mut inst.pending_messages);
+                            for pending in queued {
+                                dispatch_message_to_webview(&inst.webview, &pending);
+                            }
+                        }
+                    }
+                    "console_error" => {
+                        let detail = msg
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown");
+                        tracing::warn!(handle = %handle, "WebView JS error: {detail}");
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if let Ok(mut wv) = workbench.webviews.write() {
                 wv.receive_message_from_webview(&handle, msg.clone());
             }
@@ -155,6 +179,8 @@ impl NativeWebviewHost {
                 inst.visible = true;
             }
             if inst.last_html_version != rec.html_version {
+                inst.page_ready = false;
+                inst.pending_messages.clear();
                 let _ = inst.webview.load_url(&url_base);
                 inst.last_html_version = rec.html_version;
             }
@@ -192,6 +218,8 @@ impl NativeWebviewHost {
                             last_html_version: rec.html_version,
                             last_rect: target.rect,
                             visible: true,
+                            page_ready: false,
+                            pending_messages: Vec::new(),
                         },
                     );
                 }
@@ -208,17 +236,24 @@ impl NativeWebviewHost {
             .map(|mut wv| wv.drain_host_to_webview_messages(&rec.handle))
             .unwrap_or_default();
         if !outgoing.is_empty() {
-            if let Some(inst) = self.instances.get(&rec.handle) {
+            if let Some(inst) = self.instances.get_mut(&rec.handle) {
                 for msg in outgoing {
-                    if let Ok(json_str) = serde_json::to_string(&msg) {
-                        let js = format!(
-                            "window.dispatchEvent(new MessageEvent('message', {{ data: {json_str} }}));"
-                        );
-                        let _ = inst.webview.evaluate_script(&js);
+                    if inst.page_ready {
+                        dispatch_message_to_webview(&inst.webview, &msg);
+                    } else {
+                        inst.pending_messages.push(msg);
                     }
                 }
             }
         }
+    }
+}
+
+fn dispatch_message_to_webview(webview: &WebView, msg: &Value) {
+    if let Ok(json_str) = serde_json::to_string(msg) {
+        let js =
+            format!("window.dispatchEvent(new MessageEvent('message', {{ data: {json_str} }}));");
+        let _ = webview.evaluate_script(&js);
     }
 }
 
@@ -281,7 +316,7 @@ fn build_init_preload_script(theme: &ColorTheme) -> String {
       return _api;
     }};
   }}
-  document.addEventListener('DOMContentLoaded', function() {{
+  function notifyReady() {{
     try {{
       if (document.body && !document.body.classList.contains('{body_class}')) {{
         document.body.classList.add('{body_class}');
@@ -292,8 +327,26 @@ fn build_init_preload_script(theme: &ColorTheme) -> String {
         st.textContent = {theme_css_json};
         (document.head || document.documentElement).appendChild(st);
       }}
+      if (window.ipc && typeof window.ipc.postMessage === 'function') {{
+        window.ipc.postMessage(JSON.stringify({{ __oxide_internal: 'page_ready' }}));
+      }}
+    }} catch (_) {{}}
+  }}
+  window.addEventListener('error', function(ev) {{
+    try {{
+      if (window.ipc && typeof window.ipc.postMessage === 'function') {{
+        window.ipc.postMessage(JSON.stringify({{
+          __oxide_internal: 'console_error',
+          message: String(ev && (ev.message || ev.error) || 'script error')
+        }}));
+      }}
     }} catch (_) {{}}
   }});
+  if (document.readyState === 'loading') {{
+    document.addEventListener('DOMContentLoaded', notifyReady);
+  }} else {{
+    setTimeout(notifyReady, 0);
+  }}
 }})();"#
     )
 }
@@ -334,7 +387,8 @@ fn handle_custom_protocol_request(
     roots: &Arc<RwLock<Vec<PathBuf>>>,
 ) -> Response<std::borrow::Cow<'static, [u8]>> {
     let trimmed = raw_path.trim_start_matches('/');
-    if let Some(handle) = trimmed.strip_prefix("__host/") {
+    if let Some(handle_raw) = trimmed.strip_prefix("__host/") {
+        let handle = handle_raw.split(['?', '#']).next().unwrap_or(handle_raw);
         let html = docs
             .read()
             .ok()
@@ -343,6 +397,7 @@ fn handle_custom_protocol_request(
         return Response::builder()
             .status(StatusCode::OK)
             .header("Content-Type", "text/html; charset=utf-8")
+            .header("Cache-Control", "no-store")
             .body(std::borrow::Cow::Owned(html.into_bytes()))
             .unwrap_or_else(|_| Response::new(std::borrow::Cow::Borrowed(&[][..])));
     }
