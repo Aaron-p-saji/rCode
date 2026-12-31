@@ -1551,7 +1551,20 @@ mod tests {
             assert!(ok, "expected webviewView '{view_id}' to resolve");
         }
         if !providers.is_empty() {
-            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+            // Wait up to 8s for real Antigravity server startup + `asExternalUri` -> `jetski-frame` transition
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            loop {
+                let ready = wb
+                    .webviews
+                    .read()
+                    .expect("wv")
+                    .find_panel_by_view_type("antigravity.panel")
+                    .is_some_and(|p| p.html.contains("jetski-frame"));
+                if ready || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
         }
         let panels = wb.webviews.read().expect("wv").list_panels();
         let cmds: Vec<String> = wb
@@ -1574,12 +1587,19 @@ mod tests {
         );
         for p in &panels {
             eprintln!(
-                "  WebView '{}' (viewType={}) html_len={} has_jetski_iframe={}",
+                "  WebView '{}' (viewType={}) html_len={} html_version={} has_jetski_iframe={}",
                 p.handle,
                 p.view_type,
                 p.html.len(),
+                p.html_version,
                 p.html.contains("jetski-frame")
             );
+            if p.view_type == "antigravity.panel" {
+                assert!(
+                    p.html.contains("jetski-frame"),
+                    "Expected Antigravity panel to transition past loading screen into real jetski-frame iframe!"
+                );
+            }
         }
         wb.ext_host.js_host().shutdown().await;
     }

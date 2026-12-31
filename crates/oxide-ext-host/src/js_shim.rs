@@ -306,7 +306,13 @@ class Uri {
     };
   }
   static file(fsPath) {
-    let p = String(fsPath).replace(/\\/g, '/');
+    let raw = String(fsPath);
+    if (raw.startsWith('\\\\?\\UNC\\') || raw.startsWith('//?/UNC/')) {
+      raw = '//' + raw.slice(8);
+    } else if (raw.startsWith('\\\\?\\') || raw.startsWith('//?/')) {
+      raw = raw.slice(4);
+    }
+    let p = raw.replace(/\\/g, '/');
     if (/^[A-Za-z]:/.test(p)) p = '/' + p[0].toLowerCase() + p.slice(1);
     else if (!p.startsWith('/')) p = '/' + p;
     return new Uri('file', '', p, '', '');
@@ -873,7 +879,8 @@ const vscodeApi = {
             return true;
           },
           asWebviewUri(localUri) {
-            const p = ((localUri && localUri.fsPath) || String(localUri)).replace(/\\/g, '/');
+            let p = ((localUri && localUri.fsPath) || String(localUri)).replace(/\\/g, '/');
+            if (p.startsWith('//?/')) p = p.slice(4);
             const encoded = encodeURIComponent(p);
             return Uri.parse(
               isWin
@@ -1285,7 +1292,30 @@ const vscodeApi = {
     isNewAppInstall: false,
     isTelemetryEnabled: false,
     onDidChangeTelemetryEnabled: onDidChangeTelemetryEnabled.event,
-    async openExternal() { return true; },
+    async asExternalUri(target) {
+      if (!target) return Uri.parse('');
+      return target instanceof Uri ? target : Uri.parse(String(target));
+    },
+    async openExternal(target) {
+      try {
+        const url = typeof target === 'string' ? target : (target && typeof target.toString === 'function' ? target.toString() : '');
+        if (!/^https?:\/\/|^mailto:/i.test(url)) return false;
+        const cp = require('child_process');
+        if (process.platform === 'win32') {
+          const child = cp.spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore', windowsHide: true });
+          child.unref();
+        } else if (process.platform === 'darwin') {
+          const child = cp.spawn('open', [url], { detached: true, stdio: 'ignore' });
+          child.unref();
+        } else {
+          const child = cp.spawn('xdg-open', [url], { detached: true, stdio: 'ignore' });
+          child.unref();
+        }
+        return true;
+      } catch (_) {
+        return false;
+      }
+    },
     clipboard: {
       readText: async () => '',
       writeText: async () => {},
@@ -2209,7 +2239,8 @@ extHandlers.set(EXT_CTX.ExtHostWebviews, async (method, args, token) => {
           return true;
         },
         asWebviewUri(localUri) {
-          const p = ((localUri && localUri.fsPath) || String(localUri)).replace(/\\/g, '/');
+          let p = ((localUri && localUri.fsPath) || String(localUri)).replace(/\\/g, '/');
+          if (p.startsWith('//?/')) p = p.slice(4);
           const encoded = encodeURIComponent(p);
           return Uri.parse(
             isWin

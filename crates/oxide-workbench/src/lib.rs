@@ -80,4 +80,4 @@ pub use output::{
 pub use quick_open::{fuzzy_score, QuickPickCategory, QuickPickItem, QuickPickModel};
 pub use rpc_handlers::bind_main_thread_rpc;
 pub use themes::{ColorTheme, ThemeRegistry};
-pub use workbench::{detect_language_id, OxideWorkbench, WorkbenchError};
+pub use workbench::{detect_language_id, normalize_fs_path, OxideWorkbench, WorkbenchError};
