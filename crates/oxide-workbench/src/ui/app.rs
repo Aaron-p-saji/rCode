@@ -58,6 +58,9 @@ use crate::ui::quick_pick_popups::{StatusQuickPick, StatusQuickPickAction, Statu
 use crate::ui::search_view::SearchViewState;
 use crate::ui::settings_store::SettingsStore;
 use crate::ui::settings_view::{EditorPreferences, SettingsScope, SettingsViewState};
+use crate::ui::terminal_groups::{
+    ansi_color_to_egui, encode_egui_key_to_pty, TerminalGroupManager, TerminalTreeConnector,
+};
 use crate::ui::theme_bridge::{build_highlighted_layout_job_with_find, ResolvedUiPalette};
 use crate::ui::view_layout::{
     builtin_container_title, ActiveViewDrag, ViewContainerLocation, ViewLayoutStore,
@@ -197,10 +200,10 @@ pub struct OxideDesktopApp {
     // Live Open VSX Extensions Marketplace
     marketplace: ExtensionsMarketplaceState,
 
-    // Integrated Terminal (`ptyHost`) panel state
-    terminal_ids: Vec<(u64, String)>,
-    active_terminal_id: Option<u64>,
-    terminal_input: String,
+    // Integrated Terminal (`ptyHost`) split groups & interactive PTY state (`T140`)
+    terminal_groups: TerminalGroupManager,
+    terminal_focused_id: Option<u64>,
+    terminal_last_grid: std::collections::HashMap<u64, (u16, u16)>,
     terminal_list_width: f32,
     terminal_hover_card: Option<(u64, Rect)>,
     terminal_hover_detailed: bool,
@@ -356,9 +359,9 @@ impl OxideDesktopApp {
             git_changes_expanded: true,
             git_pro: GitProViewState::default(),
             marketplace: ExtensionsMarketplaceState::default(),
-            terminal_ids: Vec::new(),
-            active_terminal_id: None,
-            terminal_input: String::new(),
+            terminal_groups: TerminalGroupManager::default(),
+            terminal_focused_id: None,
+            terminal_last_grid: std::collections::HashMap::new(),
             terminal_list_width: 148.0,
             terminal_hover_card: None,
             terminal_hover_detailed: false,
@@ -682,33 +685,44 @@ impl OxideDesktopApp {
     }
 
     fn clear_active_terminal(&mut self) {
-        if let Some(id) = self.active_terminal_id {
+        if let Some(id) = self.terminal_groups.active_terminal_id {
             let cmd = if cfg!(windows) { "cls\r\n" } else { "clear\n" };
             let _ = self.workbench.pty.write_input(id, cmd.as_bytes());
         }
     }
 
     fn kill_active_terminal(&mut self) {
-        if let Some(id) = self.active_terminal_id {
+        if let Some(id) = self.terminal_groups.active_terminal_id {
             self.kill_terminal_by_id(id);
         }
     }
 
     fn kill_terminal_by_id(&mut self, id: u64) {
         let _ = self.workbench.pty.close_terminal(id);
-        self.terminal_ids.retain(|(tid, _)| *tid != id);
+        self.terminal_groups.remove_pane(id);
+        self.terminal_last_grid.remove(&id);
+        if self.terminal_focused_id == Some(id) {
+            self.terminal_focused_id = self.terminal_groups.active_terminal_id;
+        }
         if self.terminal_hover_card.is_some_and(|(hid, _)| hid == id) {
             self.terminal_hover_card = None;
         }
         if self.dragged_terminal.is_some_and(|(did, _, _)| did == id) {
             self.dragged_terminal = None;
         }
-        if self.active_terminal_id == Some(id) {
-            self.active_terminal_id = self.terminal_ids.last().map(|(tid, _)| *tid);
+    }
+
+    fn split_active_terminal(&mut self) {
+        if let Some(id) = self.terminal_groups.active_terminal_id {
+            self.split_terminal_pane(id);
+        } else {
+            self.spawn_new_terminal();
         }
     }
 
-    fn split_terminal_after(&mut self, after_id: u64) {
+    /// True VS Code Split Terminal (`terminalGroupService.ts`): splits `target_id` side-by-side
+    /// INSIDE the same Terminal Group instead of creating a disconnected top-level terminal.
+    fn split_terminal_pane(&mut self, target_id: u64) {
         let cwd = self.workspace_root();
         let label = if cfg!(windows) {
             "powershell".to_string()
@@ -718,19 +732,11 @@ impl OxideDesktopApp {
         match self
             .workbench
             .pty
-            .spawn_terminal(&label, None, &cwd, 16, 110)
+            .spawn_terminal(&label, None, &cwd, 16, 80)
         {
             Ok(id) => {
-                if let Some(pos) = self
-                    .terminal_ids
-                    .iter()
-                    .position(|(tid, _)| *tid == after_id)
-                {
-                    self.terminal_ids.insert(pos + 1, (id, label));
-                } else {
-                    self.terminal_ids.push((id, label));
-                }
-                self.active_terminal_id = Some(id);
+                self.terminal_groups.split_pane(target_id, id, label);
+                self.terminal_focused_id = Some(id);
             }
             Err(err) => {
                 if let Ok(mut n) = self.workbench.notifications.write() {
@@ -753,8 +759,8 @@ impl OxideDesktopApp {
             .spawn_terminal(&label, None, &cwd, 16, 110)
         {
             Ok(id) => {
-                self.terminal_ids.push((id, label));
-                self.active_terminal_id = Some(id);
+                self.terminal_groups.add_new_group(id, label);
+                self.terminal_focused_id = Some(id);
             }
             Err(err) => {
                 if let Ok(mut n) = self.workbench.notifications.write() {
@@ -765,7 +771,7 @@ impl OxideDesktopApp {
     }
 
     fn ensure_terminal_spawned(&mut self) {
-        if self.active_terminal_id.is_none() {
+        if self.terminal_groups.is_empty() {
             self.spawn_new_terminal();
         }
     }
@@ -2777,6 +2783,13 @@ impl OxideDesktopApp {
                 }
                 self.spawn_new_terminal();
             }
+            "workbench.action.terminal.split" => {
+                if let Ok(mut l) = self.workbench.layout.write() {
+                    l.panel_visible = true;
+                    l.active_panel = PanelTab::Terminal;
+                }
+                self.split_active_terminal();
+            }
             "workbench.action.terminal.clear" => self.clear_active_terminal(),
             "workbench.action.terminal.kill" => self.kill_active_terminal(),
             "gitgraph.openGraph" => {
@@ -2867,6 +2880,42 @@ impl OxideDesktopApp {
         if self.settings_view.is_recording_keybinding() {
             self.pending_chord = None;
             return;
+        }
+
+        // When an interactive terminal pane holds focus, let terminal control keys (`Ctrl+C`,
+        // `Ctrl+D`, `Ctrl+L`, `Ctrl+Z`, `Ctrl+A/E/K/U/R/W/V`) pass directly to the OS PTY!
+        let terminal_is_focused = self.terminal_focused_id.is_some()
+            && !ctx.wants_keyboard_input()
+            && self
+                .workbench
+                .layout
+                .read()
+                .map(|l| l.panel_visible && l.active_panel == PanelTab::Terminal)
+                .unwrap_or(false);
+        if terminal_is_focused {
+            let pass_to_pty = ctx.input(|i| {
+                i.modifiers.ctrl
+                    && !i.modifiers.shift
+                    && !i.modifiers.alt
+                    && [
+                        Key::A,
+                        Key::C,
+                        Key::D,
+                        Key::E,
+                        Key::K,
+                        Key::L,
+                        Key::R,
+                        Key::U,
+                        Key::V,
+                        Key::W,
+                        Key::Z,
+                    ]
+                    .iter()
+                    .any(|k| i.key_pressed(*k))
+            });
+            if pass_to_pty {
+                return;
+            }
         }
 
         // Expire pending 2-key chord after 2.5 seconds (and schedule repaint while waiting)
@@ -5871,7 +5920,7 @@ impl OxideDesktopApp {
                                         Codicon::Trash,
                                         22.0,
                                         14.0,
-                                        "Kill Active Terminal",
+                                        "Kill Terminal",
                                         palette.muted_fg,
                                         palette.hover_bg,
                                     )
@@ -5881,16 +5930,16 @@ impl OxideDesktopApp {
                                     }
                                     if icon_button(
                                         ui,
-                                        Codicon::ClearAll,
+                                        Codicon::SplitRight,
                                         22.0,
                                         14.0,
-                                        "Clear Active Terminal",
+                                        "Split Terminal (Ctrl+Shift+5)",
                                         palette.muted_fg,
                                         palette.hover_bg,
                                     )
                                     .clicked()
                                     {
-                                        self.clear_active_terminal();
+                                        self.split_active_terminal();
                                     }
                                     if icon_button(
                                         ui,
@@ -5948,11 +5997,9 @@ impl OxideDesktopApp {
                 } else {
                     0.0
                 };
-                self.terminal_list_width = if show_list {
-                    list_w
-                } else {
-                    self.terminal_list_width
-                };
+                if show_list {
+                    self.terminal_list_width = list_w;
+                }
                 let sash_w = if show_list { 6.0 } else { 0.0 };
                 let term_w = (avail_w - list_w - sash_w).max(140.0);
                 let avail_h = ui.available_height().max(48.0);
@@ -5986,62 +6033,282 @@ impl OxideDesktopApp {
                 let mut clicked_split: Option<u64> = None;
                 let mut clicked_kill: Option<u64> = None;
                 let mut reorder_op: Option<(u64, u64, bool)> = None;
+                let mut split_sash_drag: Option<(usize, usize, f32, f32)> = None;
+                let mut split_sash_reset: Option<usize> = None;
+
+                let active_group_snapshot = self
+                    .terminal_groups
+                    .active_group()
+                    .map(|(g_idx, g)| (g_idx, g.panes.clone()));
+                let active_tid = self.terminal_groups.active_terminal_id;
+                let popups_open = self.quick_access_open
+                    || self.status_pick.is_open()
+                    || self.manage_menu_open
+                    || self.header_menu.is_open()
+                    || self.editor_ctx_menu.is_open()
+                    || self.settings_view.is_recording_keybinding();
 
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    // Left: Interactive ConPTY terminal stream
+
+                    // Left: Active Terminal Group viewport (1 pane OR N side-by-side split panes!)
                     ui.allocate_ui_with_layout(
                         vec2(term_w, avail_h),
-                        Layout::top_down(Align::Min),
+                        Layout::left_to_right(Align::Min),
                         |ui| {
-                            if let Some(id) = self.active_terminal_id {
-                                if let Ok(snap) = self.workbench.pty.snapshot(id) {
-                                    ScrollArea::vertical()
-                                        .id_salt("oxide_terminal_scroll")
-                                        .max_height((ui.available_height() - 26.0).max(60.0))
-                                        .stick_to_bottom(true)
-                                        .show(ui, |ui| {
-                                            let tsize = self.prefs.terminal_font_size;
-                                            for line in &snap.lines {
-                                                let trimmed = line.trim_end();
-                                                if !trimmed.is_empty() {
-                                                    let lcol =
-                                                        terminal_line_color(trimmed, palette);
-                                                    ui.label(
-                                                        RichText::new(trimmed)
-                                                            .monospace()
-                                                            .size(tsize)
-                                                            .color(lcol),
-                                                    );
-                                                }
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            if let Some((group_idx, panes)) = &active_group_snapshot {
+                                let pane_count = panes.len();
+                                let split_sash_w = 5.0_f32;
+                                let usable_w = (term_w
+                                    - split_sash_w * (pane_count.saturating_sub(1) as f32))
+                                    .max(80.0);
+                                let total_weight: f32 = panes
+                                    .iter()
+                                    .map(|p| p.weight.max(0.05))
+                                    .sum::<f32>()
+                                    .max(0.1);
+                                let tsize = self.prefs.terminal_font_size.clamp(11.0, 22.0);
+                                let font_id = FontId::monospace(tsize);
+                                let char_w =
+                                    ui.fonts(|f| f.glyph_width(&font_id, 'M')).max(tsize * 0.54);
+                                let line_h = (tsize * 1.28).max(15.0);
+
+                                for (p_idx, pane) in panes.iter().enumerate() {
+                                    let pane_w = (usable_w
+                                        * (pane.weight.max(0.05) / total_weight))
+                                        .max(72.0);
+                                    let is_focused_pane = active_tid == Some(pane.id);
+                                    let has_kbd_focus = self.terminal_focused_id == Some(pane.id)
+                                        && !ctx.wants_keyboard_input()
+                                        && !popups_open;
+
+                                    // Dynamically resize OS PTY grid to match pane pixel dimensions
+                                    let target_cols =
+                                        ((pane_w - 14.0) / char_w).floor().clamp(24.0, 320.0)
+                                            as u16;
+                                    let target_rows =
+                                        ((avail_h - 8.0) / line_h).floor().clamp(4.0, 120.0) as u16;
+                                    let cur_grid = self.terminal_last_grid.get(&pane.id).copied();
+                                    if cur_grid != Some((target_rows, target_cols)) {
+                                        let _ = self.workbench.pty.resize(
+                                            pane.id,
+                                            target_rows,
+                                            target_cols,
+                                        );
+                                        self.terminal_last_grid
+                                            .insert(pane.id, (target_rows, target_cols));
+                                    }
+
+                                    let (pane_rect, pane_resp) = ui
+                                        .allocate_exact_size(vec2(pane_w, avail_h), Sense::click());
+                                    if pane_resp.clicked()
+                                        || (pointer_clicked
+                                            && pointer_pos.is_some_and(|p| pane_rect.contains(p)))
+                                    {
+                                        clicked_select = Some(pane.id);
+                                        self.terminal_focused_id = Some(pane.id);
+                                        ctx.memory_mut(|m| {
+                                            if let Some(fid) = m.focused() {
+                                                m.surrender_focus(fid);
                                             }
                                         });
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(">")
-                                                .monospace()
-                                                .strong()
-                                                .color(palette.link_fg),
+                                    }
+
+                                    // Subtle top focus indicator when multiple split panes are visible
+                                    if pane_count > 1 && is_focused_pane {
+                                        ui.painter().line_segment(
+                                            [
+                                                pos2(pane_rect.min.x, pane_rect.min.y),
+                                                pos2(pane_rect.max.x, pane_rect.min.y),
+                                            ],
+                                            Stroke::new(1.5_f32, palette.accent),
                                         );
-                                        let resp = ui.add(
-                                            egui::TextEdit::singleline(&mut self.terminal_input)
-                                                .frame(false)
-                                                .font(egui::TextStyle::Monospace)
-                                                .desired_width(f32::INFINITY)
-                                                .hint_text("Type shell command and press Enter..."),
-                                        );
-                                        if resp.lost_focus()
-                                            && ui.input(|i| i.key_pressed(Key::Enter))
-                                        {
-                                            let payload = format!("{}\r\n", self.terminal_input);
-                                            let _ = self
-                                                .workbench
-                                                .pty
-                                                .write_input(id, payload.as_bytes());
-                                            self.terminal_input.clear();
-                                            resp.request_focus();
+                                    }
+
+                                    // Direct xterm-style interactive keyboard forwarding to the focused PTY!
+                                    if has_kbd_focus {
+                                        let events = ctx.input(|i| i.events.clone());
+                                        for ev in events {
+                                            match ev {
+                                                egui::Event::Text(text) => {
+                                                    if !text.is_empty() {
+                                                        let _ = self
+                                                            .workbench
+                                                            .pty
+                                                            .write_input(pane.id, text.as_bytes());
+                                                    }
+                                                }
+                                                egui::Event::Paste(text) => {
+                                                    if !text.is_empty() {
+                                                        let norm = text
+                                                            .replace("\r\n", "\r")
+                                                            .replace('\n', "\r");
+                                                        let _ = self
+                                                            .workbench
+                                                            .pty
+                                                            .write_input(pane.id, norm.as_bytes());
+                                                    }
+                                                }
+                                                egui::Event::Key {
+                                                    key,
+                                                    pressed: true,
+                                                    modifiers,
+                                                    ..
+                                                } => {
+                                                    if modifiers.ctrl
+                                                        && !modifiers.shift
+                                                        && key == Key::V
+                                                    {
+                                                        continue;
+                                                    }
+                                                    if let Some(bytes) =
+                                                        encode_egui_key_to_pty(key, modifiers)
+                                                    {
+                                                        let _ = self
+                                                            .workbench
+                                                            .pty
+                                                            .write_input(pane.id, &bytes);
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
                                         }
-                                    });
+                                    }
+
+                                    // Paint crisp Consolas VT100 colored cells & live terminal cursor
+                                    let inner_rect = pane_rect.shrink2(vec2(6.0, 2.0));
+                                    let mut pane_ui = ui.new_child(
+                                        UiBuilder::new()
+                                            .max_rect(inner_rect)
+                                            .layout(Layout::top_down(Align::Min)),
+                                    );
+                                    pane_ui.set_clip_rect(inner_rect);
+                                    if let Ok(snap) = self.workbench.pty.snapshot(pane.id) {
+                                        let default_fg = if pane_count > 1 && !is_focused_pane {
+                                            palette.muted_fg
+                                        } else {
+                                            palette.editor_fg
+                                        };
+                                        let last_visible_row = snap
+                                            .styled_lines
+                                            .iter()
+                                            .enumerate()
+                                            .rev()
+                                            .find(|(_, spans)| !spans.is_empty())
+                                            .map(|(i, _)| i)
+                                            .unwrap_or(0)
+                                            .max(snap.cursor_row as usize);
+
+                                        ScrollArea::vertical()
+                                            .id_salt(("oxide_terminal_pane_scroll", pane.id))
+                                            .auto_shrink([false, false])
+                                            .stick_to_bottom(true)
+                                            .show(&mut pane_ui, |ui| {
+                                                ui.spacing_mut().item_spacing.y = 0.0;
+                                                for row_idx in 0..=last_visible_row
+                                                    .min(snap.styled_lines.len().saturating_sub(1))
+                                                {
+                                                    let spans = &snap.styled_lines[row_idx];
+                                                    let mut job = egui::text::LayoutJob::default();
+                                                    if spans.is_empty() {
+                                                        job.append(
+                                                            " ",
+                                                            0.0,
+                                                            egui::TextFormat {
+                                                                font_id: font_id.clone(),
+                                                                color: default_fg,
+                                                                ..Default::default()
+                                                            },
+                                                        );
+                                                    } else {
+                                                        for sp in spans {
+                                                            let col = ansi_color_to_egui(
+                                                                sp.fg, sp.bold, default_fg,
+                                                            );
+                                                            job.append(
+                                                                &sp.text,
+                                                                0.0,
+                                                                egui::TextFormat {
+                                                                    font_id: font_id.clone(),
+                                                                    color: col,
+                                                                    ..Default::default()
+                                                                },
+                                                            );
+                                                        }
+                                                    }
+                                                    let galley = ui.fonts(|f| f.layout_job(job));
+                                                    let row_resp = ui.add(
+                                                        egui::Label::new(galley).selectable(false),
+                                                    );
+                                                    // Authentic VS Code terminal cursor at active PTY cursor cell
+                                                    if row_idx == snap.cursor_row as usize {
+                                                        let cx = row_resp.rect.min.x
+                                                            + (snap.cursor_col as f32) * char_w;
+                                                        let cy = row_resp.rect.min.y + 1.0;
+                                                        let ch = (row_resp.rect.height() - 2.0)
+                                                            .max(tsize);
+                                                        if has_kbd_focus {
+                                                            let cursor_rect = Rect::from_min_size(
+                                                                pos2(cx, cy),
+                                                                vec2(2.0, ch),
+                                                            );
+                                                            ui.painter().rect_filled(
+                                                                cursor_rect,
+                                                                CornerRadius::ZERO,
+                                                                Color32::from_rgb(0xAE, 0xAF, 0xAD),
+                                                            );
+                                                        } else {
+                                                            let cursor_rect = Rect::from_min_size(
+                                                                pos2(cx, cy),
+                                                                vec2(char_w.max(6.0), ch),
+                                                            );
+                                                            ui.painter().rect_stroke(
+                                                                cursor_rect,
+                                                                CornerRadius::ZERO,
+                                                                Stroke::new(
+                                                                    1.0_f32,
+                                                                    palette.muted_fg,
+                                                                ),
+                                                                egui::StrokeKind::Inside,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                    }
+
+                                    // Draggable vertical Sash between side-by-side split panes!
+                                    if p_idx + 1 < pane_count {
+                                        let (ss_rect, ss_resp) = ui.allocate_exact_size(
+                                            vec2(split_sash_w, avail_h),
+                                            Sense::click_and_drag(),
+                                        );
+                                        let sx = ss_rect.center().x;
+                                        if ss_resp.hovered() || ss_resp.dragged() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                                            ui.painter().line_segment(
+                                                [pos2(sx, ss_rect.min.y), pos2(sx, ss_rect.max.y)],
+                                                Stroke::new(2.0_f32, palette.accent),
+                                            );
+                                        } else {
+                                            ui.painter().line_segment(
+                                                [pos2(sx, ss_rect.min.y), pos2(sx, ss_rect.max.y)],
+                                                Stroke::new(1.0_f32, palette.border),
+                                            );
+                                        }
+                                        if ss_resp.dragged() {
+                                            split_sash_drag = Some((
+                                                *group_idx,
+                                                p_idx,
+                                                ss_resp.drag_delta().x,
+                                                usable_w,
+                                            ));
+                                        }
+                                        if ss_resp.double_clicked() {
+                                            split_sash_reset = Some(*group_idx);
+                                        }
+                                    }
                                 }
                             }
                         },
@@ -6075,22 +6342,23 @@ impl OxideDesktopApp {
                             self.terminal_list_width = 148.0;
                         }
 
-                        // Right: Interactive VS Code Terminal Tabs List (hover Split + Delete, Process Details Tooltip & DnD Reorder!)
+                        // Right: Authentic VS Code Terminal Tabs List with split-group tree connectors (`┌`/`├`/`└`),
+                        // hover Split + Delete, Process Details Hover Card & Drag-to-Reorder!
                         ui.allocate_ui_with_layout(
                             vec2(list_w, avail_h),
                             Layout::top_down(Align::Min),
                             |ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.spacing_mut().item_spacing.y = 0.0;
                                 ScrollArea::vertical()
                                     .id_salt("oxide_terminal_tabs_list")
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         let row_w = (list_w - 4.0).max(84.0);
-                                        let sessions = self.terminal_ids.clone();
-                                        for (tid, name) in sessions {
-                                            let active = self.active_terminal_id == Some(tid);
+                                        let rows = self.terminal_groups.flattened_rows();
+                                        for row in rows {
+                                            let tid = row.id;
                                             let (r, resp) = ui.allocate_exact_size(
-                                                vec2(row_w, 24.0),
+                                                vec2(row_w, 22.0),
                                                 Sense::click_and_drag(),
                                             );
                                             let row_hovered =
@@ -6101,41 +6369,89 @@ impl OxideDesktopApp {
                                             let show_actions = (row_hovered || card_pinned_here)
                                                 && !dragging_terminal_active;
 
-                                            if active || row_hovered {
-                                                let fill = if row_hovered && !active {
+                                            if row.is_focused_pane
+                                                || row.in_active_group
+                                                || row_hovered
+                                            {
+                                                let fill = if row.is_focused_pane {
+                                                    palette.hover_bg
+                                                } else if row_hovered {
                                                     Color32::from_rgb(0x2A, 0x2D, 0x2E)
                                                 } else {
-                                                    palette.hover_bg
+                                                    Color32::from_rgba_unmultiplied(
+                                                        0xFF, 0xFF, 0xFF, 10,
+                                                    )
                                                 };
                                                 ui.painter().rect_filled(
                                                     r,
-                                                    CornerRadius::same(3),
+                                                    CornerRadius::same(2),
                                                     fill,
                                                 );
-                                                if active {
-                                                    ui.painter().rect_stroke(
-                                                        r,
-                                                        CornerRadius::same(3),
-                                                        Stroke::new(
-                                                            1.0_f32,
-                                                            Color32::from_rgba_unmultiplied(
-                                                                0xFF, 0xFF, 0xFF, 28,
-                                                            ),
-                                                        ),
-                                                        egui::StrokeKind::Inside,
+                                                if row.is_focused_pane {
+                                                    ui.painter().line_segment(
+                                                        [
+                                                            pos2(r.min.x, r.min.y + 1.0),
+                                                            pos2(r.min.x, r.max.y - 1.0),
+                                                        ],
+                                                        Stroke::new(2.0_f32, palette.accent),
                                                     );
                                                 }
                                             }
 
-                                            // Shell icon on the left
+                                            // VS Code split-group tree connector lines (`┌`, `├`, `└`)
+                                            let indent = if row.connector
+                                                == TerminalTreeConnector::Standalone
+                                            {
+                                                0.0
+                                            } else {
+                                                let tx = r.min.x + 8.0;
+                                                let cy = r.center().y;
+                                                let stroke = Stroke::new(1.0_f32, palette.muted_fg);
+                                                match row.connector {
+                                                    TerminalTreeConnector::SplitFirst => {
+                                                        ui.painter().line_segment(
+                                                            [pos2(tx, cy), pos2(tx, r.max.y)],
+                                                            stroke,
+                                                        );
+                                                        ui.painter().line_segment(
+                                                            [pos2(tx, cy), pos2(tx + 5.0, cy)],
+                                                            stroke,
+                                                        );
+                                                    }
+                                                    TerminalTreeConnector::SplitMiddle => {
+                                                        ui.painter().line_segment(
+                                                            [pos2(tx, r.min.y), pos2(tx, r.max.y)],
+                                                            stroke,
+                                                        );
+                                                        ui.painter().line_segment(
+                                                            [pos2(tx, cy), pos2(tx + 5.0, cy)],
+                                                            stroke,
+                                                        );
+                                                    }
+                                                    TerminalTreeConnector::SplitLast => {
+                                                        ui.painter().line_segment(
+                                                            [pos2(tx, r.min.y), pos2(tx, cy)],
+                                                            stroke,
+                                                        );
+                                                        ui.painter().line_segment(
+                                                            [pos2(tx, cy), pos2(tx + 5.0, cy)],
+                                                            stroke,
+                                                        );
+                                                    }
+                                                    TerminalTreeConnector::Standalone => {}
+                                                }
+                                                10.0
+                                            };
+
+                                            // Shell icon
                                             paint_codicon(
                                                 ui.painter(),
                                                 Rect::from_center_size(
-                                                    pos2(r.min.x + 12.0, r.center().y),
+                                                    pos2(r.min.x + 12.0 + indent, r.center().y),
                                                     vec2(13.0, 13.0),
                                                 ),
                                                 Codicon::TerminalBox,
-                                                if active || row_hovered {
+                                                if row.is_focused_pane || row_hovered {
                                                     Color32::WHITE
                                                 } else {
                                                     palette.editor_fg
@@ -6143,21 +6459,26 @@ impl OxideDesktopApp {
                                             );
 
                                             // Truncate label cleanly so hover Split & Trash buttons never overlap text
+                                            let text_x = r.min.x + 24.0 + indent;
                                             let right_reserved =
                                                 if show_actions { 44.0 } else { 6.0 };
-                                            let max_chars =
-                                                (((row_w - 24.0 - right_reserved) / 6.6).floor()
-                                                    as usize)
-                                                    .max(3);
+                                            let max_chars = (((r.max.x - text_x - right_reserved)
+                                                / 6.6)
+                                                .floor()
+                                                as usize)
+                                                .max(3);
                                             let display_name =
-                                                truncate_with_ellipsis(&name, max_chars);
+                                                truncate_with_ellipsis(&row.title, max_chars);
 
                                             ui.painter().text(
-                                                pos2(r.min.x + 24.0, r.center().y),
+                                                pos2(text_x, r.center().y),
                                                 egui::Align2::LEFT_CENTER,
                                                 display_name,
                                                 FontId::proportional(11.5),
-                                                if active || row_hovered {
+                                                if row.is_focused_pane
+                                                    || row.in_active_group
+                                                    || row_hovered
+                                                {
                                                     Color32::WHITE
                                                 } else {
                                                     palette.muted_fg
@@ -6293,13 +6614,16 @@ impl OxideDesktopApp {
                     }
                 });
 
+                if let Some((g_idx, left_idx, dx, usable_w)) = split_sash_drag {
+                    self.terminal_groups
+                        .resize_split(g_idx, left_idx, dx, usable_w);
+                }
+                if let Some(g_idx) = split_sash_reset {
+                    self.terminal_groups.equalize_group(g_idx);
+                }
                 if let Some((drag_tid, target_tid, insert_after)) = reorder_op {
-                    reorder_terminal_entries(
-                        &mut self.terminal_ids,
-                        drag_tid,
-                        target_tid,
-                        insert_after,
-                    );
+                    self.terminal_groups
+                        .reorder_pane(drag_tid, target_tid, insert_after);
                     self.dragged_terminal = None;
                 } else if !pointer_down {
                     self.dragged_terminal = None;
@@ -6308,9 +6632,10 @@ impl OxideDesktopApp {
                 if let Some(tid) = clicked_kill {
                     self.kill_terminal_by_id(tid);
                 } else if let Some(tid) = clicked_split {
-                    self.split_terminal_after(tid);
+                    self.split_terminal_pane(tid);
                 } else if let Some(tid) = clicked_select {
-                    self.active_terminal_id = Some(tid);
+                    self.terminal_groups.active_terminal_id = Some(tid);
+                    self.terminal_focused_id = Some(tid);
                 }
 
                 if let Some(h) = hovered_row {
@@ -10578,21 +10903,6 @@ fn manage_menu_row(
     resp
 }
 
-fn terminal_line_color(line: &str, palette: &ResolvedUiPalette) -> Color32 {
-    let lower = line.to_ascii_lowercase();
-    if line.starts_with("PS ") || line.starts_with("$ ") || line.starts_with("> ") {
-        palette.gutter_added
-    } else if lower.contains("error:") || lower.contains("failed") || lower.contains("panic") {
-        palette.error_fg
-    } else if lower.contains("warning:") || lower.contains("warn") {
-        Color32::from_rgb(0xCC, 0xA7, 0x00)
-    } else if lower.contains("test result: ok") || lower.contains("finished `") {
-        palette.link_fg
-    } else {
-        palette.editor_fg
-    }
-}
-
 /// Pure geometric hit-tester for frameless window edge resizing.
 ///
 /// Explicitly excludes the top-right Title Bar window controls (`Minimize`, `Maximize`, `Close`,
@@ -10914,31 +11224,6 @@ fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn reorder_terminal_entries(
-    entries: &mut Vec<(u64, String)>,
-    dragged_id: u64,
-    target_id: u64,
-    insert_after: bool,
-) {
-    if dragged_id == target_id {
-        return;
-    }
-    let Some(from_idx) = entries.iter().position(|(id, _)| *id == dragged_id) else {
-        return;
-    };
-    let item = entries.remove(from_idx);
-    if let Some(target_idx) = entries.iter().position(|(id, _)| *id == target_id) {
-        let dest = if insert_after {
-            target_idx + 1
-        } else {
-            target_idx
-        };
-        entries.insert(dest.min(entries.len()), item);
-    } else {
-        entries.push(item);
-    }
-}
-
 fn view_id_to_activity_view(id: &str) -> ActivityView {
     match id {
         "explorer" => ActivityView::Explorer,
@@ -11011,22 +11296,6 @@ mod tests {
         // Dragging way right clamps to 92px minimum
         let narrow = clamp_terminal_list_width(148.0, 500.0, 800.0);
         assert!((narrow - 92.0).abs() < f32::EPSILON);
-
-        let mut list = vec![
-            (1, "powershell".into()),
-            (2, "powershell".into()),
-            (3, "pwsh".into()),
-        ];
-        reorder_terminal_entries(&mut list, 3, 1, false);
-        assert_eq!(
-            list.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            vec![3, 1, 2]
-        );
-        reorder_terminal_entries(&mut list, 3, 2, true);
-        assert_eq!(
-            list.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            vec![1, 2, 3]
-        );
         assert_eq!(truncate_with_ellipsis("PowerShell Extension", 6), "Pow...");
     }
 }
