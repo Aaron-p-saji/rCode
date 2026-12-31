@@ -54,8 +54,8 @@ pub use contrib::search::{
 };
 pub use contrib::tasks::{TaskDefinition, TaskExecutionStatus, TaskRunRecord, TaskService};
 pub use contrib::terminal::{
-    default_shell_program, PtyHostService, TerminalError, TerminalProcessInfo,
-    TerminalScreenBuffer, TerminalSnapshot,
+    default_shell_program, PtyHostService, TerminalCellSpan, TerminalColor, TerminalError,
+    TerminalProcessInfo, TerminalScreenBuffer, TerminalSnapshot,
 };
 pub use contrib::testing::{
     CommentThreadRecord, CommentThreadStore, ReviewComment, ScmProviderRecord, ScmProviderStore,

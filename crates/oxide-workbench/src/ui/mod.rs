@@ -23,6 +23,7 @@ pub mod search_view;
 pub mod settings_store;
 pub mod settings_view;
 pub mod snap_layouts;
+pub mod terminal_groups;
 pub mod theme_bridge;
 pub mod view_layout;
 

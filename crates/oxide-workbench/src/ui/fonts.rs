@@ -182,10 +182,13 @@ fn system_symbol_font_candidates() -> Vec<&'static str> {
 fn system_mono_font_candidates() -> Vec<&'static str> {
     #[cfg(target_os = "windows")]
     {
+        // Consolas (`consola.ttf`) is VS Code's exact default Windows monospace font and a static
+        // Regular-weight TTF (whereas Windows 11's CascadiaMono.ttf is a variable font whose
+        // default outline renders overly heavy in ab_glyph).
         vec![
+            r"C:\Windows\Fonts\consola.ttf",
             r"C:\Windows\Fonts\CascadiaMono.ttf",
             r"C:\Windows\Fonts\CascadiaCode.ttf",
-            r"C:\Windows\Fonts\consola.ttf",
         ]
     }
     #[cfg(target_os = "macos")]
