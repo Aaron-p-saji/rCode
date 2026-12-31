@@ -187,6 +187,18 @@ impl GitScmService {
         Ok(())
     }
 
+    pub fn unstage_all(&self) -> Result<(), GitError> {
+        if self.run_git(&["reset", "HEAD"]).is_err() {
+            let _ = self.run_git(&["rm", "-r", "--cached", "."]);
+        }
+        Ok(())
+    }
+
+    pub fn discard_all(&self) -> Result<(), GitError> {
+        self.run_git(&["checkout", "--", "."])?;
+        Ok(())
+    }
+
     pub fn commit(&self, message: &str) -> Result<String, GitError> {
         let trimmed = message.trim();
         if trimmed.is_empty() {
@@ -195,6 +207,23 @@ impl GitScmService {
             ));
         }
         self.run_git(&["commit", "-m", trimmed])
+    }
+
+    pub fn commit_amend(&self, message: &str) -> Result<String, GitError> {
+        let trimmed = message.trim();
+        if trimmed.is_empty() {
+            self.run_git(&["commit", "--amend", "--no-edit"])
+        } else {
+            self.run_git(&["commit", "--amend", "-m", trimmed])
+        }
+    }
+
+    pub fn pull(&self) -> Result<String, GitError> {
+        self.run_git(&["pull"])
+    }
+
+    pub fn push(&self) -> Result<String, GitError> {
+        self.run_git(&["push"])
     }
 
     pub fn branches(&self) -> Result<Vec<String>, GitError> {

@@ -162,6 +162,7 @@ pub enum Codicon {
     RadioTower,
     CommentDiscussion,
     Plus,
+    Remove,
     SplitRight,
     Book,
     OpenPreview,
@@ -275,6 +276,7 @@ impl Codicon {
             Self::RadioTower => 0xEB34,         // radio-tower
             Self::CommentDiscussion => 0xEAC7,  // comment-discussion
             Self::Plus => 0xEA60,               // plus
+            Self::Remove => 0xEB3B,             // remove (-)
             Self::SplitRight => 0xEB56,         // split-horizontal
             Self::Book => 0xEAA4,               // book
             Self::OpenPreview => 0xEB28,        // open-preview
