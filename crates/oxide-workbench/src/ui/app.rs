@@ -58,6 +58,9 @@ use crate::ui::quick_pick_popups::{StatusQuickPick, StatusQuickPickAction, Statu
 use crate::ui::search_view::SearchViewState;
 use crate::ui::settings_store::SettingsStore;
 use crate::ui::settings_view::{EditorPreferences, SettingsScope, SettingsViewState};
+use crate::ui::terminal_groups::{
+    ansi_color_to_egui, encode_egui_key_to_pty, TerminalGroupManager, TerminalTreeConnector,
+};
 use crate::ui::theme_bridge::{build_highlighted_layout_job_with_find, ResolvedUiPalette};
 use crate::ui::view_layout::{
     builtin_container_title, ActiveViewDrag, ViewContainerLocation, ViewLayoutStore,
@@ -187,20 +190,25 @@ pub struct OxideDesktopApp {
     // Debounced Ripgrep Search sidebar state (`ui/search_view.rs` — zero Find button)
     search_view: SearchViewState,
 
-    // Git SCM & Native Built-In GitLens Pro sidebar/graph/blame state
+    // Git SCM & Native Built-In Git Graph / History sidebar state (`T141` VS Code SCM parity)
     git_status_cache: Option<GitRepoStatus>,
     git_commit_message: String,
+    git_scm_changes_pane_expanded: bool,
     git_staged_expanded: bool,
     git_changes_expanded: bool,
+    scm_split_ratio: f32,
+    scm_commit_dropdown: Option<(egui::Pos2, u64)>,
+    scm_more_menu: Option<(egui::Pos2, u64)>,
+    scm_file_ctx_menu: Option<(String, bool, egui::Pos2, u64)>,
     git_pro: GitProViewState,
 
     // Live Open VSX Extensions Marketplace
     marketplace: ExtensionsMarketplaceState,
 
-    // Integrated Terminal (`ptyHost`) panel state
-    terminal_ids: Vec<(u64, String)>,
-    active_terminal_id: Option<u64>,
-    terminal_input: String,
+    // Integrated Terminal (`ptyHost`) split groups & interactive PTY state (`T140`)
+    terminal_groups: TerminalGroupManager,
+    terminal_focused_id: Option<u64>,
+    terminal_last_grid: std::collections::HashMap<u64, (u16, u16)>,
     terminal_list_width: f32,
     terminal_hover_card: Option<(u64, Rect)>,
     terminal_hover_detailed: bool,
@@ -226,6 +234,12 @@ pub struct OxideDesktopApp {
     activity_bar_ctx_target_id: Option<String>,
     active_aux_container: Option<String>,
     dock_tab_ctx_menu: Option<(String, ViewContainerLocation, egui::Pos2, u64)>,
+
+    // Zero-lag UI caches (`T144`: eliminates per-frame disk I/O & TextMate theme recompilation)
+    cached_ext_containers_rev: u64,
+    cached_ext_containers: Vec<crate::ui::extension_sidebar::ExtensionActivityContainer>,
+    cached_theme_key: Option<(String, u64)>,
+    cached_theme_bundle: Option<(crate::ColorTheme, ResolvedUiPalette, ThemeScopeMatcher)>,
 }
 
 impl OxideDesktopApp {
@@ -255,7 +269,7 @@ impl OxideDesktopApp {
         settings_store.sync_to_workbench(&workbench);
         let keybindings_store = KeybindingsStore::load();
         keybindings_store.sync_to_workbench(&workbench);
-        let initial_ext_count = workbench.ext_host.list_extensions().len();
+        let initial_ext_count = workbench.ext_host.extension_count();
         let mut initial_prefs = EditorPreferences::default();
         settings_store.hydrate_preferences(&mut initial_prefs);
         if let Some(saved_theme) = settings_store.configured_color_theme() {
@@ -352,13 +366,18 @@ impl OxideDesktopApp {
             search_view: SearchViewState::default(),
             git_status_cache: None,
             git_commit_message: String::new(),
+            git_scm_changes_pane_expanded: true,
             git_staged_expanded: true,
             git_changes_expanded: true,
+            scm_split_ratio: 0.54,
+            scm_commit_dropdown: None,
+            scm_more_menu: None,
+            scm_file_ctx_menu: None,
             git_pro: GitProViewState::default(),
             marketplace: ExtensionsMarketplaceState::default(),
-            terminal_ids: Vec::new(),
-            active_terminal_id: None,
-            terminal_input: String::new(),
+            terminal_groups: TerminalGroupManager::default(),
+            terminal_focused_id: None,
+            terminal_last_grid: std::collections::HashMap::new(),
             terminal_list_width: 148.0,
             terminal_hover_card: None,
             terminal_hover_detailed: false,
@@ -376,6 +395,10 @@ impl OxideDesktopApp {
             activity_bar_ctx_target_id: None,
             active_aux_container: None,
             dock_tab_ctx_menu: None,
+            cached_ext_containers_rev: 0,
+            cached_ext_containers: Vec::new(),
+            cached_theme_key: None,
+            cached_theme_bundle: None,
         };
         app.refresh_git_status();
         app.sync_active_editor_from_model();
@@ -682,33 +705,44 @@ impl OxideDesktopApp {
     }
 
     fn clear_active_terminal(&mut self) {
-        if let Some(id) = self.active_terminal_id {
+        if let Some(id) = self.terminal_groups.active_terminal_id {
             let cmd = if cfg!(windows) { "cls\r\n" } else { "clear\n" };
             let _ = self.workbench.pty.write_input(id, cmd.as_bytes());
         }
     }
 
     fn kill_active_terminal(&mut self) {
-        if let Some(id) = self.active_terminal_id {
+        if let Some(id) = self.terminal_groups.active_terminal_id {
             self.kill_terminal_by_id(id);
         }
     }
 
     fn kill_terminal_by_id(&mut self, id: u64) {
         let _ = self.workbench.pty.close_terminal(id);
-        self.terminal_ids.retain(|(tid, _)| *tid != id);
+        self.terminal_groups.remove_pane(id);
+        self.terminal_last_grid.remove(&id);
+        if self.terminal_focused_id == Some(id) {
+            self.terminal_focused_id = self.terminal_groups.active_terminal_id;
+        }
         if self.terminal_hover_card.is_some_and(|(hid, _)| hid == id) {
             self.terminal_hover_card = None;
         }
         if self.dragged_terminal.is_some_and(|(did, _, _)| did == id) {
             self.dragged_terminal = None;
         }
-        if self.active_terminal_id == Some(id) {
-            self.active_terminal_id = self.terminal_ids.last().map(|(tid, _)| *tid);
+    }
+
+    fn split_active_terminal(&mut self) {
+        if let Some(id) = self.terminal_groups.active_terminal_id {
+            self.split_terminal_pane(id);
+        } else {
+            self.spawn_new_terminal();
         }
     }
 
-    fn split_terminal_after(&mut self, after_id: u64) {
+    /// True VS Code Split Terminal (`terminalGroupService.ts`): splits `target_id` side-by-side
+    /// INSIDE the same Terminal Group instead of creating a disconnected top-level terminal.
+    fn split_terminal_pane(&mut self, target_id: u64) {
         let cwd = self.workspace_root();
         let label = if cfg!(windows) {
             "powershell".to_string()
@@ -718,19 +752,11 @@ impl OxideDesktopApp {
         match self
             .workbench
             .pty
-            .spawn_terminal(&label, None, &cwd, 16, 110)
+            .spawn_terminal(&label, None, &cwd, 16, 80)
         {
             Ok(id) => {
-                if let Some(pos) = self
-                    .terminal_ids
-                    .iter()
-                    .position(|(tid, _)| *tid == after_id)
-                {
-                    self.terminal_ids.insert(pos + 1, (id, label));
-                } else {
-                    self.terminal_ids.push((id, label));
-                }
-                self.active_terminal_id = Some(id);
+                self.terminal_groups.split_pane(target_id, id, label);
+                self.terminal_focused_id = Some(id);
             }
             Err(err) => {
                 if let Ok(mut n) = self.workbench.notifications.write() {
@@ -753,8 +779,8 @@ impl OxideDesktopApp {
             .spawn_terminal(&label, None, &cwd, 16, 110)
         {
             Ok(id) => {
-                self.terminal_ids.push((id, label));
-                self.active_terminal_id = Some(id);
+                self.terminal_groups.add_new_group(id, label);
+                self.terminal_focused_id = Some(id);
             }
             Err(err) => {
                 if let Ok(mut n) = self.workbench.notifications.write() {
@@ -765,7 +791,7 @@ impl OxideDesktopApp {
     }
 
     fn ensure_terminal_spawned(&mut self) {
-        if self.active_terminal_id.is_none() {
+        if self.terminal_groups.is_empty() {
             self.spawn_new_terminal();
         }
     }
@@ -1224,6 +1250,9 @@ impl OxideDesktopApp {
         self.activity_bar_ctx_target_id = None;
         self.dock_tab_ctx_menu = None;
         self.terminal_hover_card = None;
+        self.scm_commit_dropdown = None;
+        self.scm_more_menu = None;
+        self.scm_file_ctx_menu = None;
         self.header_menu.close();
         self.editor_ctx_menu.close();
         self.snap_layouts.close();
@@ -2777,6 +2806,13 @@ impl OxideDesktopApp {
                 }
                 self.spawn_new_terminal();
             }
+            "workbench.action.terminal.split" => {
+                if let Ok(mut l) = self.workbench.layout.write() {
+                    l.panel_visible = true;
+                    l.active_panel = PanelTab::Terminal;
+                }
+                self.split_active_terminal();
+            }
             "workbench.action.terminal.clear" => self.clear_active_terminal(),
             "workbench.action.terminal.kill" => self.kill_active_terminal(),
             "gitgraph.openGraph" => {
@@ -2855,7 +2891,7 @@ impl OxideDesktopApp {
     /// mounted `.rvx` extension's `contributes.keybindings`!
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         // Auto-sync extension keybindings whenever an extension is installed or uninstalled live
-        let cur_ext_count = self.workbench.ext_host.list_extensions().len();
+        let cur_ext_count = self.workbench.ext_host.extension_count();
         if cur_ext_count != self.last_ext_count_for_kb {
             self.last_ext_count_for_kb = cur_ext_count;
             self.keybindings_store.sync_to_workbench(&self.workbench);
@@ -2867,6 +2903,42 @@ impl OxideDesktopApp {
         if self.settings_view.is_recording_keybinding() {
             self.pending_chord = None;
             return;
+        }
+
+        // When an interactive terminal pane holds focus, let terminal control keys (`Ctrl+C`,
+        // `Ctrl+D`, `Ctrl+L`, `Ctrl+Z`, `Ctrl+A/E/K/U/R/W/V`) pass directly to the OS PTY!
+        let terminal_is_focused = self.terminal_focused_id.is_some()
+            && !ctx.wants_keyboard_input()
+            && self
+                .workbench
+                .layout
+                .read()
+                .map(|l| l.panel_visible && l.active_panel == PanelTab::Terminal)
+                .unwrap_or(false);
+        if terminal_is_focused {
+            let pass_to_pty = ctx.input(|i| {
+                i.modifiers.ctrl
+                    && !i.modifiers.shift
+                    && !i.modifiers.alt
+                    && [
+                        Key::A,
+                        Key::C,
+                        Key::D,
+                        Key::E,
+                        Key::K,
+                        Key::L,
+                        Key::R,
+                        Key::U,
+                        Key::V,
+                        Key::W,
+                        Key::Z,
+                    ]
+                    .iter()
+                    .any(|k| i.key_pressed(*k))
+            });
+            if pass_to_pty {
+                return;
+            }
         }
 
         // Expire pending 2-key chord after 2.5 seconds (and schedule repaint while waiting)
@@ -3382,8 +3454,8 @@ impl OxideDesktopApp {
             .map(|g| g.changes.len())
             .unwrap_or(0);
         let bp_count = self.workbench.debug.list_breakpoints().len();
-        let ext_count = self.workbench.ext_host.list_extensions().len();
-        let ext_containers = discover_extension_activity_containers(&self.workbench);
+        let ext_count = self.workbench.ext_host.extension_count();
+        let ext_containers = self.ext_containers_cached();
         let all_ids = self.all_view_container_ids_with(&ext_containers);
         let sidebar_ids = self
             .view_layout
@@ -3676,7 +3748,7 @@ impl OxideDesktopApp {
             self.activity_bar_ctx_menu = Some((anchor, frame_nr));
         }
 
-        let ext_containers = discover_extension_activity_containers(&self.workbench);
+        let ext_containers = self.ext_containers_cached();
         let screen = ctx.screen_rect();
         let menu_w = 248.0_f32;
         let est_h = (280.0 + (ext_containers.len() as f32) * 24.0).min(screen.height() - 40.0);
@@ -4005,10 +4077,23 @@ impl OxideDesktopApp {
             .unwrap_or_else(|| id.to_string())
     }
 
+    /// Returns extension-contributed Activity Bar containers from O(1) revision cache
+    /// (zero per-frame disk I/O or JSON parsing!).
+    fn ext_containers_cached(
+        &mut self,
+    ) -> Vec<crate::ui::extension_sidebar::ExtensionActivityContainer> {
+        let rev = self.workbench.ext_host.extensions_revision();
+        if self.cached_ext_containers_rev != rev {
+            self.cached_ext_containers = discover_extension_activity_containers(&self.workbench);
+            self.cached_ext_containers_rev = rev;
+        }
+        self.cached_ext_containers.clone()
+    }
+
     /// Moves any built-in or `.rvx` extension container to `dest` (`Primary Side Bar`,
     /// `Secondary Side Bar`, or `Bottom Panel`), persists `views.json`, and focuses it cleanly.
     fn move_container_to_location(&mut self, id: &str, dest: ViewContainerLocation) {
-        let ext_containers = discover_extension_activity_containers(&self.workbench);
+        let ext_containers = self.ext_containers_cached();
         let all_ids = self.all_view_container_ids_with(&ext_containers);
         let title = self.container_title_with(id, &ext_containers);
 
@@ -4088,10 +4173,7 @@ impl OxideDesktopApp {
             ActivityView::Explorer => self.render_explorer_panel(ctx, ui, palette),
             ActivityView::Search => self.render_search_panel(ctx, ui, palette),
             ActivityView::SourceControl => {
-                let gl_outcome = egui::Frame::new()
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| self.render_git_panel(ui, palette))
-                    .inner;
+                let gl_outcome = self.render_git_panel(ctx, ui, palette);
                 self.apply_git_pro_outcome(ctx, gl_outcome);
             }
             ActivityView::RunAndDebug => {
@@ -4161,7 +4243,7 @@ impl OxideDesktopApp {
                 self.apply_git_pro_outcome(ctx, gl_outcome);
             }
             ActivityView::Custom(cid) => {
-                let containers = discover_extension_activity_containers(&self.workbench);
+                let containers = self.ext_containers_cached();
                 if let Some(container) = containers.iter().find(|c| c.container_id == cid) {
                     let out =
                         render_extension_sidebar_panel(ui, container, &self.workbench, palette);
@@ -4214,7 +4296,7 @@ impl OxideDesktopApp {
             self.dock_tab_ctx_menu = Some((cid.clone(), loc, anchor, frame_nr));
         }
 
-        let ext_containers = discover_extension_activity_containers(&self.workbench);
+        let ext_containers = self.ext_containers_cached();
         let all_ids = self.all_view_container_ids_with(&ext_containers);
         let title = self.container_title_with(&cid, &ext_containers);
         let sr = ctx.screen_rect();
@@ -4558,7 +4640,7 @@ impl OxideDesktopApp {
 
                 // Compact top Activity Bar strip when user chooses `Activity Bar Position -> Top`
                 if self.activity_bar_position == ActivityBarPosition::Top {
-                    let ext_containers = discover_extension_activity_containers(&self.workbench);
+                    let ext_containers = self.ext_containers_cached();
                     let top_strip = egui::Frame::new()
                         .fill(palette.activity_bar_bg)
                         .inner_margin(Margin::symmetric(6, 4))
@@ -4760,7 +4842,7 @@ impl OxideDesktopApp {
             return;
         }
 
-        let ext_containers = discover_extension_activity_containers(&self.workbench);
+        let ext_containers = self.ext_containers_cached();
         let all_ids = self.all_view_container_ids_with(&ext_containers);
         let aux_ids = self
             .view_layout
@@ -5040,178 +5122,145 @@ impl OxideDesktopApp {
         }
     }
 
-    fn render_git_panel(
-        &mut self,
-        ui: &mut egui::Ui,
-        palette: &ResolvedUiPalette,
-    ) -> GitProUiOutcome {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("SOURCE CONTROL")
-                    .size(11.0)
-                    .strong()
-                    .color(palette.muted_fg),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
-                if icon_button(
-                    ui,
-                    Codicon::Refresh,
-                    22.0,
-                    14.0,
-                    "Refresh Git Status",
-                    palette.muted_fg,
-                    palette.hover_bg,
-                )
-                .clicked()
-                {
-                    self.refresh_git_status();
+    fn run_scm_commit(&mut self, amend: bool, push_after: bool, sync_after: bool) {
+        let msg = self.git_commit_message.trim().to_string();
+        if msg.is_empty() && !amend {
+            if let Ok(mut n) = self.workbench.notifications.write() {
+                n.warn("Enter a commit message before committing.");
+            }
+            return;
+        }
+        // VS Code Smart Commit: if nothing is staged yet and working tree has unstaged changes,
+        // automatically stage all changes so `Ctrl+Enter` / `Commit` works smoothly in 1 step!
+        let has_staged = self
+            .git_status_cache
+            .as_ref()
+            .is_some_and(|s| s.changes.iter().any(|c| c.staged.is_some()));
+        let has_unstaged = self
+            .git_status_cache
+            .as_ref()
+            .is_some_and(|s| s.changes.iter().any(|c| c.unstaged.is_some()));
+
+        let res = self.workbench.git.read().ok().and_then(|g| {
+            g.as_ref().map(|scm| {
+                if !has_staged && has_unstaged {
+                    let _ = scm.stage_all();
                 }
-                if icon_button(
-                    ui,
-                    Codicon::Sync,
-                    22.0,
-                    14.0,
-                    "Fetch / Synchronize Changes",
-                    palette.muted_fg,
-                    palette.hover_bg,
-                )
-                .clicked()
-                {
+                if amend {
+                    scm.commit_amend(&msg)
+                } else {
+                    scm.commit(&msg)
+                }
+            })
+        });
+        match res {
+            Some(Ok(_)) => {
+                self.git_commit_message.clear();
+                self.refresh_git_status();
+                if let Some(root) = self.git_repo_root() {
+                    self.git_pro.refresh_graph(&root);
+                }
+                if sync_after || push_after {
                     let wb = Arc::clone(&self.workbench);
                     std::thread::spawn(move || {
-                        if let Ok(g) = wb.git.read() {
-                            if let Some(scm) = g.as_ref() {
-                                let _ = scm.fetch_all();
+                        let out = wb.git.read().ok().and_then(|g| {
+                            g.as_ref().map(|scm| {
+                                if sync_after {
+                                    let _ = scm.pull();
+                                }
+                                scm.push()
+                            })
+                        });
+                        if let Ok(mut n) = wb.notifications.write() {
+                            match out {
+                                Some(Ok(_)) => {
+                                    n.info(if sync_after {
+                                        "Committed & synced changes with remote."
+                                    } else {
+                                        "Committed & pushed changes to remote."
+                                    });
+                                }
+                                Some(Err(e)) => {
+                                    n.error(format!("Committed locally; push failed: {e}"));
+                                }
+                                None => {}
                             }
                         }
                     });
-                    self.refresh_git_status();
+                } else if let Ok(mut n) = self.workbench.notifications.write() {
+                    n.info(if amend {
+                        "Amended previous commit."
+                    } else {
+                        "Git commit created."
+                    });
                 }
-                if icon_button(
-                    ui,
-                    Codicon::Plus,
-                    22.0,
-                    14.0,
-                    "Stage All Changes",
-                    palette.muted_fg,
-                    palette.hover_bg,
-                )
-                .clicked()
-                {
-                    if let Ok(guard) = self.workbench.git.read() {
-                        if let Some(scm) = guard.as_ref() {
-                            let _ = scm.stage_all();
+            }
+            Some(Err(err)) => {
+                if let Ok(mut n) = self.workbench.notifications.write() {
+                    n.error(format!("Git commit failed: {err}"));
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Authentic VS Code Source Control View (`T141` — exact Screenshot 4 parity!):
+    /// - Full-bleed `Source Control` header (`...` overflow)
+    /// - Collapsible `v Changes` section with Pull / Checkout / Commit / Refresh / `...` toolbar,
+    ///   branch-aware Commit Message input (`Ctrl+Enter`), full-width `#0078D4` Split Commit button
+    ///   (`[ ✓ Commit | v ]`), hover-action `Staged Changes` & `Changes` lists with rounded pills,
+    ///   and single-click Diff / right-click SCM File Context Menu
+    /// - Draggable 5px horizontal `#0078D4` Sash resizing `Changes` vs bottom `v Graph` + `> Git History`!
+    fn render_git_panel(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        palette: &ResolvedUiPalette,
+    ) -> GitProUiOutcome {
+        let total_rect = ui.available_rect_before_wrap();
+        let total_h = total_rect.height().max(180.0);
+
+        // 1. Clean 34px Top Title Header (`Source Control` + `...`)
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(12, 7))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Source Control")
+                            .size(12.0)
+                            .color(palette.editor_fg),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let more_resp = icon_button(
+                            ui,
+                            Codicon::MoreDots,
+                            20.0,
+                            14.0,
+                            "Views and More Actions...",
+                            palette.muted_fg,
+                            palette.hover_bg,
+                        );
+                        if more_resp.clicked() {
+                            let anchor = pos2(more_resp.rect.left(), more_resp.rect.bottom() + 2.0);
+                            self.dismiss_all_popups();
+                            self.scm_more_menu = Some((anchor, u64::MAX));
                         }
-                    }
-                    self.refresh_git_status();
-                }
+                    });
+                });
             });
-        });
-        ui.add_space(4.0);
 
         let Some(status) = self.git_status_cache.clone() else {
-            ui.label(
-                RichText::new("No Git repository detected in workspace.")
-                    .size(12.0)
-                    .color(palette.muted_fg),
-            );
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("No Git repository detected in workspace.")
+                            .size(12.0)
+                            .color(palette.muted_fg),
+                    );
+                });
             return GitProUiOutcome::default();
         };
-
-        // Clickable Branch Row -> opens real VS Code Checkout / Create Branch Popup!
-        let branch_clicked = ui
-            .horizontal(|ui| {
-                ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
-                inline_icon(ui, Codicon::GitBranch, 14.0, palette.link_fg);
-                let sync_txt = if status.ahead > 0 || status.behind > 0 {
-                    format!("{}  (↓{} ↑{})", status.branch, status.behind, status.ahead)
-                } else {
-                    status.branch.clone()
-                };
-                ui.selectable_label(
-                    false,
-                    RichText::new(sync_txt).size(12.0).color(palette.link_fg),
-                )
-                .on_hover_text("Click to Checkout or Create Branch...")
-                .clicked()
-            })
-            .inner;
-        if branch_clicked {
-            self.open_git_checkout_popup();
-        }
-        ui.add_space(5.0);
-
-        // Flat VS Code Commit Message Input (`#313131` fill, `#0078D4` focus border)
-        let commit_id = ui.make_persistent_id("oxide_scm_commit_input");
-        let commit_focused = ui.memory(|m| m.has_focus(commit_id));
-        let mut trigger_commit = false;
-        egui::Frame::new()
-            .fill(palette.input_bg)
-            .stroke(Stroke::new(
-                1.0_f32,
-                if commit_focused {
-                    palette.accent
-                } else {
-                    palette.input_border
-                },
-            ))
-            .corner_radius(CornerRadius::same(2))
-            .inner_margin(Margin::symmetric(6, 4))
-            .show(ui, |ui| {
-                let resp = ui.add(
-                    egui::TextEdit::multiline(&mut self.git_commit_message)
-                        .id(commit_id)
-                        .frame(false)
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Message (Ctrl+Enter to commit)"),
-                );
-                if resp.has_focus()
-                    && ui.input(|i| i.modifiers.command && i.key_pressed(Key::Enter))
-                {
-                    trigger_commit = true;
-                }
-            });
-        ui.add_space(5.0);
-
-        // Full-width VS Code `#0078D4` Commit Button
-        let commit_btn =
-            egui::Button::new(RichText::new("Commit").size(12.5).color(Color32::WHITE))
-                .fill(palette.button_bg)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(2));
-        if ui
-            .add_sized(vec2(ui.available_width(), 26.0), commit_btn)
-            .clicked()
-        {
-            trigger_commit = true;
-        }
-        if trigger_commit && !self.git_commit_message.trim().is_empty() {
-            let res = self
-                .workbench
-                .git
-                .read()
-                .ok()
-                .and_then(|g| g.as_ref().map(|scm| scm.commit(&self.git_commit_message)));
-            match res {
-                Some(Ok(_)) => {
-                    self.git_commit_message.clear();
-                    if let Ok(mut n) = self.workbench.notifications.write() {
-                        n.info("Git commit created.");
-                    }
-                    self.refresh_git_status();
-                }
-                Some(Err(err)) => {
-                    if let Ok(mut n) = self.workbench.notifications.write() {
-                        n.error(format!("Git commit failed: {err}"));
-                    }
-                }
-                None => {}
-            }
-        }
-
-        ui.add_space(8.0);
 
         let staged_items: Vec<_> = status
             .changes
@@ -5226,146 +5275,604 @@ impl OxideDesktopApp {
             .cloned()
             .collect();
 
+        // Compute top vs bottom split height separated by draggable horizontal VS Code Sash!
+        let remaining_after_title = (total_h - 34.0).max(160.0);
+        let graph_open = self.git_pro.scm_graph_expanded;
+        let changes_pane_h = if !self.git_scm_changes_pane_expanded {
+            26.0
+        } else if graph_open {
+            (remaining_after_title * self.scm_split_ratio.clamp(0.24, 0.80))
+                .clamp(120.0, (remaining_after_title - 110.0).max(120.0))
+        } else {
+            (remaining_after_title - 64.0).max(140.0)
+        };
+
+        let mut trigger_commit = false;
         let mut stage_path: Option<String> = None;
         let mut unstage_path: Option<String> = None;
         let mut discard_path: Option<String> = None;
+        let mut stage_all_clicked = false;
+        let mut unstage_all_clicked = false;
+        let mut discard_all_clicked = false;
         let mut open_rel: Option<String> = None;
         let mut diff_rel: Option<String> = None;
+        let mut ctx_file: Option<(String, bool, egui::Pos2)> = None;
 
-        // Reserve bottom space for VS Code's collapsible `Graph` + `> GitLens` Pro section (Screenshot 2!)
-        let changes_max_h = if self.git_pro.scm_graph_expanded {
-            (ui.available_height() * 0.42).clamp(90.0, 320.0)
-        } else {
-            (ui.available_height() - 72.0).max(120.0)
-        };
+        // 2. Top Pane: Collapsible `v Changes` + Commit Input + Split Commit Button + File Lists
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), changes_pane_h),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                // Hairline above `v Changes`
+                let hdr_top = ui.available_rect_before_wrap();
+                ui.painter().line_segment(
+                    [
+                        pos2(hdr_top.min.x, hdr_top.min.y),
+                        pos2(hdr_top.max.x, hdr_top.min.y),
+                    ],
+                    Stroke::new(1.0_f32, palette.border),
+                );
 
-        ScrollArea::vertical()
-            .id_salt("oxide_scm_changes_scroll")
-            .max_height(changes_max_h)
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
-
-                // --- Section 1: STAGED CHANGES ---
-                if !staged_items.is_empty() {
-                    let header_clicked = ui
-                        .horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
-                            let chev = if self.git_staged_expanded {
+                // `v Changes` Header Bar with inline VS Code Codicon toolbar
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(3.0, 0.0);
+                            let chev = if self.git_scm_changes_pane_expanded {
                                 Codicon::ChevronDown
                             } else {
                                 Codicon::ChevronRight
                             };
                             inline_icon(ui, chev, 12.0, palette.muted_fg);
-                            let r = ui.selectable_label(
-                                false,
-                                RichText::new("STAGED CHANGES")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(palette.muted_fg),
-                            );
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    RichText::new("Changes")
+                                        .size(12.0)
+                                        .strong()
+                                        .color(palette.editor_fg),
+                                )
+                                .clicked()
+                            {
+                                self.git_scm_changes_pane_expanded =
+                                    !self.git_scm_changes_pane_expanded;
+                            }
+
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                egui::Frame::new()
-                                    .fill(palette.badge_bg)
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(Margin::symmetric(5, 0))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(staged_items.len().to_string())
-                                                .size(10.0)
-                                                .color(palette.badge_fg),
-                                        );
+                                ui.spacing_mut().item_spacing = vec2(1.0, 0.0);
+                                let more_r = icon_button(
+                                    ui,
+                                    Codicon::MoreDots,
+                                    20.0,
+                                    13.0,
+                                    "More Actions...",
+                                    palette.muted_fg,
+                                    palette.hover_bg,
+                                );
+                                if more_r.clicked() {
+                                    let anchor =
+                                        pos2(more_r.rect.left(), more_r.rect.bottom() + 2.0);
+                                    self.dismiss_all_popups();
+                                    self.scm_more_menu = Some((anchor, u64::MAX));
+                                }
+                                if icon_button(
+                                    ui,
+                                    Codicon::Refresh,
+                                    20.0,
+                                    13.0,
+                                    "Refresh",
+                                    palette.muted_fg,
+                                    palette.hover_bg,
+                                )
+                                .clicked()
+                                {
+                                    self.refresh_git_status();
+                                    self.git_pro.refresh_graph(&status.root);
+                                }
+                                if icon_button(
+                                    ui,
+                                    Codicon::Check,
+                                    20.0,
+                                    13.0,
+                                    "Commit (Ctrl+Enter)",
+                                    palette.muted_fg,
+                                    palette.hover_bg,
+                                )
+                                .clicked()
+                                {
+                                    trigger_commit = true;
+                                }
+                                if icon_button(
+                                    ui,
+                                    Codicon::GitBranch,
+                                    20.0,
+                                    13.0,
+                                    &format!("Checkout / Create Branch ({})", status.branch),
+                                    palette.muted_fg,
+                                    palette.hover_bg,
+                                )
+                                .clicked()
+                                {
+                                    self.open_git_checkout_popup();
+                                }
+                                if icon_button(
+                                    ui,
+                                    Codicon::CloudDownload,
+                                    20.0,
+                                    13.0,
+                                    "Pull",
+                                    palette.muted_fg,
+                                    palette.hover_bg,
+                                )
+                                .clicked()
+                                {
+                                    let wb = Arc::clone(&self.workbench);
+                                    std::thread::spawn(move || {
+                                        let out = wb
+                                            .git
+                                            .read()
+                                            .ok()
+                                            .and_then(|g| g.as_ref().map(|s| s.pull()));
+                                        if let Ok(mut n) = wb.notifications.write() {
+                                            match out {
+                                                Some(Ok(_)) => {
+                                                    n.info("Pulled latest changes.");
+                                                }
+                                                Some(Err(e)) => {
+                                                    n.error(format!("Pull failed: {e}"));
+                                                }
+                                                None => {}
+                                            }
+                                        }
                                     });
+                                    self.refresh_git_status();
+                                }
                             });
-                            r.clicked()
-                        })
-                        .inner;
-                    if header_clicked {
-                        self.git_staged_expanded = !self.git_staged_expanded;
-                    }
-                    if self.git_staged_expanded {
-                        for change in &staged_items {
-                            let badge = change.staged.map(|s| s.badge()).unwrap_or(" ");
-                            render_scm_change_row(
-                                ui,
-                                palette,
-                                &change.path,
-                                badge,
-                                true,
-                                &mut diff_rel,
-                                &mut open_rel,
-                                &mut stage_path,
-                                &mut unstage_path,
-                                &mut discard_path,
-                            );
-                        }
-                    }
-                    ui.add_space(6.0);
-                }
-
-                // --- Section 2: CHANGES ---
-                let ch_header_clicked = ui
-                    .horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
-                        let chev = if self.git_changes_expanded {
-                            Codicon::ChevronDown
-                        } else {
-                            Codicon::ChevronRight
-                        };
-                        inline_icon(ui, chev, 12.0, palette.muted_fg);
-                        let r = ui.selectable_label(
-                            false,
-                            RichText::new("CHANGES")
-                                .size(11.0)
-                                .strong()
-                                .color(palette.muted_fg),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            egui::Frame::new()
-                                .fill(palette.badge_bg)
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(5, 0))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(unstaged_items.len().to_string())
-                                            .size(10.0)
-                                            .color(palette.badge_fg),
-                                    );
-                                });
                         });
-                        r.clicked()
-                    })
-                    .inner;
-                if ch_header_clicked {
-                    self.git_changes_expanded = !self.git_changes_expanded;
-                }
-                if self.git_changes_expanded {
-                    if unstaged_items.is_empty() && staged_items.is_empty() {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("Working tree clean.")
-                                .size(12.0)
-                                .color(palette.muted_fg),
-                        );
-                    } else {
-                        for change in &unstaged_items {
-                            let badge = change.unstaged.map(|s| s.badge()).unwrap_or(" ");
-                            render_scm_change_row(
-                                ui,
-                                palette,
-                                &change.path,
-                                badge,
-                                false,
-                                &mut diff_rel,
-                                &mut open_rel,
-                                &mut stage_path,
-                                &mut unstage_path,
-                                &mut discard_path,
-                            );
-                        }
-                    }
-                }
-            });
+                    });
 
+                if self.git_scm_changes_pane_expanded {
+                    // Commit Input + Full-width Split Primary Commit Button (`[ ✓ Commit | v ]`)
+                    egui::Frame::new()
+                        .inner_margin(Margin::symmetric(10, 4))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            let commit_id = ui.make_persistent_id("oxide_scm_commit_input");
+                            let commit_focused = ui.memory(|m| m.has_focus(commit_id));
+                            let hint =
+                                format!("Message (Ctrl+Enter to commit on \"{}\")", status.branch);
+                            egui::Frame::new()
+                                .fill(palette.input_bg)
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if commit_focused {
+                                        palette.accent
+                                    } else {
+                                        palette.input_border
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(2))
+                                .inner_margin(Margin::symmetric(7, 5))
+                                .show(ui, |ui| {
+                                    let resp = ui.add(
+                                        egui::TextEdit::multiline(&mut self.git_commit_message)
+                                            .id(commit_id)
+                                            .frame(false)
+                                            .desired_rows(1)
+                                            .desired_width(f32::INFINITY)
+                                            .hint_text(hint),
+                                    );
+                                    if resp.has_focus()
+                                        && ui.input(|i| {
+                                            i.modifiers.command && i.key_pressed(Key::Enter)
+                                        })
+                                    {
+                                        trigger_commit = true;
+                                    }
+                                });
+
+                            // Authentic VS Code Full-Width Primary Blue Split Commit Button (`[ ✓ Commit | v ]`)
+                            let btn_w = ui.available_width();
+                            let drop_w = 26.0_f32;
+                            let main_w = (btn_w - drop_w).max(60.0);
+                            let (full_rect, _) =
+                                ui.allocate_exact_size(vec2(btn_w, 26.0), Sense::hover());
+                            let main_rect = Rect::from_min_size(full_rect.min, vec2(main_w, 26.0));
+                            let drop_rect = Rect::from_min_size(
+                                pos2(main_rect.max.x, full_rect.min.y),
+                                vec2(drop_w, 26.0),
+                            );
+                            let main_resp = ui.interact(
+                                main_rect,
+                                ui.id().with("scm_commit_main_btn"),
+                                Sense::click(),
+                            );
+                            let drop_resp = ui.interact(
+                                drop_rect,
+                                ui.id().with("scm_commit_drop_btn"),
+                                Sense::click(),
+                            );
+
+                            let main_fill = if main_resp.hovered() {
+                                palette.button_hover_bg
+                            } else {
+                                palette.button_bg
+                            };
+                            let drop_fill = if drop_resp.hovered() {
+                                palette.button_hover_bg
+                            } else {
+                                palette.button_bg
+                            };
+                            ui.painter().rect_filled(
+                                full_rect,
+                                CornerRadius::same(2),
+                                palette.button_bg,
+                            );
+                            ui.painter()
+                                .rect_filled(main_rect, CornerRadius::same(2), main_fill);
+                            ui.painter()
+                                .rect_filled(drop_rect, CornerRadius::same(2), drop_fill);
+
+                            // Subtle translucent white divider between `Commit` and `v`
+                            ui.painter().line_segment(
+                                [
+                                    pos2(main_rect.max.x, full_rect.min.y + 4.0),
+                                    pos2(main_rect.max.x, full_rect.max.y - 4.0),
+                                ],
+                                Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 65),
+                                ),
+                            );
+
+                            // Centered `✓ Commit`
+                            let label_text = if status.ahead > 0 && status.changes.is_empty() {
+                                format!("Sync Changes ({}↑)", status.ahead)
+                            } else {
+                                "Commit".to_string()
+                            };
+                            let galley = ui.painter().layout_no_wrap(
+                                label_text.clone(),
+                                FontId::proportional(12.5),
+                                Color32::WHITE,
+                            );
+                            let total_content_w = 16.0 + galley.size().x;
+                            let start_x = main_rect.center().x - total_content_w * 0.5;
+                            paint_codicon(
+                                ui.painter(),
+                                Rect::from_center_size(
+                                    pos2(start_x + 6.0, main_rect.center().y),
+                                    vec2(13.0, 13.0),
+                                ),
+                                if status.ahead > 0 && status.changes.is_empty() {
+                                    Codicon::Sync
+                                } else {
+                                    Codicon::Check
+                                },
+                                Color32::WHITE,
+                            );
+                            ui.painter().galley(
+                                pos2(start_x + 17.0, main_rect.center().y - galley.size().y * 0.5),
+                                galley,
+                                Color32::WHITE,
+                            );
+                            paint_codicon(
+                                ui.painter(),
+                                Rect::from_center_size(drop_rect.center(), vec2(12.0, 12.0)),
+                                Codicon::ChevronDown,
+                                Color32::WHITE,
+                            );
+
+                            if main_resp.hovered() || drop_resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if main_resp.clicked() {
+                                if status.ahead > 0 && status.changes.is_empty() {
+                                    let wb = Arc::clone(&self.workbench);
+                                    std::thread::spawn(move || {
+                                        let out = wb
+                                            .git
+                                            .read()
+                                            .ok()
+                                            .and_then(|g| g.as_ref().map(|s| s.push()));
+                                        if let Ok(mut n) = wb.notifications.write() {
+                                            match out {
+                                                Some(Ok(_)) => {
+                                                    n.info("Pushed commits to remote.");
+                                                }
+                                                Some(Err(e)) => {
+                                                    n.error(format!("Push failed: {e}"));
+                                                }
+                                                None => {}
+                                            }
+                                        }
+                                    });
+                                } else {
+                                    trigger_commit = true;
+                                }
+                            }
+                            if drop_resp.clicked() {
+                                let anchor = pos2(full_rect.left(), full_rect.bottom() + 2.0);
+                                self.dismiss_all_popups();
+                                self.scm_commit_dropdown = Some((anchor, u64::MAX));
+                            }
+                        });
+
+                    ui.add_space(4.0);
+
+                    // Scrollable Staged Changes & Changes File Lists filling top half cleanly
+                    ScrollArea::vertical()
+                        .id_salt("oxide_scm_changes_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+
+                            // --- Staged Changes ---
+                            if !staged_items.is_empty() {
+                                let (hdr_r, hdr_resp) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), 22.0),
+                                    Sense::click(),
+                                );
+                                let hdr_hov =
+                                    ctx.pointer_hover_pos().is_some_and(|p| hdr_r.contains(p));
+                                if hdr_hov {
+                                    ui.painter().rect_filled(hdr_r, 0.0, palette.hover_bg);
+                                }
+                                paint_codicon(
+                                    ui.painter(),
+                                    Rect::from_center_size(
+                                        pos2(hdr_r.min.x + 14.0, hdr_r.center().y),
+                                        vec2(12.0, 12.0),
+                                    ),
+                                    if self.git_staged_expanded {
+                                        Codicon::ChevronDown
+                                    } else {
+                                        Codicon::ChevronRight
+                                    },
+                                    palette.muted_fg,
+                                );
+                                ui.painter().text(
+                                    pos2(hdr_r.min.x + 25.0, hdr_r.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    "Staged Changes",
+                                    FontId::proportional(12.0),
+                                    palette.editor_fg,
+                                );
+                                // Rounded count pill on right
+                                paint_scm_count_pill(
+                                    ui.painter(),
+                                    hdr_r,
+                                    staged_items.len(),
+                                    palette,
+                                );
+                                // Hover Unstage All (`-`) button
+                                let mut hit_sec_btn = false;
+                                if hdr_hov {
+                                    let btn_r = Rect::from_center_size(
+                                        pos2(hdr_r.max.x - 36.0, hdr_r.center().y),
+                                        vec2(18.0, 18.0),
+                                    );
+                                    let b_resp = ui.interact(
+                                        btn_r,
+                                        ui.id().with("scm_unstage_all_btn"),
+                                        Sense::click(),
+                                    );
+                                    if b_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            btn_r,
+                                            CornerRadius::same(3),
+                                            palette.selection_bg,
+                                        );
+                                        hit_sec_btn = true;
+                                    }
+                                    paint_codicon(
+                                        ui.painter(),
+                                        Rect::from_center_size(btn_r.center(), vec2(13.0, 13.0)),
+                                        Codicon::Remove,
+                                        palette.editor_fg,
+                                    );
+                                    if b_resp.on_hover_text("Unstage All Changes").clicked() {
+                                        unstage_all_clicked = true;
+                                        hit_sec_btn = true;
+                                    }
+                                }
+                                if !hit_sec_btn && hdr_resp.clicked() {
+                                    self.git_staged_expanded = !self.git_staged_expanded;
+                                }
+
+                                if self.git_staged_expanded {
+                                    for change in &staged_items {
+                                        let badge = change.staged.map(|s| s.badge()).unwrap_or(" ");
+                                        render_scm_change_row(
+                                            ui,
+                                            palette,
+                                            &change.path,
+                                            badge,
+                                            true,
+                                            &mut diff_rel,
+                                            &mut open_rel,
+                                            &mut stage_path,
+                                            &mut unstage_path,
+                                            &mut discard_path,
+                                            &mut ctx_file,
+                                        );
+                                    }
+                                }
+                            }
+
+                            // --- Changes (Unstaged) ---
+                            if !unstaged_items.is_empty() || staged_items.is_empty() {
+                                let (hdr_r, hdr_resp) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), 22.0),
+                                    Sense::click(),
+                                );
+                                let hdr_hov =
+                                    ctx.pointer_hover_pos().is_some_and(|p| hdr_r.contains(p));
+                                if hdr_hov {
+                                    ui.painter().rect_filled(hdr_r, 0.0, palette.hover_bg);
+                                }
+                                paint_codicon(
+                                    ui.painter(),
+                                    Rect::from_center_size(
+                                        pos2(hdr_r.min.x + 14.0, hdr_r.center().y),
+                                        vec2(12.0, 12.0),
+                                    ),
+                                    if self.git_changes_expanded {
+                                        Codicon::ChevronDown
+                                    } else {
+                                        Codicon::ChevronRight
+                                    },
+                                    palette.muted_fg,
+                                );
+                                ui.painter().text(
+                                    pos2(hdr_r.min.x + 25.0, hdr_r.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    "Changes",
+                                    FontId::proportional(12.0),
+                                    palette.editor_fg,
+                                );
+                                paint_scm_count_pill(
+                                    ui.painter(),
+                                    hdr_r,
+                                    unstaged_items.len(),
+                                    palette,
+                                );
+
+                                // Hover Stage All (`+`) & Discard All buttons
+                                let mut hit_sec_btn = false;
+                                if hdr_hov && !unstaged_items.is_empty() {
+                                    let stage_r = Rect::from_center_size(
+                                        pos2(hdr_r.max.x - 36.0, hdr_r.center().y),
+                                        vec2(18.0, 18.0),
+                                    );
+                                    let s_resp = ui.interact(
+                                        stage_r,
+                                        ui.id().with("scm_stage_all_btn"),
+                                        Sense::click(),
+                                    );
+                                    if s_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            stage_r,
+                                            CornerRadius::same(3),
+                                            palette.selection_bg,
+                                        );
+                                        hit_sec_btn = true;
+                                    }
+                                    paint_codicon(
+                                        ui.painter(),
+                                        Rect::from_center_size(stage_r.center(), vec2(13.0, 13.0)),
+                                        Codicon::Plus,
+                                        palette.editor_fg,
+                                    );
+                                    if s_resp.on_hover_text("Stage All Changes").clicked() {
+                                        stage_all_clicked = true;
+                                        hit_sec_btn = true;
+                                    }
+
+                                    let disc_r = Rect::from_center_size(
+                                        pos2(hdr_r.max.x - 56.0, hdr_r.center().y),
+                                        vec2(18.0, 18.0),
+                                    );
+                                    let d_resp = ui.interact(
+                                        disc_r,
+                                        ui.id().with("scm_discard_all_btn"),
+                                        Sense::click(),
+                                    );
+                                    if d_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            disc_r,
+                                            CornerRadius::same(3),
+                                            palette.selection_bg,
+                                        );
+                                        hit_sec_btn = true;
+                                    }
+                                    paint_codicon(
+                                        ui.painter(),
+                                        Rect::from_center_size(disc_r.center(), vec2(13.0, 13.0)),
+                                        Codicon::Discard,
+                                        palette.editor_fg,
+                                    );
+                                    if d_resp.on_hover_text("Discard All Changes").clicked() {
+                                        discard_all_clicked = true;
+                                        hit_sec_btn = true;
+                                    }
+                                }
+
+                                if !hit_sec_btn && hdr_resp.clicked() {
+                                    self.git_changes_expanded = !self.git_changes_expanded;
+                                }
+
+                                if self.git_changes_expanded {
+                                    if unstaged_items.is_empty() && staged_items.is_empty() {
+                                        egui::Frame::new()
+                                            .inner_margin(Margin::symmetric(24, 6))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new("No changes in working tree.")
+                                                        .size(11.5)
+                                                        .color(palette.muted_fg),
+                                                );
+                                            });
+                                    } else {
+                                        for change in &unstaged_items {
+                                            let badge =
+                                                change.unstaged.map(|s| s.badge()).unwrap_or(" ");
+                                            render_scm_change_row(
+                                                ui,
+                                                palette,
+                                                &change.path,
+                                                badge,
+                                                false,
+                                                &mut diff_rel,
+                                                &mut open_rel,
+                                                &mut stage_path,
+                                                &mut unstage_path,
+                                                &mut discard_path,
+                                                &mut ctx_file,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                }
+            },
+        );
+
+        // Execute queued SCM actions
+        if trigger_commit {
+            self.run_scm_commit(false, false, false);
+        }
+        if stage_all_clicked {
+            if let Ok(g) = self.workbench.git.read() {
+                if let Some(scm) = g.as_ref() {
+                    let _ = scm.stage_all();
+                }
+            }
+            self.refresh_git_status();
+        }
+        if unstage_all_clicked {
+            if let Ok(g) = self.workbench.git.read() {
+                if let Some(scm) = g.as_ref() {
+                    let _ = scm.unstage_all();
+                }
+            }
+            self.refresh_git_status();
+        }
+        if discard_all_clicked {
+            if let Ok(g) = self.workbench.git.read() {
+                if let Some(scm) = g.as_ref() {
+                    let _ = scm.discard_all();
+                }
+            }
+            self.refresh_git_status();
+        }
+        if let Some((path, is_staged, pos)) = ctx_file {
+            self.dismiss_all_popups();
+            self.scm_file_ctx_menu = Some((path, is_staged, pos, u64::MAX));
+        }
         if let Some(rel) = diff_rel {
             let full = status.root.join(rel);
             self.open_git_diff_for_file(&full);
@@ -5415,8 +5922,32 @@ impl OxideDesktopApp {
             self.sync_active_editor_from_model();
         }
 
-        // Bottom Collapsible VS Code Source Control `Graph` + `> GitLens` (Screenshot 2!)
-        ui.add_space(6.0);
+        // 3. Authentic VS Code Draggable Horizontal Sash between `Changes` (top) and `Graph` (bottom)!
+        let (sash_rect, sash_resp) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::click_and_drag());
+        let sy = sash_rect.center().y;
+        if sash_resp.hovered() || sash_resp.dragged() {
+            ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            ui.painter().line_segment(
+                [pos2(sash_rect.min.x, sy), pos2(sash_rect.max.x, sy)],
+                Stroke::new(2.0_f32, palette.accent),
+            );
+        } else {
+            ui.painter().line_segment(
+                [pos2(sash_rect.min.x, sy), pos2(sash_rect.max.x, sy)],
+                Stroke::new(1.0_f32, palette.border),
+            );
+        }
+        if sash_resp.dragged() && self.git_scm_changes_pane_expanded && graph_open {
+            let dy = sash_resp.drag_delta().y;
+            self.scm_split_ratio =
+                (self.scm_split_ratio + dy / remaining_after_title).clamp(0.24, 0.80);
+        }
+        if sash_resp.double_clicked() {
+            self.scm_split_ratio = 0.54;
+        }
+
+        // 4. Bottom Collapsible VS Code Source Control `v Graph` + `> Git History`
         self.git_pro.render_scm_graph_section(
             ui,
             palette,
@@ -5424,6 +5955,377 @@ impl OxideDesktopApp {
             self.prefs.gitlens_current_line_blame,
             self.prefs.gitlens_heatmap_gutter,
         )
+    }
+
+    /// Renders dark VS Code popups for Source Control: Split Commit Dropdown, More Actions (`...`),
+    /// and File Row right-click context menu.
+    fn render_scm_popups(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
+        let frame_nr = ctx.cumulative_pass_nr();
+        let sr = ctx.screen_rect();
+
+        // A. Split Commit Button Dropdown (`Commit`, `Commit & Push`, `Commit & Sync`, `Commit (Amend)`)
+        if let Some((anchor, opened_frame)) = self.scm_commit_dropdown {
+            if opened_frame == u64::MAX {
+                self.scm_commit_dropdown = Some((anchor, frame_nr));
+            }
+            let menu_w = 196.0;
+            let x = anchor.x.min(sr.max.x - menu_w - 6.0).max(4.0);
+            let y = anchor.y.min(sr.max.y - 160.0).max(38.0);
+            let mut action: Option<&'static str> = None;
+            let mut close = false;
+            let resp = egui::Area::new(egui::Id::new("oxide_scm_commit_dropdown"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos2(x, y))
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(0x25, 0x25, 0x26))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x45, 0x45, 0x45)))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(4, 4))
+                        .show(ui, |ui| {
+                            ui.set_width(menu_w - 8.0);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            for (id, label, kbd) in [
+                                ("commit", "Commit", "Ctrl+Enter"),
+                                ("commit_push", "Commit & Push", ""),
+                                ("commit_sync", "Commit & Sync", ""),
+                                ("commit_amend", "Commit (Amend)", ""),
+                            ] {
+                                let (r, b) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), 24.0),
+                                    Sense::click(),
+                                );
+                                if b.hovered() {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        CornerRadius::same(3),
+                                        Color32::from_rgb(0x04, 0x39, 0x5E),
+                                    );
+                                }
+                                ui.painter().text(
+                                    pos2(r.min.x + 10.0, r.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    label,
+                                    FontId::proportional(12.0),
+                                    if b.hovered() {
+                                        Color32::WHITE
+                                    } else {
+                                        palette.editor_fg
+                                    },
+                                );
+                                if !kbd.is_empty() {
+                                    ui.painter().text(
+                                        pos2(r.max.x - 8.0, r.center().y),
+                                        egui::Align2::RIGHT_CENTER,
+                                        kbd,
+                                        FontId::proportional(10.5),
+                                        palette.muted_fg,
+                                    );
+                                }
+                                if b.clicked() {
+                                    action = Some(id);
+                                    close = true;
+                                }
+                            }
+                        });
+                });
+            if let Some(act) = action {
+                match act {
+                    "commit" => self.run_scm_commit(false, false, false),
+                    "commit_push" => self.run_scm_commit(false, true, false),
+                    "commit_sync" => self.run_scm_commit(false, false, true),
+                    "commit_amend" => self.run_scm_commit(true, false, false),
+                    _ => {}
+                }
+            }
+            if opened_frame != u64::MAX
+                && frame_nr > opened_frame
+                && ctx.input(|i| {
+                    (i.pointer.primary_pressed() || i.pointer.secondary_pressed())
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|p| !resp.response.rect.contains(p))
+                })
+            {
+                close = true;
+            }
+            if close {
+                self.scm_commit_dropdown = None;
+            }
+        }
+
+        // B. Source Control `...` Views and More Actions Menu
+        if let Some((anchor, opened_frame)) = self.scm_more_menu {
+            if opened_frame == u64::MAX {
+                self.scm_more_menu = Some((anchor, frame_nr));
+            }
+            let menu_w = 205.0;
+            let x = anchor.x.min(sr.max.x - menu_w - 6.0).max(4.0);
+            let y = anchor.y.min(sr.max.y - 240.0).max(38.0);
+            let mut action: Option<&'static str> = None;
+            let mut close = false;
+            let resp = egui::Area::new(egui::Id::new("oxide_scm_more_menu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos2(x, y))
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(0x25, 0x25, 0x26))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x45, 0x45, 0x45)))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(4, 4))
+                        .show(ui, |ui| {
+                            ui.set_width(menu_w - 8.0);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            for (id, label) in [
+                                ("pull", "Pull"),
+                                ("push", "Push"),
+                                ("fetch", "Fetch All Remotes"),
+                                ("sep1", ""),
+                                ("stage_all", "Stage All Changes"),
+                                ("unstage_all", "Unstage All Changes"),
+                                ("discard_all", "Discard All Changes"),
+                                ("sep2", ""),
+                                ("checkout", "Checkout / Create Branch..."),
+                                ("graph", "Open Full Commit Graph"),
+                            ] {
+                                if label.is_empty() {
+                                    ui.separator();
+                                    continue;
+                                }
+                                let (r, b) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), 24.0),
+                                    Sense::click(),
+                                );
+                                if b.hovered() {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        CornerRadius::same(3),
+                                        Color32::from_rgb(0x04, 0x39, 0x5E),
+                                    );
+                                }
+                                ui.painter().text(
+                                    pos2(r.min.x + 10.0, r.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    label,
+                                    FontId::proportional(12.0),
+                                    if b.hovered() {
+                                        Color32::WHITE
+                                    } else {
+                                        palette.editor_fg
+                                    },
+                                );
+                                if b.clicked() {
+                                    action = Some(id);
+                                    close = true;
+                                }
+                            }
+                        });
+                });
+            if let Some(act) = action {
+                match act {
+                    "pull" | "push" | "fetch" => {
+                        let wb = Arc::clone(&self.workbench);
+                        std::thread::spawn(move || {
+                            let res = wb.git.read().ok().and_then(|g| {
+                                g.as_ref().map(|s| match act {
+                                    "pull" => s.pull(),
+                                    "push" => s.push(),
+                                    _ => s.fetch_all(),
+                                })
+                            });
+                            if let Ok(mut n) = wb.notifications.write() {
+                                match res {
+                                    Some(Ok(_)) => {
+                                        n.info(format!("Git {act} completed."));
+                                    }
+                                    Some(Err(e)) => {
+                                        n.error(format!("Git {act} failed: {e}"));
+                                    }
+                                    None => {}
+                                }
+                            }
+                        });
+                        self.refresh_git_status();
+                    }
+                    "stage_all" => {
+                        if let Ok(g) = self.workbench.git.read() {
+                            if let Some(s) = g.as_ref() {
+                                let _ = s.stage_all();
+                            }
+                        }
+                        self.refresh_git_status();
+                    }
+                    "unstage_all" => {
+                        if let Ok(g) = self.workbench.git.read() {
+                            if let Some(s) = g.as_ref() {
+                                let _ = s.unstage_all();
+                            }
+                        }
+                        self.refresh_git_status();
+                    }
+                    "discard_all" => {
+                        if let Ok(g) = self.workbench.git.read() {
+                            if let Some(s) = g.as_ref() {
+                                let _ = s.discard_all();
+                            }
+                        }
+                        self.refresh_git_status();
+                    }
+                    "checkout" => self.open_git_checkout_popup(),
+                    "graph" => {
+                        self.commit_graph_tab_open = true;
+                        self.center_mode = ActiveCenterTab::CommitGraph;
+                        if let Some(root) = self.git_repo_root() {
+                            self.git_pro.refresh_graph(&root);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if opened_frame != u64::MAX
+                && frame_nr > opened_frame
+                && ctx.input(|i| {
+                    (i.pointer.primary_pressed() || i.pointer.secondary_pressed())
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|p| !resp.response.rect.contains(p))
+                })
+            {
+                close = true;
+            }
+            if close {
+                self.scm_more_menu = None;
+            }
+        }
+
+        // C. SCM File Row Right-Click Context Menu
+        if let Some((rel_path, is_staged, anchor, opened_frame)) = self.scm_file_ctx_menu.clone() {
+            if opened_frame == u64::MAX {
+                self.scm_file_ctx_menu = Some((rel_path.clone(), is_staged, anchor, frame_nr));
+            }
+            let menu_w = 195.0;
+            let x = anchor.x.min(sr.max.x - menu_w - 6.0).max(4.0);
+            let y = anchor.y.min(sr.max.y - 180.0).max(38.0);
+            let mut action: Option<&'static str> = None;
+            let mut close = false;
+            let resp = egui::Area::new(egui::Id::new("oxide_scm_file_ctx_menu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos2(x, y))
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(0x25, 0x25, 0x26))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x45, 0x45, 0x45)))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(4, 4))
+                        .show(ui, |ui| {
+                            ui.set_width(menu_w - 8.0);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            let items: &[(&str, &str)] = if is_staged {
+                                &[
+                                    ("diff", "Open Changes"),
+                                    ("open", "Open File"),
+                                    ("sep", ""),
+                                    ("unstage", "Unstage Changes"),
+                                    ("copy_rel", "Copy Relative Path"),
+                                ]
+                            } else {
+                                &[
+                                    ("diff", "Open Changes"),
+                                    ("open", "Open File"),
+                                    ("sep", ""),
+                                    ("stage", "Stage Changes"),
+                                    ("discard", "Discard Changes"),
+                                    ("copy_rel", "Copy Relative Path"),
+                                ]
+                            };
+                            for (id, label) in items {
+                                if label.is_empty() {
+                                    ui.separator();
+                                    continue;
+                                }
+                                let (r, b) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), 24.0),
+                                    Sense::click(),
+                                );
+                                if b.hovered() {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        CornerRadius::same(3),
+                                        Color32::from_rgb(0x04, 0x39, 0x5E),
+                                    );
+                                }
+                                ui.painter().text(
+                                    pos2(r.min.x + 10.0, r.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    *label,
+                                    FontId::proportional(12.0),
+                                    if b.hovered() {
+                                        Color32::WHITE
+                                    } else {
+                                        palette.editor_fg
+                                    },
+                                );
+                                if b.clicked() {
+                                    action = Some(id);
+                                    close = true;
+                                }
+                            }
+                        });
+                });
+            if let Some(act) = action {
+                let root = self
+                    .git_repo_root()
+                    .unwrap_or_else(|| self.workspace_root());
+                match act {
+                    "diff" => self.open_git_diff_for_file(&root.join(&rel_path)),
+                    "open" => {
+                        let _ = self.workbench.open_file_from_disk(&root.join(&rel_path));
+                        self.center_mode = ActiveCenterTab::File;
+                        self.sync_active_editor_from_model();
+                    }
+                    "stage" => {
+                        if let Ok(g) = self.workbench.git.read() {
+                            if let Some(s) = g.as_ref() {
+                                let _ = s.stage_file(&rel_path);
+                            }
+                        }
+                        self.refresh_git_status();
+                    }
+                    "unstage" => {
+                        if let Ok(g) = self.workbench.git.read() {
+                            if let Some(s) = g.as_ref() {
+                                let _ = s.unstage_file(&rel_path);
+                            }
+                        }
+                        self.refresh_git_status();
+                    }
+                    "discard" => {
+                        if let Ok(g) = self.workbench.git.read() {
+                            if let Some(s) = g.as_ref() {
+                                let _ = s.discard_file(&rel_path);
+                            }
+                        }
+                        self.refresh_git_status();
+                    }
+                    "copy_rel" => ctx.copy_text(rel_path.clone()),
+                    _ => {}
+                }
+            }
+            if opened_frame != u64::MAX
+                && frame_nr > opened_frame
+                && ctx.input(|i| {
+                    (i.pointer.primary_pressed() || i.pointer.secondary_pressed())
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|p| !resp.response.rect.contains(p))
+                })
+            {
+                close = true;
+            }
+            if close {
+                self.scm_file_ctx_menu = None;
+            }
+        }
     }
 
     fn render_debug_panel(&mut self, ui: &mut egui::Ui, palette: &ResolvedUiPalette) {
@@ -5754,8 +6656,7 @@ impl OxideDesktopApp {
                             }
 
                             // Dynamically docked view containers placed in Bottom Panel (`T137`)
-                            let ext_c_panel =
-                                discover_extension_activity_containers(&self.workbench);
+                            let ext_c_panel = self.ext_containers_cached();
                             let all_panel_ids = self.all_view_container_ids_with(&ext_c_panel);
                             let panel_moved_ids = self
                                 .view_layout
@@ -5871,7 +6772,7 @@ impl OxideDesktopApp {
                                         Codicon::Trash,
                                         22.0,
                                         14.0,
-                                        "Kill Active Terminal",
+                                        "Kill Terminal",
                                         palette.muted_fg,
                                         palette.hover_bg,
                                     )
@@ -5881,16 +6782,16 @@ impl OxideDesktopApp {
                                     }
                                     if icon_button(
                                         ui,
-                                        Codicon::ClearAll,
+                                        Codicon::SplitRight,
                                         22.0,
                                         14.0,
-                                        "Clear Active Terminal",
+                                        "Split Terminal (Ctrl+Shift+5)",
                                         palette.muted_fg,
                                         palette.hover_bg,
                                     )
                                     .clicked()
                                     {
-                                        self.clear_active_terminal();
+                                        self.split_active_terminal();
                                     }
                                     if icon_button(
                                         ui,
@@ -5948,11 +6849,9 @@ impl OxideDesktopApp {
                 } else {
                     0.0
                 };
-                self.terminal_list_width = if show_list {
-                    list_w
-                } else {
-                    self.terminal_list_width
-                };
+                if show_list {
+                    self.terminal_list_width = list_w;
+                }
                 let sash_w = if show_list { 6.0 } else { 0.0 };
                 let term_w = (avail_w - list_w - sash_w).max(140.0);
                 let avail_h = ui.available_height().max(48.0);
@@ -5986,62 +6885,282 @@ impl OxideDesktopApp {
                 let mut clicked_split: Option<u64> = None;
                 let mut clicked_kill: Option<u64> = None;
                 let mut reorder_op: Option<(u64, u64, bool)> = None;
+                let mut split_sash_drag: Option<(usize, usize, f32, f32)> = None;
+                let mut split_sash_reset: Option<usize> = None;
+
+                let active_group_snapshot = self
+                    .terminal_groups
+                    .active_group()
+                    .map(|(g_idx, g)| (g_idx, g.panes.clone()));
+                let active_tid = self.terminal_groups.active_terminal_id;
+                let popups_open = self.quick_access_open
+                    || self.status_pick.is_open()
+                    || self.manage_menu_open
+                    || self.header_menu.is_open()
+                    || self.editor_ctx_menu.is_open()
+                    || self.settings_view.is_recording_keybinding();
 
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    // Left: Interactive ConPTY terminal stream
+
+                    // Left: Active Terminal Group viewport (1 pane OR N side-by-side split panes!)
                     ui.allocate_ui_with_layout(
                         vec2(term_w, avail_h),
-                        Layout::top_down(Align::Min),
+                        Layout::left_to_right(Align::Min),
                         |ui| {
-                            if let Some(id) = self.active_terminal_id {
-                                if let Ok(snap) = self.workbench.pty.snapshot(id) {
-                                    ScrollArea::vertical()
-                                        .id_salt("oxide_terminal_scroll")
-                                        .max_height((ui.available_height() - 26.0).max(60.0))
-                                        .stick_to_bottom(true)
-                                        .show(ui, |ui| {
-                                            let tsize = self.prefs.terminal_font_size;
-                                            for line in &snap.lines {
-                                                let trimmed = line.trim_end();
-                                                if !trimmed.is_empty() {
-                                                    let lcol =
-                                                        terminal_line_color(trimmed, palette);
-                                                    ui.label(
-                                                        RichText::new(trimmed)
-                                                            .monospace()
-                                                            .size(tsize)
-                                                            .color(lcol),
-                                                    );
-                                                }
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            if let Some((group_idx, panes)) = &active_group_snapshot {
+                                let pane_count = panes.len();
+                                let split_sash_w = 5.0_f32;
+                                let usable_w = (term_w
+                                    - split_sash_w * (pane_count.saturating_sub(1) as f32))
+                                    .max(80.0);
+                                let total_weight: f32 = panes
+                                    .iter()
+                                    .map(|p| p.weight.max(0.05))
+                                    .sum::<f32>()
+                                    .max(0.1);
+                                let tsize = self.prefs.terminal_font_size.clamp(11.0, 22.0);
+                                let font_id = FontId::monospace(tsize);
+                                let char_w =
+                                    ui.fonts(|f| f.glyph_width(&font_id, 'M')).max(tsize * 0.54);
+                                let line_h = (tsize * 1.28).max(15.0);
+
+                                for (p_idx, pane) in panes.iter().enumerate() {
+                                    let pane_w = (usable_w
+                                        * (pane.weight.max(0.05) / total_weight))
+                                        .max(72.0);
+                                    let is_focused_pane = active_tid == Some(pane.id);
+                                    let has_kbd_focus = self.terminal_focused_id == Some(pane.id)
+                                        && !ctx.wants_keyboard_input()
+                                        && !popups_open;
+
+                                    // Dynamically resize OS PTY grid to match pane pixel dimensions
+                                    let target_cols =
+                                        ((pane_w - 14.0) / char_w).floor().clamp(24.0, 320.0)
+                                            as u16;
+                                    let target_rows =
+                                        ((avail_h - 8.0) / line_h).floor().clamp(4.0, 120.0) as u16;
+                                    let cur_grid = self.terminal_last_grid.get(&pane.id).copied();
+                                    if cur_grid != Some((target_rows, target_cols)) {
+                                        let _ = self.workbench.pty.resize(
+                                            pane.id,
+                                            target_rows,
+                                            target_cols,
+                                        );
+                                        self.terminal_last_grid
+                                            .insert(pane.id, (target_rows, target_cols));
+                                    }
+
+                                    let (pane_rect, pane_resp) = ui
+                                        .allocate_exact_size(vec2(pane_w, avail_h), Sense::click());
+                                    if pane_resp.clicked()
+                                        || (pointer_clicked
+                                            && pointer_pos.is_some_and(|p| pane_rect.contains(p)))
+                                    {
+                                        clicked_select = Some(pane.id);
+                                        self.terminal_focused_id = Some(pane.id);
+                                        ctx.memory_mut(|m| {
+                                            if let Some(fid) = m.focused() {
+                                                m.surrender_focus(fid);
                                             }
                                         });
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(">")
-                                                .monospace()
-                                                .strong()
-                                                .color(palette.link_fg),
+                                    }
+
+                                    // Subtle top focus indicator when multiple split panes are visible
+                                    if pane_count > 1 && is_focused_pane {
+                                        ui.painter().line_segment(
+                                            [
+                                                pos2(pane_rect.min.x, pane_rect.min.y),
+                                                pos2(pane_rect.max.x, pane_rect.min.y),
+                                            ],
+                                            Stroke::new(1.5_f32, palette.accent),
                                         );
-                                        let resp = ui.add(
-                                            egui::TextEdit::singleline(&mut self.terminal_input)
-                                                .frame(false)
-                                                .font(egui::TextStyle::Monospace)
-                                                .desired_width(f32::INFINITY)
-                                                .hint_text("Type shell command and press Enter..."),
-                                        );
-                                        if resp.lost_focus()
-                                            && ui.input(|i| i.key_pressed(Key::Enter))
-                                        {
-                                            let payload = format!("{}\r\n", self.terminal_input);
-                                            let _ = self
-                                                .workbench
-                                                .pty
-                                                .write_input(id, payload.as_bytes());
-                                            self.terminal_input.clear();
-                                            resp.request_focus();
+                                    }
+
+                                    // Direct xterm-style interactive keyboard forwarding to the focused PTY!
+                                    if has_kbd_focus {
+                                        let events = ctx.input(|i| i.events.clone());
+                                        for ev in events {
+                                            match ev {
+                                                egui::Event::Text(text) => {
+                                                    if !text.is_empty() {
+                                                        let _ = self
+                                                            .workbench
+                                                            .pty
+                                                            .write_input(pane.id, text.as_bytes());
+                                                    }
+                                                }
+                                                egui::Event::Paste(text) => {
+                                                    if !text.is_empty() {
+                                                        let norm = text
+                                                            .replace("\r\n", "\r")
+                                                            .replace('\n', "\r");
+                                                        let _ = self
+                                                            .workbench
+                                                            .pty
+                                                            .write_input(pane.id, norm.as_bytes());
+                                                    }
+                                                }
+                                                egui::Event::Key {
+                                                    key,
+                                                    pressed: true,
+                                                    modifiers,
+                                                    ..
+                                                } => {
+                                                    if modifiers.ctrl
+                                                        && !modifiers.shift
+                                                        && key == Key::V
+                                                    {
+                                                        continue;
+                                                    }
+                                                    if let Some(bytes) =
+                                                        encode_egui_key_to_pty(key, modifiers)
+                                                    {
+                                                        let _ = self
+                                                            .workbench
+                                                            .pty
+                                                            .write_input(pane.id, &bytes);
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
                                         }
-                                    });
+                                    }
+
+                                    // Paint crisp Consolas VT100 colored cells & live terminal cursor
+                                    let inner_rect = pane_rect.shrink2(vec2(6.0, 2.0));
+                                    let mut pane_ui = ui.new_child(
+                                        UiBuilder::new()
+                                            .max_rect(inner_rect)
+                                            .layout(Layout::top_down(Align::Min)),
+                                    );
+                                    pane_ui.set_clip_rect(inner_rect);
+                                    if let Ok(snap) = self.workbench.pty.snapshot(pane.id) {
+                                        let default_fg = if pane_count > 1 && !is_focused_pane {
+                                            palette.muted_fg
+                                        } else {
+                                            palette.editor_fg
+                                        };
+                                        let last_visible_row = snap
+                                            .styled_lines
+                                            .iter()
+                                            .enumerate()
+                                            .rev()
+                                            .find(|(_, spans)| !spans.is_empty())
+                                            .map(|(i, _)| i)
+                                            .unwrap_or(0)
+                                            .max(snap.cursor_row as usize);
+
+                                        ScrollArea::vertical()
+                                            .id_salt(("oxide_terminal_pane_scroll", pane.id))
+                                            .auto_shrink([false, false])
+                                            .stick_to_bottom(true)
+                                            .show(&mut pane_ui, |ui| {
+                                                ui.spacing_mut().item_spacing.y = 0.0;
+                                                for row_idx in 0..=last_visible_row
+                                                    .min(snap.styled_lines.len().saturating_sub(1))
+                                                {
+                                                    let spans = &snap.styled_lines[row_idx];
+                                                    let mut job = egui::text::LayoutJob::default();
+                                                    if spans.is_empty() {
+                                                        job.append(
+                                                            " ",
+                                                            0.0,
+                                                            egui::TextFormat {
+                                                                font_id: font_id.clone(),
+                                                                color: default_fg,
+                                                                ..Default::default()
+                                                            },
+                                                        );
+                                                    } else {
+                                                        for sp in spans {
+                                                            let col = ansi_color_to_egui(
+                                                                sp.fg, sp.bold, default_fg,
+                                                            );
+                                                            job.append(
+                                                                &sp.text,
+                                                                0.0,
+                                                                egui::TextFormat {
+                                                                    font_id: font_id.clone(),
+                                                                    color: col,
+                                                                    ..Default::default()
+                                                                },
+                                                            );
+                                                        }
+                                                    }
+                                                    let galley = ui.fonts(|f| f.layout_job(job));
+                                                    let row_resp = ui.add(
+                                                        egui::Label::new(galley).selectable(false),
+                                                    );
+                                                    // Authentic VS Code terminal cursor at active PTY cursor cell
+                                                    if row_idx == snap.cursor_row as usize {
+                                                        let cx = row_resp.rect.min.x
+                                                            + (snap.cursor_col as f32) * char_w;
+                                                        let cy = row_resp.rect.min.y + 1.0;
+                                                        let ch = (row_resp.rect.height() - 2.0)
+                                                            .max(tsize);
+                                                        if has_kbd_focus {
+                                                            let cursor_rect = Rect::from_min_size(
+                                                                pos2(cx, cy),
+                                                                vec2(2.0, ch),
+                                                            );
+                                                            ui.painter().rect_filled(
+                                                                cursor_rect,
+                                                                CornerRadius::ZERO,
+                                                                Color32::from_rgb(0xAE, 0xAF, 0xAD),
+                                                            );
+                                                        } else {
+                                                            let cursor_rect = Rect::from_min_size(
+                                                                pos2(cx, cy),
+                                                                vec2(char_w.max(6.0), ch),
+                                                            );
+                                                            ui.painter().rect_stroke(
+                                                                cursor_rect,
+                                                                CornerRadius::ZERO,
+                                                                Stroke::new(
+                                                                    1.0_f32,
+                                                                    palette.muted_fg,
+                                                                ),
+                                                                egui::StrokeKind::Inside,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                    }
+
+                                    // Draggable vertical Sash between side-by-side split panes!
+                                    if p_idx + 1 < pane_count {
+                                        let (ss_rect, ss_resp) = ui.allocate_exact_size(
+                                            vec2(split_sash_w, avail_h),
+                                            Sense::click_and_drag(),
+                                        );
+                                        let sx = ss_rect.center().x;
+                                        if ss_resp.hovered() || ss_resp.dragged() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                                            ui.painter().line_segment(
+                                                [pos2(sx, ss_rect.min.y), pos2(sx, ss_rect.max.y)],
+                                                Stroke::new(2.0_f32, palette.accent),
+                                            );
+                                        } else {
+                                            ui.painter().line_segment(
+                                                [pos2(sx, ss_rect.min.y), pos2(sx, ss_rect.max.y)],
+                                                Stroke::new(1.0_f32, palette.border),
+                                            );
+                                        }
+                                        if ss_resp.dragged() {
+                                            split_sash_drag = Some((
+                                                *group_idx,
+                                                p_idx,
+                                                ss_resp.drag_delta().x,
+                                                usable_w,
+                                            ));
+                                        }
+                                        if ss_resp.double_clicked() {
+                                            split_sash_reset = Some(*group_idx);
+                                        }
+                                    }
                                 }
                             }
                         },
@@ -6075,22 +7194,23 @@ impl OxideDesktopApp {
                             self.terminal_list_width = 148.0;
                         }
 
-                        // Right: Interactive VS Code Terminal Tabs List (hover Split + Delete, Process Details Tooltip & DnD Reorder!)
+                        // Right: Authentic VS Code Terminal Tabs List with split-group tree connectors (`┌`/`├`/`└`),
+                        // hover Split + Delete, Process Details Hover Card & Drag-to-Reorder!
                         ui.allocate_ui_with_layout(
                             vec2(list_w, avail_h),
                             Layout::top_down(Align::Min),
                             |ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.spacing_mut().item_spacing.y = 0.0;
                                 ScrollArea::vertical()
                                     .id_salt("oxide_terminal_tabs_list")
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         let row_w = (list_w - 4.0).max(84.0);
-                                        let sessions = self.terminal_ids.clone();
-                                        for (tid, name) in sessions {
-                                            let active = self.active_terminal_id == Some(tid);
+                                        let rows = self.terminal_groups.flattened_rows();
+                                        for row in rows {
+                                            let tid = row.id;
                                             let (r, resp) = ui.allocate_exact_size(
-                                                vec2(row_w, 24.0),
+                                                vec2(row_w, 22.0),
                                                 Sense::click_and_drag(),
                                             );
                                             let row_hovered =
@@ -6101,41 +7221,89 @@ impl OxideDesktopApp {
                                             let show_actions = (row_hovered || card_pinned_here)
                                                 && !dragging_terminal_active;
 
-                                            if active || row_hovered {
-                                                let fill = if row_hovered && !active {
+                                            if row.is_focused_pane
+                                                || row.in_active_group
+                                                || row_hovered
+                                            {
+                                                let fill = if row.is_focused_pane {
+                                                    palette.hover_bg
+                                                } else if row_hovered {
                                                     Color32::from_rgb(0x2A, 0x2D, 0x2E)
                                                 } else {
-                                                    palette.hover_bg
+                                                    Color32::from_rgba_unmultiplied(
+                                                        0xFF, 0xFF, 0xFF, 10,
+                                                    )
                                                 };
                                                 ui.painter().rect_filled(
                                                     r,
-                                                    CornerRadius::same(3),
+                                                    CornerRadius::same(2),
                                                     fill,
                                                 );
-                                                if active {
-                                                    ui.painter().rect_stroke(
-                                                        r,
-                                                        CornerRadius::same(3),
-                                                        Stroke::new(
-                                                            1.0_f32,
-                                                            Color32::from_rgba_unmultiplied(
-                                                                0xFF, 0xFF, 0xFF, 28,
-                                                            ),
-                                                        ),
-                                                        egui::StrokeKind::Inside,
+                                                if row.is_focused_pane {
+                                                    ui.painter().line_segment(
+                                                        [
+                                                            pos2(r.min.x, r.min.y + 1.0),
+                                                            pos2(r.min.x, r.max.y - 1.0),
+                                                        ],
+                                                        Stroke::new(2.0_f32, palette.accent),
                                                     );
                                                 }
                                             }
 
-                                            // Shell icon on the left
+                                            // VS Code split-group tree connector lines (`┌`, `├`, `└`)
+                                            let indent = if row.connector
+                                                == TerminalTreeConnector::Standalone
+                                            {
+                                                0.0
+                                            } else {
+                                                let tx = r.min.x + 8.0;
+                                                let cy = r.center().y;
+                                                let stroke = Stroke::new(1.0_f32, palette.muted_fg);
+                                                match row.connector {
+                                                    TerminalTreeConnector::SplitFirst => {
+                                                        ui.painter().line_segment(
+                                                            [pos2(tx, cy), pos2(tx, r.max.y)],
+                                                            stroke,
+                                                        );
+                                                        ui.painter().line_segment(
+                                                            [pos2(tx, cy), pos2(tx + 5.0, cy)],
+                                                            stroke,
+                                                        );
+                                                    }
+                                                    TerminalTreeConnector::SplitMiddle => {
+                                                        ui.painter().line_segment(
+                                                            [pos2(tx, r.min.y), pos2(tx, r.max.y)],
+                                                            stroke,
+                                                        );
+                                                        ui.painter().line_segment(
+                                                            [pos2(tx, cy), pos2(tx + 5.0, cy)],
+                                                            stroke,
+                                                        );
+                                                    }
+                                                    TerminalTreeConnector::SplitLast => {
+                                                        ui.painter().line_segment(
+                                                            [pos2(tx, r.min.y), pos2(tx, cy)],
+                                                            stroke,
+                                                        );
+                                                        ui.painter().line_segment(
+                                                            [pos2(tx, cy), pos2(tx + 5.0, cy)],
+                                                            stroke,
+                                                        );
+                                                    }
+                                                    TerminalTreeConnector::Standalone => {}
+                                                }
+                                                10.0
+                                            };
+
+                                            // Shell icon
                                             paint_codicon(
                                                 ui.painter(),
                                                 Rect::from_center_size(
-                                                    pos2(r.min.x + 12.0, r.center().y),
+                                                    pos2(r.min.x + 12.0 + indent, r.center().y),
                                                     vec2(13.0, 13.0),
                                                 ),
                                                 Codicon::TerminalBox,
-                                                if active || row_hovered {
+                                                if row.is_focused_pane || row_hovered {
                                                     Color32::WHITE
                                                 } else {
                                                     palette.editor_fg
@@ -6143,21 +7311,26 @@ impl OxideDesktopApp {
                                             );
 
                                             // Truncate label cleanly so hover Split & Trash buttons never overlap text
+                                            let text_x = r.min.x + 24.0 + indent;
                                             let right_reserved =
                                                 if show_actions { 44.0 } else { 6.0 };
-                                            let max_chars =
-                                                (((row_w - 24.0 - right_reserved) / 6.6).floor()
-                                                    as usize)
-                                                    .max(3);
+                                            let max_chars = (((r.max.x - text_x - right_reserved)
+                                                / 6.6)
+                                                .floor()
+                                                as usize)
+                                                .max(3);
                                             let display_name =
-                                                truncate_with_ellipsis(&name, max_chars);
+                                                truncate_with_ellipsis(&row.title, max_chars);
 
                                             ui.painter().text(
-                                                pos2(r.min.x + 24.0, r.center().y),
+                                                pos2(text_x, r.center().y),
                                                 egui::Align2::LEFT_CENTER,
                                                 display_name,
                                                 FontId::proportional(11.5),
-                                                if active || row_hovered {
+                                                if row.is_focused_pane
+                                                    || row.in_active_group
+                                                    || row_hovered
+                                                {
                                                     Color32::WHITE
                                                 } else {
                                                     palette.muted_fg
@@ -6293,13 +7466,16 @@ impl OxideDesktopApp {
                     }
                 });
 
+                if let Some((g_idx, left_idx, dx, usable_w)) = split_sash_drag {
+                    self.terminal_groups
+                        .resize_split(g_idx, left_idx, dx, usable_w);
+                }
+                if let Some(g_idx) = split_sash_reset {
+                    self.terminal_groups.equalize_group(g_idx);
+                }
                 if let Some((drag_tid, target_tid, insert_after)) = reorder_op {
-                    reorder_terminal_entries(
-                        &mut self.terminal_ids,
-                        drag_tid,
-                        target_tid,
-                        insert_after,
-                    );
+                    self.terminal_groups
+                        .reorder_pane(drag_tid, target_tid, insert_after);
                     self.dragged_terminal = None;
                 } else if !pointer_down {
                     self.dragged_terminal = None;
@@ -6308,9 +7484,10 @@ impl OxideDesktopApp {
                 if let Some(tid) = clicked_kill {
                     self.kill_terminal_by_id(tid);
                 } else if let Some(tid) = clicked_split {
-                    self.split_terminal_after(tid);
+                    self.split_terminal_pane(tid);
                 } else if let Some(tid) = clicked_select {
-                    self.active_terminal_id = Some(tid);
+                    self.terminal_groups.active_terminal_id = Some(tid);
+                    self.terminal_focused_id = Some(tid);
                 }
 
                 if let Some(h) = hovered_row {
@@ -10258,6 +11435,7 @@ fn render_scm_change_row(
     stage_path: &mut Option<String>,
     unstage_path: &mut Option<String>,
     discard_path: &mut Option<String>,
+    ctx_file: &mut Option<(String, bool, egui::Pos2)>,
 ) {
     let badge_color = match badge {
         "M" => Color32::from_rgb(0xE2, 0xC0, 0x8D),
@@ -10267,7 +11445,14 @@ fn render_scm_change_row(
     };
 
     let (file_name, folder_hint) = match rel_path.rsplit_once('/') {
-        Some((dir, name)) => (name, Some(dir)),
+        Some((dir, name)) => (
+            name,
+            Some(if cfg!(windows) {
+                dir.replace('/', "\\")
+            } else {
+                dir.to_string()
+            }),
+        ),
         None => (rel_path, None),
     };
 
@@ -10279,34 +11464,34 @@ fn render_scm_change_row(
             .pointer_hover_pos()
             .is_some_and(|p| row_rect.contains(p));
     if hovered {
-        ui.painter()
-            .rect_filled(row_rect, CornerRadius::same(3), palette.hover_bg);
+        ui.painter().rect_filled(row_rect, 0.0, palette.hover_bg);
     }
 
-    // Seti File Icon on left
+    // Seti File Icon on left (indented cleanly like VS Code Source Control tree)
     paint_seti_file_icon(
         ui.painter(),
-        pos2(row_rect.min.x + 12.0, row_rect.center().y),
+        pos2(row_rect.min.x + 22.0, row_rect.center().y),
         file_name,
-        16.0,
+        15.0,
     );
 
-    // Status letter on far right
+    // Status letter on far right (M/U/A/D)
+    let badge_label = if badge == "?" { "U" } else { badge };
     ui.painter().text(
-        pos2(row_rect.max.x - 10.0, row_rect.center().y),
+        pos2(row_rect.max.x - 14.0, row_rect.center().y),
         egui::Align2::CENTER_CENTER,
-        badge,
+        badge_label,
         FontId::monospace(11.0),
         badge_color,
     );
 
-    // Hover action Codicons right next to the badge (Open File, Discard, Stage / Unstage)
-    let actions_w = if hovered { 64.0 } else { 20.0 };
+    // Hover action Codicons right next to the badge (Open File, Discard, Stage `+` / Unstage `-`)
+    let actions_w = if hovered { 72.0 } else { 26.0 };
     if hovered {
-        let mut x = row_rect.max.x - 22.0;
+        let mut x = row_rect.max.x - 26.0;
         let cy = row_rect.center().y;
 
-        // Stage (+) or Unstage (CloseX)
+        // Stage (+) or Unstage (-)
         let stage_r = Rect::from_center_size(pos2(x - 8.0, cy), vec2(18.0, 18.0));
         let stage_resp = ui.interact(
             stage_r,
@@ -10321,7 +11506,7 @@ fn render_scm_change_row(
             ui.painter(),
             Rect::from_center_size(stage_r.center(), vec2(13.0, 13.0)),
             if is_staged {
-                Codicon::CloseX
+                Codicon::Remove
             } else {
                 Codicon::Plus
             },
@@ -10387,20 +11572,22 @@ fn render_scm_change_row(
         }
     }
 
-    // Clipped filename + muted folder hint
+    // Crisp bright filename + dimmed relative folder path (exact VS Code Image 4 styling!)
     let text_clip = Rect::from_min_max(
-        pos2(row_rect.min.x + 24.0, row_rect.min.y),
+        pos2(row_rect.min.x + 34.0, row_rect.min.y),
         pos2(
-            (row_rect.max.x - actions_w).max(row_rect.min.x + 40.0),
+            (row_rect.max.x - actions_w).max(row_rect.min.x + 50.0),
             row_rect.max.y,
         ),
     );
     let clipped = ui.painter().with_clip_rect(text_clip);
-    let name_galley = clipped.layout_no_wrap(
-        file_name.to_string(),
-        FontId::proportional(12.5),
-        badge_color,
-    );
+    let name_col = if hovered {
+        Color32::WHITE
+    } else {
+        palette.editor_fg
+    };
+    let name_galley =
+        clipped.layout_no_wrap(file_name.to_string(), FontId::proportional(12.5), name_col);
     let name_w = name_galley.size().x;
     clipped.galley(
         pos2(
@@ -10408,24 +11595,65 @@ fn render_scm_change_row(
             row_rect.center().y - name_galley.size().y * 0.5,
         ),
         name_galley,
-        badge_color,
+        name_col,
     );
     if let Some(dir) = folder_hint {
-        clipped.text(
-            pos2(text_clip.min.x + name_w + 6.0, row_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            dir,
-            FontId::proportional(11.0),
-            palette.muted_fg,
-        );
+        let dir_x = text_clip.min.x + name_w + 6.0;
+        let dir_avail = (text_clip.max.x - dir_x).max(0.0);
+        if dir_avail > 14.0 {
+            let max_chars = ((dir_avail / 5.8).floor() as usize).max(4);
+            let dir_display = truncate_with_ellipsis(&dir, max_chars);
+            clipped.text(
+                pos2(dir_x, row_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                dir_display,
+                FontId::proportional(11.0),
+                palette.muted_fg,
+            );
+        }
     }
 
+    if row_resp.secondary_clicked() {
+        if let Some(p) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+            *ctx_file = Some((rel_path.to_string(), is_staged, p));
+        }
+    }
     if row_resp
         .on_hover_text(format!("{rel_path} — Click to open Diff against HEAD"))
         .clicked()
     {
         *diff_rel = Some(rel_path.to_string());
     }
+}
+
+fn paint_scm_count_pill(
+    painter: &egui::Painter,
+    hdr_rect: Rect,
+    count: usize,
+    palette: &ResolvedUiPalette,
+) {
+    let txt = count.to_string();
+    let pill_w = (txt.len() as f32 * 6.5 + 10.0).max(18.0);
+    let pill_rect = Rect::from_center_size(
+        pos2(hdr_rect.max.x - 10.0 - pill_w * 0.5, hdr_rect.center().y),
+        vec2(pill_w, 15.0),
+    );
+    painter.rect_filled(
+        pill_rect,
+        CornerRadius::same(8),
+        Color32::from_rgb(0x4D, 0x4D, 0x4D),
+    );
+    painter.text(
+        pill_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        txt,
+        FontId::proportional(10.0),
+        if palette.badge_fg == Color32::BLACK {
+            Color32::WHITE
+        } else {
+            palette.badge_fg
+        },
+    );
 }
 
 fn status_bar_pill(
@@ -10607,21 +11835,6 @@ fn manage_menu_row(
     resp
 }
 
-fn terminal_line_color(line: &str, palette: &ResolvedUiPalette) -> Color32 {
-    let lower = line.to_ascii_lowercase();
-    if line.starts_with("PS ") || line.starts_with("$ ") || line.starts_with("> ") {
-        palette.gutter_added
-    } else if lower.contains("error:") || lower.contains("failed") || lower.contains("panic") {
-        palette.error_fg
-    } else if lower.contains("warning:") || lower.contains("warn") {
-        Color32::from_rgb(0xCC, 0xA7, 0x00)
-    } else if lower.contains("test result: ok") || lower.contains("finished `") {
-        palette.link_fg
-    } else {
-        palette.editor_fg
-    }
-}
-
 /// Pure geometric hit-tester for frameless window edge resizing.
 ///
 /// Explicitly excludes the top-right Title Bar window controls (`Minimize`, `Maximize`, `Close`,
@@ -10756,41 +11969,61 @@ impl eframe::App for OxideDesktopApp {
         self.handle_global_shortcuts(ctx);
         self.sync_active_editor_from_model();
 
-        let (active_theme_snapshot, palette, matcher) = self
+        // Cached Theme, ResolvedUiPalette & TextMate ThemeScopeMatcher (`T144`):
+        // Rebuilt ONLY when the active theme ID or settings.json revision actually changes!
+        let active_theme_id = self
             .workbench
             .themes
             .read()
             .ok()
-            .and_then(|t| {
-                t.active().map(|active| {
-                    let overrides = self
-                        .settings_store
-                        .color_customizations_for_theme(&active.label);
-                    (
-                        active.clone(),
-                        ResolvedUiPalette::from_theme_with_overrides(active, &overrides),
-                        ThemeScopeMatcher::from_token_colors_json(&active.token_colors),
-                    )
+            .and_then(|t| t.active().map(|a| a.id.clone()))
+            .unwrap_or_else(|| "oxide.dark-modern".to_string());
+        let theme_cache_key = (active_theme_id, self.settings_store.revision());
+        let theme_dirty = self.cached_theme_key.as_ref() != Some(&theme_cache_key)
+            || self.cached_theme_bundle.is_none();
+        if theme_dirty {
+            let bundle = self
+                .workbench
+                .themes
+                .read()
+                .ok()
+                .and_then(|t| {
+                    t.active().map(|active| {
+                        let overrides = self
+                            .settings_store
+                            .color_customizations_for_theme(&active.label);
+                        (
+                            active.clone(),
+                            ResolvedUiPalette::from_theme_with_overrides(active, &overrides),
+                            ThemeScopeMatcher::from_token_colors_json(&active.token_colors),
+                        )
+                    })
                 })
-            })
-            .unwrap_or_else(|| {
-                let default_reg = crate::ThemeRegistry::default();
-                let active = default_reg
-                    .active()
-                    .cloned()
-                    .unwrap_or_else(|| crate::ColorTheme {
-                        id: "oxide.dark-modern".into(),
-                        label: "Dark Modern".into(),
-                        ui_theme: "vs-dark".into(),
-                        colors: Default::default(),
-                        token_colors: Vec::new(),
-                    });
-                let pal = ResolvedUiPalette::from_theme(&active);
-                let mat = ThemeScopeMatcher::from_token_colors_json(&active.token_colors);
-                (active, pal, mat)
-            });
-
-        palette.apply_to_egui(ctx);
+                .unwrap_or_else(|| {
+                    let default_reg = crate::ThemeRegistry::default();
+                    let active =
+                        default_reg
+                            .active()
+                            .cloned()
+                            .unwrap_or_else(|| crate::ColorTheme {
+                                id: "oxide.dark-modern".into(),
+                                label: "Dark Modern".into(),
+                                ui_theme: "vs-dark".into(),
+                                colors: Default::default(),
+                                token_colors: Vec::new(),
+                            });
+                    let pal = ResolvedUiPalette::from_theme(&active);
+                    let mat = ThemeScopeMatcher::from_token_colors_json(&active.token_colors);
+                    (active, pal, mat)
+                });
+            bundle.1.apply_to_egui(ctx);
+            self.cached_theme_key = Some(theme_cache_key);
+            self.cached_theme_bundle = Some(bundle);
+        }
+        let Some((active_theme_snapshot, palette, matcher)) = self.cached_theme_bundle.take()
+        else {
+            return;
+        };
 
         // Exact `microsoft/vscode` Workbench Grid order (Img 2!):
         // 1. Top 35px Title Bar (full width)
@@ -10822,6 +12055,7 @@ impl eframe::App for OxideDesktopApp {
         self.render_dock_tab_context_menu(ctx, &palette);
         self.render_extension_gear_menu(ctx, &palette);
         self.render_header_and_editor_menus(ctx, &palette);
+        self.render_scm_popups(ctx, &palette);
         self.render_view_drag_overlay(ctx, &palette);
         self.render_terminal_hover_card(ctx, &palette);
         if self
@@ -10844,6 +12078,9 @@ impl eframe::App for OxideDesktopApp {
             || self.activity_bar_ctx_menu.is_some()
             || self.dock_tab_ctx_menu.is_some()
             || self.terminal_hover_card.is_some()
+            || self.scm_commit_dropdown.is_some()
+            || self.scm_more_menu.is_some()
+            || self.scm_file_ctx_menu.is_some()
             || self.active_view_drag.as_ref().is_some_and(|d| d.active)
             || self.header_menu.is_open()
             || self.editor_ctx_menu.is_open()
@@ -10859,6 +12096,7 @@ impl eframe::App for OxideDesktopApp {
             &self.workbench,
             &self.rt_handle,
         );
+        self.cached_theme_bundle = Some((active_theme_snapshot, palette, matcher));
 
         if self.pending_crisp_repaints > 0 {
             self.pending_crisp_repaints -= 1;
@@ -10943,31 +12181,6 @@ fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn reorder_terminal_entries(
-    entries: &mut Vec<(u64, String)>,
-    dragged_id: u64,
-    target_id: u64,
-    insert_after: bool,
-) {
-    if dragged_id == target_id {
-        return;
-    }
-    let Some(from_idx) = entries.iter().position(|(id, _)| *id == dragged_id) else {
-        return;
-    };
-    let item = entries.remove(from_idx);
-    if let Some(target_idx) = entries.iter().position(|(id, _)| *id == target_id) {
-        let dest = if insert_after {
-            target_idx + 1
-        } else {
-            target_idx
-        };
-        entries.insert(dest.min(entries.len()), item);
-    } else {
-        entries.push(item);
-    }
-}
-
 fn view_id_to_activity_view(id: &str) -> ActivityView {
     match id {
         "explorer" => ActivityView::Explorer,
@@ -11040,22 +12253,6 @@ mod tests {
         // Dragging way right clamps to 92px minimum
         let narrow = clamp_terminal_list_width(148.0, 500.0, 800.0);
         assert!((narrow - 92.0).abs() < f32::EPSILON);
-
-        let mut list = vec![
-            (1, "powershell".into()),
-            (2, "powershell".into()),
-            (3, "pwsh".into()),
-        ];
-        reorder_terminal_entries(&mut list, 3, 1, false);
-        assert_eq!(
-            list.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            vec![3, 1, 2]
-        );
-        reorder_terminal_entries(&mut list, 3, 2, true);
-        assert_eq!(
-            list.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            vec![1, 2, 3]
-        );
         assert_eq!(truncate_with_ellipsis("PowerShell Extension", 6), "Pow...");
     }
 }

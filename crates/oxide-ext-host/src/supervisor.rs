@@ -14,6 +14,7 @@ use oxide_rpc::RpcRouter;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// Coordinates all loaded `.rvx` extensions across Tiers 0–5.
@@ -25,6 +26,7 @@ pub struct ExtensionHostSupervisor {
     sidecar_napi: Arc<SidecarNapiHostBackend>,
     extensions: RwLock<HashMap<String, LoadedExtension>>,
     activation_index: RwLock<HashMap<String, Vec<String>>>,
+    revision: AtomicU64,
 }
 
 impl ExtensionHostSupervisor {
@@ -39,7 +41,19 @@ impl ExtensionHostSupervisor {
             sidecar_napi,
             extensions: RwLock::new(HashMap::new()),
             activation_index: RwLock::new(HashMap::new()),
+            revision: AtomicU64::new(1),
         }
+    }
+
+    /// Monotonically increasing revision bumped on every extension register/unregister.
+    /// Lets UI caches invalidate in O(1) without locking or cloning extension manifests.
+    pub fn extensions_revision(&self) -> u64 {
+        self.revision.load(Ordering::Relaxed)
+    }
+
+    /// Lock-light count of currently mounted extensions (zero manifest cloning).
+    pub fn extension_count(&self) -> usize {
+        self.extensions.read().map(|m| m.len()).unwrap_or(0)
     }
 
     pub fn rpc_router(&self) -> &Arc<RpcRouter> {
@@ -159,6 +173,7 @@ impl ExtensionHostSupervisor {
         if let Ok(mut map) = self.extensions.write() {
             map.insert(ext_id.clone(), loaded.clone());
         }
+        self.revision.fetch_add(1, Ordering::Relaxed);
 
         if let Ok(mut idx) = self.activation_index.write() {
             for event in &converted.manifest.activation_events {
@@ -291,6 +306,7 @@ impl ExtensionHostSupervisor {
             })
             .unwrap_or(false);
         if removed {
+            self.revision.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut idx) = self.activation_index.write() {
                 for ids in idx.values_mut() {
                     ids.retain(|id| !id.eq_ignore_ascii_case(extension_id));

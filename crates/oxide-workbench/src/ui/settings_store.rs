@@ -40,9 +40,14 @@ pub struct SettingsStore {
     pub workspace_path: PathBuf,
     pub user_map: Map<String, Value>,
     pub workspace_map: Map<String, Value>,
+    revision: u64,
 }
 
 impl SettingsStore {
+    /// Monotonically incremented whenever settings are mutated or reloaded from disk.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
     /// Resolves the canonical User `settings.json` path (matching VS Code platform conventions).
     pub fn default_user_settings_path(workspace_root: &Path) -> PathBuf {
         #[cfg(target_os = "windows")]
@@ -119,6 +124,7 @@ impl SettingsStore {
             workspace_path,
             user_map,
             workspace_map,
+            revision: 1,
         }
     }
 
@@ -134,6 +140,7 @@ impl SettingsStore {
                 self.workspace_map = m;
             }
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Returns true if `path` matches either the User or Workspace `settings.json` file.
@@ -188,6 +195,7 @@ impl SettingsStore {
             SettingsScope::User => self.user_map = parsed,
             SettingsScope::Workspace => self.workspace_map = parsed,
         }
+        self.revision = self.revision.wrapping_add(1);
         self.save_scope(scope)?;
         self.sync_to_workbench(workbench);
         Ok(())
@@ -212,6 +220,7 @@ impl SettingsStore {
                 workbench.config.set(ConfigScope::Workspace, key_str, value);
             }
         }
+        self.revision = self.revision.wrapping_add(1);
         let _ = self.save_scope(scope);
     }
 
@@ -225,6 +234,7 @@ impl SettingsStore {
                 self.workspace_map.remove(key);
             }
         }
+        self.revision = self.revision.wrapping_add(1);
         let _ = self.save_scope(scope);
         self.sync_to_workbench(workbench);
     }
@@ -504,6 +514,7 @@ impl SettingsStore {
             Value::Bool(prefs.gitlens_heatmap_gutter),
         );
 
+        self.revision = self.revision.wrapping_add(1);
         let _ = self.save_scope(scope);
         self.sync_to_workbench(workbench);
     }
