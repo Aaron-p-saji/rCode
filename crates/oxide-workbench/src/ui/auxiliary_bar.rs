@@ -43,6 +43,9 @@ pub struct AuxiliaryBarState {
     pub claude_pty_id: Option<u64>,
     pub prompt_input: String,
     pub detected_cli: Option<(bool, bool)>, // (has_agy, has_claude)
+    cached_ext_rev: u64,
+    cached_panel_count: usize,
+    cached_ext_views: Vec<(String, String)>,
 }
 
 impl AuxiliaryBarState {
@@ -91,7 +94,18 @@ impl AuxiliaryBarState {
         let mut outcome = AuxiliaryBarOutcome::default();
         self.ensure_cli_probed();
         let (has_agy, has_claude) = self.detected_cli.unwrap_or((false, false));
-        let ext_views = Self::discover_extension_views(workbench);
+        let ext_rev = workbench.ext_host.extensions_revision();
+        let panel_count = workbench
+            .webviews
+            .read()
+            .map(|wv| wv.panel_count())
+            .unwrap_or(0);
+        if self.cached_ext_rev != ext_rev || self.cached_panel_count != panel_count {
+            self.cached_ext_views = Self::discover_extension_views(workbench);
+            self.cached_ext_rev = ext_rev;
+            self.cached_panel_count = panel_count;
+        }
+        let ext_views = self.cached_ext_views.clone();
 
         let rect = ui.max_rect();
         ui.painter().line_segment(

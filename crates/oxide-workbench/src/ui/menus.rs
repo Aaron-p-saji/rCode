@@ -105,6 +105,7 @@ pub struct HeaderMenuBarState {
     pub anchor_y: f32,
     pub opened_frame: u64,
     pub submenu_id: Option<&'static str>,
+    pub submenu_y: f32,
 }
 
 impl HeaderMenuBarState {
@@ -117,15 +118,18 @@ impl HeaderMenuBarState {
         self.active_menu.is_some()
     }
 
-    /// Renders the 8 compact top-level menu buttons inside the 35px Title Bar.
+    /// Renders the 8 compact top-level menu buttons inside the 35px Title Bar with instant
+    /// zero-latency hover switching when any menu dropdown is open (`T144`).
     pub fn render_buttons(&mut self, ui: &mut Ui, palette: &ResolvedUiPalette) {
         ui.spacing_mut().item_spacing = vec2(1.0, 0.0);
+        let pointer_pos = ui.ctx().pointer_hover_pos();
         for kind in TopMenuKind::ALL {
             let is_active = self.active_menu == Some(kind);
             let label = kind.label();
             let text_w = label.len() as f32 * 6.4 + 14.0;
             let (rect, resp) = ui.allocate_exact_size(vec2(text_w, 24.0), Sense::click());
-            if is_active || resp.hovered() {
+            let is_hovered = resp.hovered() || pointer_pos.is_some_and(|p| rect.contains(p));
+            if is_active || is_hovered {
                 ui.painter().rect_filled(
                     rect,
                     CornerRadius::same(4),
@@ -141,7 +145,7 @@ impl HeaderMenuBarState {
                 Align2::CENTER_CENTER,
                 label,
                 FontId::proportional(12.5),
-                if is_active || resp.hovered() {
+                if is_active || is_hovered {
                     Color32::WHITE
                 } else {
                     palette.editor_fg
@@ -157,13 +161,17 @@ impl HeaderMenuBarState {
                     self.anchor_y = rect.max.y + 4.0;
                     self.opened_frame = u64::MAX;
                     self.submenu_id = None;
+                    self.submenu_y = self.anchor_y;
                 }
-            } else if resp.hovered() && self.active_menu.is_some() && !is_active {
-                // Smooth native VS Code menubar hover-switching between top menus
+                ui.ctx().request_repaint();
+            } else if is_hovered && self.active_menu.is_some() && !is_active {
+                // Instant zero-stutter VS Code menubar hover-switching between File..Help
                 self.active_menu = Some(kind);
                 self.anchor_x = rect.min.x;
                 self.anchor_y = rect.max.y + 4.0;
                 self.submenu_id = None;
+                self.submenu_y = self.anchor_y;
+                ui.ctx().request_repaint();
             }
         }
     }
@@ -190,7 +198,10 @@ impl HeaderMenuBarState {
 
         let mut chosen: Option<MenuAction> = None;
         let mut close_now = false;
-        let mut submenu_y = y;
+        let mut hovered_submenu_parent = false;
+        if self.submenu_y < 35.0 {
+            self.submenu_y = y;
+        }
 
         let main_resp = egui::Area::new(egui::Id::new("oxide_vscode_header_menu_dropdown"))
             .order(Order::Foreground)
@@ -216,7 +227,8 @@ impl HeaderMenuBarState {
                             let rec_r = menu_row(ui, "Open Recent", "", true, palette);
                             if rec_r.hovered() || rec_r.clicked() {
                                 self.submenu_id = Some("file.recent");
-                                submenu_y = rec_r.rect.min.y;
+                                self.submenu_y = rec_r.rect.min.y;
+                                hovered_submenu_parent = true;
                             }
                             ui.separator();
                             if menu_row(ui, "Save", "Ctrl+S", false, palette).clicked() {
@@ -246,7 +258,8 @@ impl HeaderMenuBarState {
                             let pref_r = menu_row(ui, "Preferences", "", true, palette);
                             if pref_r.hovered() || pref_r.clicked() {
                                 self.submenu_id = Some("file.prefs");
-                                submenu_y = pref_r.rect.min.y;
+                                self.submenu_y = pref_r.rect.min.y;
+                                hovered_submenu_parent = true;
                             }
                             ui.separator();
                             if menu_row(ui, "Revert File", "Ctrl+K Ctrl+R", false, palette)
@@ -429,12 +442,14 @@ impl HeaderMenuBarState {
                             let app_r = menu_row(ui, "Appearance", "", true, palette);
                             if app_r.hovered() || app_r.clicked() {
                                 self.submenu_id = Some("view.appearance");
-                                submenu_y = app_r.rect.min.y;
+                                self.submenu_y = app_r.rect.min.y;
+                                hovered_submenu_parent = true;
                             }
                             let lay_r = menu_row(ui, "Editor Layout", "", true, palette);
                             if lay_r.hovered() || lay_r.clicked() {
                                 self.submenu_id = Some("view.layout");
-                                submenu_y = lay_r.rect.min.y;
+                                self.submenu_y = lay_r.rect.min.y;
+                                hovered_submenu_parent = true;
                             }
                             ui.separator();
                             if menu_row(ui, "Explorer", "Ctrl+Shift+E", false, palette).clicked() {
@@ -542,7 +557,8 @@ impl HeaderMenuBarState {
                             let sw_r = menu_row(ui, "Switch Editor", "", true, palette);
                             if sw_r.hovered() || sw_r.clicked() {
                                 self.submenu_id = Some("go.switch");
-                                submenu_y = sw_r.rect.min.y;
+                                self.submenu_y = sw_r.rect.min.y;
+                                hovered_submenu_parent = true;
                             }
                             ui.separator();
                             if menu_row(ui, "Go to File...", "Ctrl+P", false, palette).clicked() {
@@ -733,6 +749,16 @@ impl HeaderMenuBarState {
         let main_rect = main_resp.response.rect;
         let mut sub_rect: Option<Rect> = None;
 
+        // If pointer moved onto a non-submenu item inside main_rect, dismiss stale submenu cleanly
+        if self.submenu_id.is_some() && !hovered_submenu_parent {
+            let over_main_only = ctx.pointer_hover_pos().is_some_and(|p| {
+                main_rect.contains(p) && (p.y < self.submenu_y - 4.0 || p.y > self.submenu_y + 30.0)
+            });
+            if over_main_only {
+                self.submenu_id = None;
+            }
+        }
+
         if let Some(sm) = self.submenu_id {
             let sub_w = 248.0_f32;
             let sub_x = if main_rect.max.x + sub_w + 8.0 < screen.max.x {
@@ -740,9 +766,10 @@ impl HeaderMenuBarState {
             } else {
                 (main_rect.min.x - sub_w - 2.0).max(6.0)
             };
+            let sub_y = self.submenu_y.clamp(35.0, (screen.max.y - 260.0).max(35.0));
             let sr = egui::Area::new(egui::Id::new("oxide_vscode_header_menu_submenu"))
                 .order(Order::Foreground)
-                .fixed_pos(pos2(sub_x, submenu_y.max(35.0)))
+                .fixed_pos(pos2(sub_x, sub_y))
                 .show(ctx, |ui| {
                     dark_menu_frame(palette).show(ui, |ui| {
                         ui.set_min_width(sub_w);
@@ -1043,6 +1070,8 @@ pub struct EditorContextMenuState {
     pub anchor: Option<Pos2>,
     pub opened_frame: u64,
     pub submenu: Option<String>,
+    cached_ext_rev: u64,
+    cached_ext_entries: Vec<ExtensionEditorContextEntry>,
 }
 
 impl EditorContextMenuState {
@@ -1061,8 +1090,8 @@ impl EditorContextMenuState {
         self.anchor.is_some()
     }
 
-    /// Renders the authentic VS Code Text Editor right-click context menu + dynamic
-    /// extension `menus["editor/context"]` items (e.g., Antigravity).
+    /// Renders the authentic VS Code Text Editor right-click context menu + cached dynamic
+    /// extension `menus["editor/context"]` items (zero per-frame disk I/O).
     pub fn render(
         &mut self,
         ctx: &egui::Context,
@@ -1076,8 +1105,12 @@ impl EditorContextMenuState {
             self.opened_frame = frame_nr;
         }
 
-        let ext_entries: Vec<ExtensionEditorContextEntry> =
-            discover_extension_editor_context_menus(workbench);
+        let ext_rev = workbench.ext_host.extensions_revision();
+        if self.cached_ext_rev != ext_rev {
+            self.cached_ext_entries = discover_extension_editor_context_menus(workbench);
+            self.cached_ext_rev = ext_rev;
+        }
+        let ext_entries = self.cached_ext_entries.clone();
 
         let screen = ctx.screen_rect();
         let menu_w = 258.0_f32;

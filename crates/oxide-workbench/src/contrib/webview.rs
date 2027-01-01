@@ -324,6 +324,10 @@ impl WebviewPanelStore {
         self.panels.get(handle)
     }
 
+    pub fn panel_count(&self) -> usize {
+        self.panels.len()
+    }
+
     pub fn list_panels(&self) -> Vec<WebviewPanelRecord> {
         let mut out: Vec<_> = self.panels.values().cloned().collect();
         out.sort_by(|a, b| a.handle.cmp(&b.handle));
