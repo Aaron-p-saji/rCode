@@ -12132,8 +12132,37 @@ pub fn launch_desktop_app(
     if let Some(icon) = load_rcode_window_icon() {
         viewport = viewport.with_icon(icon);
     }
+    let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
+    #[cfg(target_os = "windows")]
+    {
+        // Prefer Native DirectX 12 DXGI Flip-Model SwapChain on Windows 10/11 (zero legacy WGL
+        // redirection bitmap, synchronous IDXGISwapChain3::ResizeBuffers on every WM_SIZE, and
+        // 1:1 physical-pixel crispness during focus, drag, maximize & Aero Snap transitions).
+        wgpu_setup.instance_descriptor.backends =
+            wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12 | wgpu::Backends::VULKAN);
+    }
+    wgpu_setup.power_preference =
+        wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
+
+    let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+        present_mode: wgpu::PresentMode::AutoVsync,
+        desired_maximum_frame_latency: Some(1),
+        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
+        on_surface_error: Arc::new(|err| match err {
+            wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost => {
+                eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface
+            }
+            other => {
+                tracing::debug!("Dropped wgpu frame due to surface error: {other}");
+                eframe::egui_wgpu::SurfaceErrorAction::SkipFrame
+            }
+        }),
+    };
+
     let options = eframe::NativeOptions {
         viewport,
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options,
         centered: true,
         dithering: false,
         multisampling: 0,
