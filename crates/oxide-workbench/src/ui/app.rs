@@ -100,6 +100,30 @@ enum ManageSubmenu {
     LayoutDensity,
 }
 
+/// Two-stage VS Code / Windows 11 Aero Drag-to-Restore state (`T146`).
+///
+/// Calling `ViewportCommand::StartDrag` while maximized triggers `winit`'s
+/// `PostMessageW(WM_NCLBUTTONDOWN, HTCAPTION, &points)` while `WS_MAXIMIZE` is still active,
+/// leaving a frameless `WM_NCCALCSIZE` window stuck at full width with 16px clipped off the top,
+/// left, and right edges. Instead, we cleanly unmaximize + size + position under the cursor first,
+/// wait for Windows + the DX12 SwapChain to settle at the restored size, and only then hand off
+/// to floating OS drag if the primary mouse button is still held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestoreDragPhase {
+    /// Sent `Maximized(false)`; waiting for `ShowWindow(SW_RESTORE)` to finish before moving/sizing.
+    WaitingForUnmaximize,
+    /// Sent `InnerSize` + `OuterPosition` after unmaximize; waiting for DX12 SwapChain to settle.
+    WaitingForSettledBounds,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingRestoreDrag {
+    restored_size: Vec2,
+    target_pos: egui::Pos2,
+    phase: RestoreDragPhase,
+    frames_waited: u8,
+}
+
 /// Hardware-accelerated VS Code Dark Modern desktop application wrapping [`OxideWorkbench`].
 pub struct OxideDesktopApp {
     workbench: Arc<OxideWorkbench>,
@@ -180,6 +204,10 @@ pub struct OxideDesktopApp {
     last_maximized_state: bool,
     pending_crisp_repaints: u8,
     pending_focus_drag: bool,
+    last_restored_size: Vec2,
+    pending_restore_drag: Option<PendingRestoreDrag>,
+    maximized_drag_anchor: Option<egui::Pos2>,
+    frame_desync_cooldown: u8,
     active_encoding: String,
     notifications_center: NotificationCenterState,
     language_overrides: std::collections::HashMap<Uri, String>,
@@ -359,6 +387,10 @@ impl OxideDesktopApp {
             last_maximized_state: false,
             pending_crisp_repaints: 3,
             pending_focus_drag: false,
+            last_restored_size: vec2(1480.0, 900.0),
+            pending_restore_drag: None,
+            maximized_drag_anchor: None,
+            frame_desync_cooldown: 0,
             active_encoding: initial_encoding,
             notifications_center: NotificationCenterState::default(),
             language_overrides: std::collections::HashMap::new(),
@@ -3114,24 +3146,74 @@ impl OxideDesktopApp {
                         "oxide_tb_drag_mid",
                     )]
                 };
+                let mut any_strip_primary_down = false;
                 for (strip, id_str) in drag_strips {
                     if strip.width() > 4.0 {
                         let resp =
                             ui.interact(strip, egui::Id::new(id_str), Sense::click_and_drag());
                         if resp.double_clicked_by(egui::PointerButton::Primary) {
+                            self.maximized_drag_anchor = None;
+                            self.pending_restore_drag = None;
                             let next =
                                 !ctx.input(|i| i.viewport().maximized.unwrap_or(self.is_maximized));
                             self.is_maximized = next;
                             ctx.send_viewport_cmd(ViewportCommand::Maximized(next));
                             self.pending_crisp_repaints = 4;
                             ctx.request_repaint();
-                        } else if resp.drag_started_by(egui::PointerButton::Primary) {
-                            // NEVER send `ViewportCommand::Maximized(false)` before `StartDrag`:
-                            // doing so runs `ShowWindow(SW_RESTORE)` right before Windows enters
-                            // the modal `WM_ENTERSIZEMOVE` drag loop, leaving the OpenGL surface
-                            // at the old maximized dimensions (chopping the top half of the title
-                            // bar and causing DWM bilinear blur). Windows' native `HTCAPTION`
-                            // drag smoothly unmaximizes under the cursor and resizes synchronously!
+                        } else if self.is_maximized {
+                            // Two-stage Aero Drag-to-Restore (`T146`):
+                            // NEVER send `ViewportCommand::StartDrag` while maximized! Wait for a
+                            // deliberate >=5px drag movement so clicks & double-clicks stay clean,
+                            // then unmaximize + size + center under the cursor BEFORE handing off
+                            // to floating OS drag on a subsequent frame once DX12 has resized.
+                            if resp.is_pointer_button_down_on()
+                                && ctx.input(|i| i.pointer.primary_down())
+                            {
+                                any_strip_primary_down = true;
+                                if let Some(ptr) = ctx.input(|i| i.pointer.interact_pos()) {
+                                    let anchor = *self.maximized_drag_anchor.get_or_insert(ptr);
+                                    if (ptr - anchor).length() >= 5.0 {
+                                        self.maximized_drag_anchor = None;
+                                        let monitor = ctx.input(|i| i.viewport().monitor_size);
+                                        let restored = clamp_restored_window_size(
+                                            self.last_restored_size,
+                                            monitor,
+                                        );
+                                        let grab_ratio_x = ((ptr.x - full_rect.min.x)
+                                            / full_rect.width().max(1.0))
+                                        .clamp(0.12, 0.88);
+                                        let grab_offset_y =
+                                            (ptr.y - full_rect.min.y).clamp(10.0, 26.0);
+                                        let inner_min = ctx
+                                            .input(|i| i.viewport().inner_rect)
+                                            .map(|r| r.min)
+                                            .unwrap_or(egui::Pos2::ZERO);
+                                        let cursor_screen = inner_min + ptr.to_vec2();
+                                        let target_pos = compute_restore_drag_outer_pos(
+                                            cursor_screen,
+                                            grab_ratio_x,
+                                            grab_offset_y,
+                                            restored,
+                                            monitor,
+                                        );
+                                        self.is_maximized = false;
+                                        // Phase 1: send ONLY `Maximized(false)` so `ShowWindow(SW_RESTORE)`
+                                        // finishes cleanly before `SetWindowPos` moves/resizes it.
+                                        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+                                        self.pending_restore_drag = Some(PendingRestoreDrag {
+                                            restored_size: restored,
+                                            target_pos,
+                                            phase: RestoreDragPhase::WaitingForUnmaximize,
+                                            frames_waited: 0,
+                                        });
+                                        self.pending_crisp_repaints = 6;
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            }
+                        } else if self.pending_restore_drag.is_none()
+                            && resp.drag_started_by(egui::PointerButton::Primary)
+                        {
                             let has_focus = ctx.input(|i| i.viewport().focused.unwrap_or(true));
                             if has_focus {
                                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
@@ -3142,7 +3224,8 @@ impl OxideDesktopApp {
                             }
                             self.pending_crisp_repaints = 4;
                             ctx.request_repaint();
-                        } else if self.pending_focus_drag
+                        } else if self.pending_restore_drag.is_none()
+                            && self.pending_focus_drag
                             && resp.dragged_by(egui::PointerButton::Primary)
                             && ctx.input(|i| i.viewport().focused.unwrap_or(false))
                         {
@@ -3155,6 +3238,9 @@ impl OxideDesktopApp {
                 }
                 if !ctx.input(|i| i.pointer.primary_down()) {
                     self.pending_focus_drag = false;
+                    self.maximized_drag_anchor = None;
+                } else if !any_strip_primary_down {
+                    self.maximized_drag_anchor = None;
                 }
 
                 // --- ZONE 1 (LEFT): Oxide Logo + 8 VS Code Menus ---
@@ -11945,7 +12031,104 @@ impl eframe::App for OxideDesktopApp {
         // Keep `is_maximized` strictly synchronized with the OS window manager state
         // (covers Windows Snap, taskbar restore, double-click, and Maximize/Restore clicks).
         if let Some(os_max) = ctx.input(|i| i.viewport().maximized) {
-            self.is_maximized = os_max;
+            if self.pending_restore_drag.is_none() || !os_max {
+                self.is_maximized = os_max;
+            }
+        }
+
+        // Persist the user's genuine floating (unmaximized) window size so Aero Drag-to-Restore
+        // always restores cleanly into a real floating window instead of staying stuck at 1920px.
+        let monitor_size = ctx.input(|i| i.viewport().monitor_size);
+        if !self.is_maximized
+            && self.pending_restore_drag.is_none()
+            && sr.width() >= 600.0
+            && sr.height() >= 360.0
+        {
+            let genuinely_floating =
+                monitor_size.is_none_or(|m| sr.width() < m.x - 24.0 || sr.height() < m.y - 72.0);
+            if genuinely_floating {
+                self.last_restored_size = sr.size();
+            }
+        }
+
+        // Advance two-stage maximized Drag-to-Restore (`T146`):
+        // 1) `WaitingForUnmaximize`: wait for `ShowWindow(SW_RESTORE)` (`maximized == Some(false)`)
+        //    then send `InnerSize(restored_size)` + `OuterPosition(target_pos)` without racing.
+        // 2) `WaitingForSettledBounds`: wait for DX12 SwapChain to resize to `restored_size`,
+        //    then hand off to floating `ViewportCommand::StartDrag` if primary button is still down.
+        if let Some(mut restore_drag) = self.pending_restore_drag {
+            let primary_down = ctx.input(|i| i.pointer.primary_down());
+            let os_unmaximized = ctx.input(|i| i.viewport().maximized == Some(false));
+            restore_drag.frames_waited = restore_drag.frames_waited.saturating_add(1);
+
+            match restore_drag.phase {
+                RestoreDragPhase::WaitingForUnmaximize => {
+                    if os_unmaximized || restore_drag.frames_waited >= 4 {
+                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(
+                            restore_drag.restored_size,
+                        ));
+                        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(
+                            restore_drag.target_pos,
+                        ));
+                        if primary_down {
+                            restore_drag.phase = RestoreDragPhase::WaitingForSettledBounds;
+                            restore_drag.frames_waited = 0;
+                            self.pending_restore_drag = Some(restore_drag);
+                        } else {
+                            self.pending_restore_drag = None;
+                        }
+                        self.pending_crisp_repaints = self.pending_crisp_repaints.max(4);
+                        ctx.request_repaint();
+                    } else {
+                        self.pending_restore_drag = Some(restore_drag);
+                        ctx.request_repaint();
+                    }
+                }
+                RestoreDragPhase::WaitingForSettledBounds => {
+                    let size_settled = (sr.width() - restore_drag.restored_size.x).abs() <= 16.0
+                        && (sr.height() - restore_drag.restored_size.y).abs() <= 16.0;
+                    if !primary_down {
+                        self.pending_restore_drag = None;
+                        self.pending_crisp_repaints = self.pending_crisp_repaints.max(4);
+                    } else if (size_settled && restore_drag.frames_waited >= 1)
+                        || restore_drag.frames_waited >= 5
+                    {
+                        self.pending_restore_drag = None;
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                        self.pending_crisp_repaints = self.pending_crisp_repaints.max(4);
+                        ctx.request_repaint();
+                    } else {
+                        self.pending_restore_drag = Some(restore_drag);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
+
+        // Belt-and-suspenders frameless non-client frame desync guard (`T146`):
+        // When unmaximized, `with_decorations(false)` MUST have `outer_rect == inner_rect`
+        // (zero non-client overhang). If Windows ever leaves a stale 8px/16px non-client inset
+        // after an OS restore/snap, trigger a single clean `InnerSize` resync.
+        if self.frame_desync_cooldown > 0 {
+            self.frame_desync_cooldown -= 1;
+        } else if !self.is_maximized
+            && self.pending_restore_drag.is_none()
+            && !ctx.input(|i| i.pointer.primary_down())
+        {
+            let (inner_rect, outer_rect) =
+                ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
+            if let Some(fix_size) =
+                detect_frameless_frame_desync(self.is_maximized, inner_rect, outer_rect)
+            {
+                tracing::debug!(
+                    ?inner_rect,
+                    ?outer_rect,
+                    "Detected frameless non-client frame desync while unmaximized; resyncing inner size"
+                );
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(fix_size));
+                self.pending_crisp_repaints = self.pending_crisp_repaints.max(4);
+                self.frame_desync_cooldown = 15;
+            }
         }
 
         // Detect any viewport size, focus, maximize, or DPI scale-factor transition and force
@@ -11965,7 +12148,9 @@ impl eframe::App for OxideDesktopApp {
             self.pending_crisp_repaints = self.pending_crisp_repaints.max(3);
         }
 
-        handle_frameless_window_resize(ctx, self.is_maximized);
+        if self.pending_restore_drag.is_none() {
+            handle_frameless_window_resize(ctx, self.is_maximized);
+        }
         self.handle_global_shortcuts(ctx);
         self.sync_active_editor_from_model();
 
@@ -12132,8 +12317,37 @@ pub fn launch_desktop_app(
     if let Some(icon) = load_rcode_window_icon() {
         viewport = viewport.with_icon(icon);
     }
+    let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
+    #[cfg(target_os = "windows")]
+    {
+        // Prefer Native DirectX 12 DXGI Flip-Model SwapChain on Windows 10/11 (zero legacy WGL
+        // redirection bitmap, synchronous IDXGISwapChain3::ResizeBuffers on every WM_SIZE, and
+        // 1:1 physical-pixel crispness during focus, drag, maximize & Aero Snap transitions).
+        wgpu_setup.instance_descriptor.backends =
+            wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12 | wgpu::Backends::VULKAN);
+    }
+    wgpu_setup.power_preference =
+        wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
+
+    let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+        present_mode: wgpu::PresentMode::AutoVsync,
+        desired_maximum_frame_latency: Some(1),
+        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
+        on_surface_error: Arc::new(|err| match err {
+            wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost => {
+                eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface
+            }
+            other => {
+                tracing::debug!("Dropped wgpu frame due to surface error: {other}");
+                eframe::egui_wgpu::SurfaceErrorAction::SkipFrame
+            }
+        }),
+    };
+
     let options = eframe::NativeOptions {
         viewport,
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options,
         centered: true,
         dithering: false,
         multisampling: 0,
@@ -12156,6 +12370,68 @@ pub fn launch_desktop_app(
         }),
     )
     .map_err(|e| e.to_string())
+}
+
+fn clamp_restored_window_size(saved: Vec2, monitor_size: Option<Vec2>) -> Vec2 {
+    let (max_w, max_h) = match monitor_size {
+        Some(m) => ((m.x - 100.0).max(720.0), (m.y - 96.0).max(480.0)),
+        None => (1600.0, 960.0),
+    };
+    let w = if saved.x.is_finite() && saved.x >= 600.0 {
+        saved.x
+    } else {
+        1480.0
+    };
+    let h = if saved.y.is_finite() && saved.y >= 360.0 {
+        saved.y
+    } else {
+        900.0
+    };
+    vec2(w.clamp(640.0, max_w).round(), h.clamp(420.0, max_h).round())
+}
+
+fn compute_restore_drag_outer_pos(
+    cursor_screen: egui::Pos2,
+    grab_ratio_x: f32,
+    grab_offset_y: f32,
+    restored_size: Vec2,
+    monitor_size: Option<Vec2>,
+) -> egui::Pos2 {
+    let ratio = grab_ratio_x.clamp(0.12, 0.88);
+    let y_off = grab_offset_y.clamp(10.0, 26.0);
+    let mut x = (cursor_screen.x - restored_size.x * ratio).round();
+    let y = (cursor_screen.y - y_off).max(0.0).round();
+    if let Some(m) = monitor_size {
+        let min_x = -(restored_size.x - 240.0).max(0.0);
+        let max_x = (m.x - 240.0).max(0.0);
+        x = x.clamp(min_x, max_x);
+    }
+    pos2(x, y)
+}
+
+/// Detects when an unmaximized frameless window retains a stale non-client frame overhang
+/// (`outer_rect` != `inner_rect`, e.g. 8px/16px Win32 `WS_THICKFRAME` bleed after OS drag-restore).
+fn detect_frameless_frame_desync(
+    is_maximized: bool,
+    inner_rect: Option<Rect>,
+    outer_rect: Option<Rect>,
+) -> Option<Vec2> {
+    if is_maximized {
+        return None;
+    }
+    let (inner, outer) = (inner_rect?, outer_rect?);
+    if inner.width() < 200.0 || inner.height() < 120.0 {
+        return None;
+    }
+    let dw = (outer.width() - inner.width()).abs();
+    let dh = (outer.height() - inner.height()).abs();
+    let dx = (outer.min.x - inner.min.x).abs();
+    let dy = (outer.min.y - inner.min.y).abs();
+    if dw > 2.5 || dh > 2.5 || dx > 2.5 || dy > 2.5 {
+        Some(vec2(inner.width().round(), inner.height().round()))
+    } else {
+        None
+    }
 }
 
 fn clamp_bottom_panel_height(current: f32, drag_delta_y: f32, screen_height: f32) -> f32 {
@@ -12254,5 +12530,47 @@ mod tests {
         let narrow = clamp_terminal_list_width(148.0, 500.0, 800.0);
         assert!((narrow - 92.0).abs() < f32::EPSILON);
         assert_eq!(truncate_with_ellipsis("PowerShell Extension", 6), "Pow...");
+    }
+
+    #[test]
+    fn restored_window_size_and_drag_anchor_keep_floating_bounds_under_cursor() {
+        let mon = Some(vec2(1920.0, 1080.0));
+        // Even if a glitched full-screen size was passed in, restored size clamps cleanly below monitor work area
+        let clamped = clamp_restored_window_size(vec2(1920.0, 1032.0), mon);
+        assert_eq!(clamped, vec2(1820.0, 984.0));
+        // Normal default floating size is preserved identically
+        let normal = clamp_restored_window_size(vec2(1480.0, 900.0), mon);
+        assert_eq!(normal, vec2(1480.0, 900.0));
+
+        // Grabbing the center (ratio=0.5) at screen (960, 16) positions the 1480px title bar right under cursor
+        let pos = compute_restore_drag_outer_pos(pos2(960.0, 16.0), 0.5, 16.0, normal, mon);
+        assert_eq!(pos, pos2(220.0, 0.0));
+        // Dragging down to y=65 keeps title bar cleanly at y=49 with cursor 16px inside title bar
+        let pos_down = compute_restore_drag_outer_pos(pos2(960.0, 65.0), 0.5, 16.0, normal, mon);
+        assert_eq!(pos_down, pos2(220.0, 49.0));
+    }
+
+    #[test]
+    fn frameless_frame_desync_guard_catches_unmaximized_nonclient_overhang_only() {
+        let inner = Some(Rect::from_min_size(pos2(0.0, 65.0), vec2(1480.0, 900.0)));
+        // Clean unmaximized frameless window: outer == inner -> no desync
+        assert_eq!(detect_frameless_frame_desync(false, inner, inner), None);
+        // 1px DWM drop-shadow margin tolerance -> no false positive
+        let shadow_outer = Some(Rect::from_min_size(pos2(0.0, 64.0), vec2(1480.0, 902.0)));
+        assert_eq!(
+            detect_frameless_frame_desync(false, inner, shadow_outer),
+            None
+        );
+        // Stale 8px/16px Win32 non-client overhang when unmaximized -> detected!
+        let stale_outer = Some(Rect::from_min_size(pos2(-8.0, 57.0), vec2(1496.0, 916.0)));
+        assert_eq!(
+            detect_frameless_frame_desync(false, inner, stale_outer),
+            Some(vec2(1480.0, 900.0))
+        );
+        // Maximized window legitimately has 8px DWM overhang outside rcWork -> ignored!
+        assert_eq!(
+            detect_frameless_frame_desync(true, inner, stale_outer),
+            None
+        );
     }
 }

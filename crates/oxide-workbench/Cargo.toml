@@ -10,7 +10,7 @@ description = "Framework-agnostic Workbench shell state and extension integratio
 
 [features]
 default = []
-desktop-ui = ["dep:eframe", "dep:egui", "dep:image", "dep:resvg", "dep:wry"]
+desktop-ui = ["dep:eframe", "dep:egui", "dep:image", "dep:resvg", "dep:wgpu", "dep:wry"]
 
 [dependencies]
 eframe = { workspace = true, optional = true }
@@ -36,6 +36,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 vt100.workspace = true
+wgpu = { workspace = true, optional = true }
 wry = { workspace = true, optional = true }
 
 [dev-dependencies]
