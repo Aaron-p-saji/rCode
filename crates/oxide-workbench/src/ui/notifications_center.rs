@@ -26,12 +26,15 @@ impl NotificationCenterState {
     }
 
     /// Renders either the interactive Notification Center Drawer (when open) or floating toasts
-    /// (when closed and Do Not Disturb is off).
+    /// (when closed and Do Not Disturb is off), automatically offsetting away from open right-side
+    /// sidebars and native OS WebView2 regions so toasts are never clipped or hidden behind HWNDs.
     pub fn render(
         &mut self,
         ctx: &egui::Context,
         workbench: &OxideWorkbench,
         palette: &ResolvedUiPalette,
+        right_inset: f32,
+        bottom_inset: f32,
     ) {
         let active = workbench
             .notifications
@@ -200,21 +203,43 @@ impl NotificationCenterState {
                 }
             }
         } else if !self.do_not_disturb && !active.is_empty() {
+            let sr = ctx.screen_rect();
+            let safe_right = right_inset.clamp(0.0, (sr.width() - 280.0).max(0.0));
+            let safe_bottom = bottom_inset.clamp(0.0, (sr.height() - 140.0).max(0.0));
+            let max_toast_w = (sr.width() - safe_right - 48.0).clamp(220.0, 440.0);
             egui::Area::new(egui::Id::new("oxide_notifications"))
                 .order(Order::Foreground)
-                .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-12.0, -30.0))
+                .anchor(
+                    egui::Align2::RIGHT_BOTTOM,
+                    Vec2::new(-(12.0 + safe_right), -(30.0 + safe_bottom)),
+                )
                 .show(ctx, |ui| {
+                    ui.set_max_width(max_toast_w);
                     for notif in active.iter().rev().take(3) {
                         let (icon, color) = severity_icon_and_color(notif.severity, palette);
                         egui::Frame::new()
                             .fill(palette.widget_bg)
                             .stroke(Stroke::new(1.0_f32, color))
                             .corner_radius(CornerRadius::same(4))
+                            .shadow(egui::Shadow {
+                                offset: [0, 3],
+                                blur: 10,
+                                spread: 0,
+                                color: Color32::from_black_alpha(120),
+                            })
                             .inner_margin(Margin::symmetric(10, 8))
                             .show(ui, |ui| {
+                                ui.set_max_width((max_toast_w - 20.0).max(180.0));
                                 ui.horizontal(|ui| {
                                     inline_icon(ui, icon, 13.0, color);
-                                    ui.label(RichText::new(&notif.message).size(12.0));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&notif.message)
+                                                .size(12.0)
+                                                .color(palette.editor_fg),
+                                        )
+                                        .wrap(),
+                                    );
                                     if icon_button(
                                         ui,
                                         Codicon::CloseX,
@@ -262,6 +287,29 @@ fn severity_icon_and_color(
         ),
         NotificationSeverity::Error => (Codicon::ErrorCircle, palette.error_fg),
     }
+}
+
+/// Computes `(right_inset, bottom_inset)` so floating toasts never overlap an open right-side
+/// sidebar or an embedded native OS WebView2 child window (whether docked right or in the panel).
+pub fn compute_toast_safe_insets(
+    screen: egui::Rect,
+    right_sidebar_width: f32,
+    active_webview_rect: Option<egui::Rect>,
+) -> (f32, f32) {
+    let mut right_inset = right_sidebar_width.max(0.0);
+    let mut bottom_inset = 0.0_f32;
+    if let Some(wv) = active_webview_rect {
+        let on_right_edge = wv.max.x >= screen.max.x - 64.0 && wv.min.x > screen.center().x * 0.6;
+        if on_right_edge {
+            let needed = (screen.max.x - wv.min.x).max(0.0);
+            right_inset = right_inset.max(needed);
+        } else if wv.max.y >= screen.max.y - 60.0 && wv.min.y > screen.center().y * 0.5 {
+            // Live WebView docked in Bottom Panel -> lift toasts cleanly above it!
+            let needed = (screen.max.y - wv.min.y - 22.0).max(0.0);
+            bottom_inset = bottom_inset.max(needed);
+        }
+    }
+    (right_inset, bottom_inset)
 }
 
 /// Detects whether a text buffer primarily uses `CRLF` or `LF` line endings.
@@ -324,5 +372,23 @@ mod tests {
         assert!(nc.drawer_open);
         nc.toggle_drawer();
         assert!(!nc.drawer_open);
+    }
+
+    #[test]
+    fn toast_insets_clear_right_sidebar_and_bottom_webview() {
+        let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1920.0, 1080.0));
+        // Secondary Side Bar open with Antigravity WebView2 on the right (x=1580..1920)
+        let right_wv =
+            egui::Rect::from_min_max(egui::pos2(1580.0, 70.0), egui::pos2(1920.0, 1058.0));
+        let (r, b) = compute_toast_safe_insets(screen, 340.0, Some(right_wv));
+        assert!((r - 340.0).abs() < 0.5);
+        assert!((b - 0.0).abs() < 0.5);
+
+        // WebView2 docked inside the Bottom Panel (y=780..1058)
+        let bottom_wv =
+            egui::Rect::from_min_max(egui::pos2(300.0, 780.0), egui::pos2(1500.0, 1058.0));
+        let (r2, b2) = compute_toast_safe_insets(screen, 0.0, Some(bottom_wv));
+        assert!((r2 - 0.0).abs() < 0.5);
+        assert!(b2 >= 270.0);
     }
 }
