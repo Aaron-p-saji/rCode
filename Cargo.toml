@@ -36,7 +36,7 @@ axum = "0.7"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
-eframe = "0.31"
+eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
 egui = "0.31"
 grep-regex = "0.1"
 grep-searcher = "0.1"
@@ -61,6 +61,7 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 vt100 = "0.15"
+wgpu = { version = "24", default-features = false, features = ["dx12", "wgsl"] }
 wry = { version = "0.56", default-features = false, features = ["os-webview"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
