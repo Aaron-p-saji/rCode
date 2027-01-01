@@ -234,6 +234,12 @@ pub struct OxideDesktopApp {
     activity_bar_ctx_target_id: Option<String>,
     active_aux_container: Option<String>,
     dock_tab_ctx_menu: Option<(String, ViewContainerLocation, egui::Pos2, u64)>,
+
+    // Zero-lag UI caches (`T144`: eliminates per-frame disk I/O & TextMate theme recompilation)
+    cached_ext_containers_rev: u64,
+    cached_ext_containers: Vec<crate::ui::extension_sidebar::ExtensionActivityContainer>,
+    cached_theme_key: Option<(String, u64)>,
+    cached_theme_bundle: Option<(crate::ColorTheme, ResolvedUiPalette, ThemeScopeMatcher)>,
 }
 
 impl OxideDesktopApp {
@@ -263,7 +269,7 @@ impl OxideDesktopApp {
         settings_store.sync_to_workbench(&workbench);
         let keybindings_store = KeybindingsStore::load();
         keybindings_store.sync_to_workbench(&workbench);
-        let initial_ext_count = workbench.ext_host.list_extensions().len();
+        let initial_ext_count = workbench.ext_host.extension_count();
         let mut initial_prefs = EditorPreferences::default();
         settings_store.hydrate_preferences(&mut initial_prefs);
         if let Some(saved_theme) = settings_store.configured_color_theme() {
@@ -389,6 +395,10 @@ impl OxideDesktopApp {
             activity_bar_ctx_target_id: None,
             active_aux_container: None,
             dock_tab_ctx_menu: None,
+            cached_ext_containers_rev: 0,
+            cached_ext_containers: Vec::new(),
+            cached_theme_key: None,
+            cached_theme_bundle: None,
         };
         app.refresh_git_status();
         app.sync_active_editor_from_model();
@@ -2881,7 +2891,7 @@ impl OxideDesktopApp {
     /// mounted `.rvx` extension's `contributes.keybindings`!
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         // Auto-sync extension keybindings whenever an extension is installed or uninstalled live
-        let cur_ext_count = self.workbench.ext_host.list_extensions().len();
+        let cur_ext_count = self.workbench.ext_host.extension_count();
         if cur_ext_count != self.last_ext_count_for_kb {
             self.last_ext_count_for_kb = cur_ext_count;
             self.keybindings_store.sync_to_workbench(&self.workbench);
@@ -3444,8 +3454,8 @@ impl OxideDesktopApp {
             .map(|g| g.changes.len())
             .unwrap_or(0);
         let bp_count = self.workbench.debug.list_breakpoints().len();
-        let ext_count = self.workbench.ext_host.list_extensions().len();
-        let ext_containers = discover_extension_activity_containers(&self.workbench);
+        let ext_count = self.workbench.ext_host.extension_count();
+        let ext_containers = self.ext_containers_cached();
         let all_ids = self.all_view_container_ids_with(&ext_containers);
         let sidebar_ids = self
             .view_layout
@@ -3738,7 +3748,7 @@ impl OxideDesktopApp {
             self.activity_bar_ctx_menu = Some((anchor, frame_nr));
         }
 
-        let ext_containers = discover_extension_activity_containers(&self.workbench);
+        let ext_containers = self.ext_containers_cached();
         let screen = ctx.screen_rect();
         let menu_w = 248.0_f32;
         let est_h = (280.0 + (ext_containers.len() as f32) * 24.0).min(screen.height() - 40.0);
@@ -4067,10 +4077,23 @@ impl OxideDesktopApp {
             .unwrap_or_else(|| id.to_string())
     }
 
+    /// Returns extension-contributed Activity Bar containers from O(1) revision cache
+    /// (zero per-frame disk I/O or JSON parsing!).
+    fn ext_containers_cached(
+        &mut self,
+    ) -> Vec<crate::ui::extension_sidebar::ExtensionActivityContainer> {
+        let rev = self.workbench.ext_host.extensions_revision();
+        if self.cached_ext_containers_rev != rev {
+            self.cached_ext_containers = discover_extension_activity_containers(&self.workbench);
+            self.cached_ext_containers_rev = rev;
+        }
+        self.cached_ext_containers.clone()
+    }
+
     /// Moves any built-in or `.rvx` extension container to `dest` (`Primary Side Bar`,
     /// `Secondary Side Bar`, or `Bottom Panel`), persists `views.json`, and focuses it cleanly.
     fn move_container_to_location(&mut self, id: &str, dest: ViewContainerLocation) {
-        let ext_containers = discover_extension_activity_containers(&self.workbench);
+        let ext_containers = self.ext_containers_cached();
         let all_ids = self.all_view_container_ids_with(&ext_containers);
         let title = self.container_title_with(id, &ext_containers);
 
@@ -4220,7 +4243,7 @@ impl OxideDesktopApp {
                 self.apply_git_pro_outcome(ctx, gl_outcome);
             }
             ActivityView::Custom(cid) => {
-                let containers = discover_extension_activity_containers(&self.workbench);
+                let containers = self.ext_containers_cached();
                 if let Some(container) = containers.iter().find(|c| c.container_id == cid) {
                     let out =
                         render_extension_sidebar_panel(ui, container, &self.workbench, palette);
@@ -4273,7 +4296,7 @@ impl OxideDesktopApp {
             self.dock_tab_ctx_menu = Some((cid.clone(), loc, anchor, frame_nr));
         }
 
-        let ext_containers = discover_extension_activity_containers(&self.workbench);
+        let ext_containers = self.ext_containers_cached();
         let all_ids = self.all_view_container_ids_with(&ext_containers);
         let title = self.container_title_with(&cid, &ext_containers);
         let sr = ctx.screen_rect();
@@ -4617,7 +4640,7 @@ impl OxideDesktopApp {
 
                 // Compact top Activity Bar strip when user chooses `Activity Bar Position -> Top`
                 if self.activity_bar_position == ActivityBarPosition::Top {
-                    let ext_containers = discover_extension_activity_containers(&self.workbench);
+                    let ext_containers = self.ext_containers_cached();
                     let top_strip = egui::Frame::new()
                         .fill(palette.activity_bar_bg)
                         .inner_margin(Margin::symmetric(6, 4))
@@ -4819,7 +4842,7 @@ impl OxideDesktopApp {
             return;
         }
 
-        let ext_containers = discover_extension_activity_containers(&self.workbench);
+        let ext_containers = self.ext_containers_cached();
         let all_ids = self.all_view_container_ids_with(&ext_containers);
         let aux_ids = self
             .view_layout
@@ -6633,8 +6656,7 @@ impl OxideDesktopApp {
                             }
 
                             // Dynamically docked view containers placed in Bottom Panel (`T137`)
-                            let ext_c_panel =
-                                discover_extension_activity_containers(&self.workbench);
+                            let ext_c_panel = self.ext_containers_cached();
                             let all_panel_ids = self.all_view_container_ids_with(&ext_c_panel);
                             let panel_moved_ids = self
                                 .view_layout
@@ -11367,8 +11389,37 @@ impl OxideDesktopApp {
     }
 
     fn render_notifications(&mut self, ctx: &egui::Context, palette: &ResolvedUiPalette) {
+        let (prim_vis, sec_vis) = self
+            .workbench
+            .layout
+            .read()
+            .map(|l| (l.primary_sidebar_visible, l.secondary_sidebar_visible))
+            .unwrap_or((false, false));
+        let right_sidebar_w = if self.primary_sidebar_on_right {
+            let rail = if self.activity_bar_position == ActivityBarPosition::Side {
+                self.activity_bar_size.rail_width()
+            } else {
+                0.0
+            };
+            if prim_vis {
+                self.primary_sidebar_width + rail
+            } else {
+                rail
+            }
+        } else if sec_vis {
+            self.secondary_sidebar_width
+        } else {
+            0.0
+        };
+        let wv_rect = self.active_webview_target.as_ref().map(|t| t.rect);
+        let (right_inset, bottom_inset) =
+            crate::ui::notifications_center::compute_toast_safe_insets(
+                ctx.screen_rect(),
+                right_sidebar_w,
+                wv_rect,
+            );
         self.notifications_center
-            .render(ctx, &self.workbench, palette);
+            .render(ctx, &self.workbench, palette, right_inset, bottom_inset);
     }
 }
 
@@ -11918,41 +11969,61 @@ impl eframe::App for OxideDesktopApp {
         self.handle_global_shortcuts(ctx);
         self.sync_active_editor_from_model();
 
-        let (active_theme_snapshot, palette, matcher) = self
+        // Cached Theme, ResolvedUiPalette & TextMate ThemeScopeMatcher (`T144`):
+        // Rebuilt ONLY when the active theme ID or settings.json revision actually changes!
+        let active_theme_id = self
             .workbench
             .themes
             .read()
             .ok()
-            .and_then(|t| {
-                t.active().map(|active| {
-                    let overrides = self
-                        .settings_store
-                        .color_customizations_for_theme(&active.label);
-                    (
-                        active.clone(),
-                        ResolvedUiPalette::from_theme_with_overrides(active, &overrides),
-                        ThemeScopeMatcher::from_token_colors_json(&active.token_colors),
-                    )
+            .and_then(|t| t.active().map(|a| a.id.clone()))
+            .unwrap_or_else(|| "oxide.dark-modern".to_string());
+        let theme_cache_key = (active_theme_id, self.settings_store.revision());
+        let theme_dirty = self.cached_theme_key.as_ref() != Some(&theme_cache_key)
+            || self.cached_theme_bundle.is_none();
+        if theme_dirty {
+            let bundle = self
+                .workbench
+                .themes
+                .read()
+                .ok()
+                .and_then(|t| {
+                    t.active().map(|active| {
+                        let overrides = self
+                            .settings_store
+                            .color_customizations_for_theme(&active.label);
+                        (
+                            active.clone(),
+                            ResolvedUiPalette::from_theme_with_overrides(active, &overrides),
+                            ThemeScopeMatcher::from_token_colors_json(&active.token_colors),
+                        )
+                    })
                 })
-            })
-            .unwrap_or_else(|| {
-                let default_reg = crate::ThemeRegistry::default();
-                let active = default_reg
-                    .active()
-                    .cloned()
-                    .unwrap_or_else(|| crate::ColorTheme {
-                        id: "oxide.dark-modern".into(),
-                        label: "Dark Modern".into(),
-                        ui_theme: "vs-dark".into(),
-                        colors: Default::default(),
-                        token_colors: Vec::new(),
-                    });
-                let pal = ResolvedUiPalette::from_theme(&active);
-                let mat = ThemeScopeMatcher::from_token_colors_json(&active.token_colors);
-                (active, pal, mat)
-            });
-
-        palette.apply_to_egui(ctx);
+                .unwrap_or_else(|| {
+                    let default_reg = crate::ThemeRegistry::default();
+                    let active =
+                        default_reg
+                            .active()
+                            .cloned()
+                            .unwrap_or_else(|| crate::ColorTheme {
+                                id: "oxide.dark-modern".into(),
+                                label: "Dark Modern".into(),
+                                ui_theme: "vs-dark".into(),
+                                colors: Default::default(),
+                                token_colors: Vec::new(),
+                            });
+                    let pal = ResolvedUiPalette::from_theme(&active);
+                    let mat = ThemeScopeMatcher::from_token_colors_json(&active.token_colors);
+                    (active, pal, mat)
+                });
+            bundle.1.apply_to_egui(ctx);
+            self.cached_theme_key = Some(theme_cache_key);
+            self.cached_theme_bundle = Some(bundle);
+        }
+        let Some((active_theme_snapshot, palette, matcher)) = self.cached_theme_bundle.take()
+        else {
+            return;
+        };
 
         // Exact `microsoft/vscode` Workbench Grid order (Img 2!):
         // 1. Top 35px Title Bar (full width)
@@ -12025,6 +12096,7 @@ impl eframe::App for OxideDesktopApp {
             &self.workbench,
             &self.rt_handle,
         );
+        self.cached_theme_bundle = Some((active_theme_snapshot, palette, matcher));
 
         if self.pending_crisp_repaints > 0 {
             self.pending_crisp_repaints -= 1;

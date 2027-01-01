@@ -856,8 +856,8 @@ const vscodeApi = {
       let _title = String(title);
       const isWin = process.platform === 'win32';
       const cspSource = isWin
-        ? 'http://oxide-webview.localhost https://oxide-webview.localhost'
-        : 'oxide-webview:';
+        ? 'http://127.0.0.1:* http://localhost:* http://oxide-webview.localhost https://oxide-webview.localhost'
+        : 'http://127.0.0.1:* http://localhost:* oxide-webview:';
       activeWebviews.set(handle, { onMsg, onDispose, onVis: null, setVisible: null });
       return {
         viewType: String(viewType),
@@ -2173,8 +2173,8 @@ extHandlers.set(EXT_CTX.ExtHostWebviews, async (method, args, token) => {
     const onVis = new EventEmitter();
     const isWin = process.platform === 'win32';
     const cspSource = isWin
-      ? 'http://oxide-webview.localhost https://oxide-webview.localhost'
-      : 'oxide-webview:';
+      ? 'http://127.0.0.1:* http://localhost:* http://oxide-webview.localhost https://oxide-webview.localhost'
+      : 'http://127.0.0.1:* http://localhost:* oxide-webview:';
 
     const normalizeRoots = (opts) => {
       const roots = opts && Array.isArray(opts.localResourceRoots)

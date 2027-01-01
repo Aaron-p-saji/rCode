@@ -1,18 +1,24 @@
-//! Native Embedded Child OS WebView Host (`wry` -> Edge WebView2 / WKWebView / WebKitGTK, `T136`).
+//! Native Embedded Child OS WebView Host (`wry` -> Edge WebView2 / WKWebView / WebKitGTK, `T136`, `T142`).
 //!
 //! Pure `#![forbid(unsafe_code)]` implementation that embeds real VS Code extension WebViews
-//! (such as Google Antigravity, Claude Code, GitLens WebViews, REST Client, etc.) directly inside
-//! the exact screen rectangle of whichever Workbench container hosts them (`Primary Side Bar`,
+//! (such as Google Antigravity, Claude Code, REST Client, Mermaid, etc.) directly inside the exact
+//! screen rectangle of whichever Workbench container hosts them (`Primary Side Bar`,
 //! `Secondary Side Bar`, or `Bottom Panel`), complete with:
-//! - Real `http://oxide-webview.localhost` secure origin (enabling `localStorage` & localhost iframes)
+//! - Local loopback `http://127.0.0.1:<ephemeral_port>` secure origin (`T142`): satisfies Chromium's
+//!   Secure Context rules, `localStorage`, `frame-ancestors http://127.0.0.1:*`, AND extension origin
+//!   whitelists (`isAllowedExtensionOrigin` in Antigravity's Jetski iframe) with zero external exposure
+//! - Same-origin `/__res/<encoded>` asset serving strictly sandboxed by [`WebviewResourcePolicy`]
 //! - `acquireVsCodeApi()` bidirectional IPC bridge (`postMessage` <-> `ExtHostWebviews.$onMessage`)
-//! - Live `--vscode-*` CSS theme variable injection & `WebviewResourcePolicy` local asset protocol
-//! - Automatic occlusion hiding whenever egui popups, menus, quick picks, or drag overlays open.
+//!   with `page_ready` queue so zero messages are dropped during initial load or HTML version swaps
+//! - Live `--vscode-*` CSS theme variable injection (cached per `(html_version, theme.id)` for zero
+//!   per-frame allocation overhead) & automatic occlusion hiding whenever egui popups/menus open.
 
 use crate::contrib::webview::{build_vscode_theme_css, WebviewResourcePolicy};
 use crate::{ColorTheme, OxideWorkbench};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
@@ -42,6 +48,8 @@ pub struct NativeWebviewHost {
     instances: HashMap<String, LiveWebviewInstance>,
     html_docs: Arc<RwLock<HashMap<String, String>>>,
     resource_roots: Arc<RwLock<Vec<PathBuf>>>,
+    prepared_cache: HashMap<String, (u64, String)>,
+    loopback_port: Option<u16>,
     ipc_tx: Sender<(String, Value)>,
     ipc_rx: Receiver<(String, Value)>,
     last_error: Option<String>,
@@ -54,6 +62,8 @@ impl Default for NativeWebviewHost {
             instances: HashMap::new(),
             html_docs: Arc::new(RwLock::new(HashMap::new())),
             resource_roots: Arc::new(RwLock::new(Vec::new())),
+            prepared_cache: HashMap::new(),
+            loopback_port: None,
             ipc_tx,
             ipc_rx,
             last_error: None,
@@ -68,6 +78,19 @@ impl NativeWebviewHost {
 
     pub fn has_live_instance(&self, handle: &str) -> bool {
         self.instances.contains_key(handle)
+    }
+
+    /// Lazily starts the loopback `127.0.0.1:0` HTTP/1.1 server on first WebView mount.
+    fn ensure_loopback_port(&mut self) -> Option<u16> {
+        if let Some(p) = self.loopback_port {
+            return Some(p);
+        }
+        let port = start_loopback_webview_server(
+            Arc::clone(&self.html_docs),
+            Arc::clone(&self.resource_roots),
+        )?;
+        self.loopback_port = Some(port);
+        Some(port)
     }
 
     /// Synchronizes all native child WebView bounds, visibility, HTML updates, and bidirectional
@@ -148,23 +171,31 @@ impl NativeWebviewHost {
             return;
         }
 
-        // Refresh allowed resource roots (panel's declared roots + all mounted extension dirs)
-        if let Ok(mut roots) = self.resource_roots.write() {
-            roots.clear();
-            roots.extend(rec.options.local_resource_roots.iter().cloned());
-            for ext in workbench.ext_host.list_extensions() {
-                roots.push(ext.rvx_dir.join("payload").join("extension"));
-            }
-        }
+        let loopback_port = self.ensure_loopback_port();
 
-        // Store latest HTML document under custom protocol key
-        let wrapped_html = prepare_webview_document(&rec.html, theme);
-        if let Ok(mut docs) = self.html_docs.write() {
-            docs.insert(rec.handle.clone(), wrapped_html);
+        // Only rebuild HTML document & resource roots when html_version or active theme changes!
+        let needs_prepare = self
+            .prepared_cache
+            .get(&rec.handle)
+            .is_none_or(|(ver, tid)| *ver != rec.html_version || tid != &theme.id);
+        if needs_prepare {
+            if let Ok(mut roots) = self.resource_roots.write() {
+                roots.clear();
+                roots.extend(rec.options.local_resource_roots.iter().cloned());
+                for ext in workbench.ext_host.list_extensions() {
+                    roots.push(ext.rvx_dir.join("payload").join("extension"));
+                }
+            }
+            let wrapped_html = prepare_webview_document(&rec.html, theme, loopback_port);
+            if let Ok(mut docs) = self.html_docs.write() {
+                docs.insert(rec.handle.clone(), wrapped_html);
+            }
+            self.prepared_cache
+                .insert(rec.handle.clone(), (rec.html_version, theme.id.clone()));
         }
 
         let bounds = egui_rect_to_wry_rect(target.rect);
-        let url_base = custom_protocol_doc_url(&rec.handle, rec.html_version);
+        let url_base = host_doc_url(loopback_port, &rec.handle, rec.html_version);
 
         // 4. Create child `wry::WebView` on demand, or update bounds/visibility/HTML if already live
         if let Some(inst) = self.instances.get_mut(&rec.handle) {
@@ -249,6 +280,147 @@ impl NativeWebviewHost {
     }
 }
 
+/// Starts a lightweight loopback-only (`127.0.0.1:0`) HTTP/1.1 asset & host document server.
+/// Serving extension WebViews from `http://127.0.0.1:<port>` ensures 100% compatibility with
+/// `frame-ancestors http://127.0.0.1:*` headers and Chromium Secure Context APIs.
+fn start_loopback_webview_server(
+    docs: Arc<RwLock<HashMap<String, String>>>,
+    roots: Arc<RwLock<Vec<PathBuf>>>,
+) -> Option<u16> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let _ = std::thread::Builder::new()
+        .name("oxide-webview-loopback".into())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let d = Arc::clone(&docs);
+                let r = Arc::clone(&roots);
+                let _ = std::thread::spawn(move || {
+                    handle_loopback_http_connection(stream, &d, &r);
+                });
+            }
+        });
+    Some(port)
+}
+
+fn handle_loopback_http_connection(
+    mut stream: TcpStream,
+    docs: &Arc<RwLock<HashMap<String, String>>>,
+    roots: &Arc<RwLock<Vec<PathBuf>>>,
+) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+    let mut buf = [0u8; 8192];
+    let Ok(n) = stream.read(&mut buf) else {
+        return;
+    };
+    if n == 0 {
+        return;
+    }
+    let req_str = String::from_utf8_lossy(&buf[..n]);
+    let first_line = req_str.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_target = parts.next().unwrap_or("/");
+    if method != "GET" && method != "HEAD" {
+        let _ = write_http_response(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            "text/plain",
+            b"Method Not Allowed",
+            method == "HEAD",
+        );
+        return;
+    }
+
+    let path_only = raw_target.split(['?', '#']).next().unwrap_or("/");
+    let trimmed = path_only.trim_start_matches('/');
+
+    if let Some(handle) = trimmed.strip_prefix("__host/") {
+        let html = docs
+            .read()
+            .ok()
+            .and_then(|m| m.get(handle).cloned())
+            .unwrap_or_else(|| {
+                "<!DOCTYPE html><html><body style=\"background:#181818;color:#888\">Loading extension view...</body></html>"
+                    .into()
+            });
+        let _ = write_http_response(
+            &mut stream,
+            200,
+            "OK",
+            "text/html; charset=utf-8",
+            html.as_bytes(),
+            method == "HEAD",
+        );
+        return;
+    }
+
+    let resource_part = trimmed.strip_prefix("__res/").unwrap_or(trimmed);
+    let decoded = percent_decode(resource_part);
+    let allowed = roots.read().map(|r| r.clone()).unwrap_or_default();
+    let policy = WebviewResourcePolicy::new(allowed);
+    let uri = format!("oxide-webview-resource://{decoded}");
+    match policy.resolve_resource_uri(&uri) {
+        Ok(fs_path) => match std::fs::read(&fs_path) {
+            Ok(bytes) => {
+                let _ = write_http_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    guess_mime(&fs_path),
+                    &bytes,
+                    method == "HEAD",
+                );
+            }
+            Err(_) => {
+                let _ = write_http_response(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    "text/plain",
+                    b"Not Found",
+                    method == "HEAD",
+                );
+            }
+        },
+        Err(_) => {
+            let _ = write_http_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                "text/plain",
+                b"Forbidden",
+                method == "HEAD",
+            );
+        }
+    }
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    head_only: bool,
+) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    if !head_only {
+        stream.write_all(body)?;
+    }
+    stream.flush()
+}
+
 fn dispatch_message_to_webview(webview: &WebView, msg: &Value) {
     if let Ok(json_str) = serde_json::to_string(msg) {
         let js =
@@ -267,8 +439,10 @@ fn egui_rect_to_wry_rect(r: egui::Rect) -> WryRect {
     }
 }
 
-fn custom_protocol_doc_url(handle: &str, version: u64) -> String {
-    if cfg!(target_os = "windows") {
+fn host_doc_url(loopback_port: Option<u16>, handle: &str, version: u64) -> String {
+    if let Some(port) = loopback_port {
+        format!("http://127.0.0.1:{port}/__host/{handle}?v={version}")
+    } else if cfg!(target_os = "windows") {
         format!("http://oxide-webview.localhost/__host/{handle}?v={version}")
     } else {
         format!("oxide-webview://localhost/__host/{handle}?v={version}")
@@ -351,9 +525,24 @@ fn build_init_preload_script(theme: &ColorTheme) -> String {
     )
 }
 
-/// Preserves complete `<!DOCTYPE html>` extension documents verbatim while injecting live
-/// `--vscode-*` CSS theme variables, and wraps HTML fragments cleanly.
-fn prepare_webview_document(raw_html: &str, theme: &ColorTheme) -> String {
+/// Preserves complete `<!DOCTYPE html>` extension documents verbatim while rewriting local
+/// `asWebviewUri` asset URLs onto the same-origin `127.0.0.1:<port>/__res/` server and injecting
+/// live `--vscode-*` CSS theme variables.
+fn prepare_webview_document(
+    raw_html: &str,
+    theme: &ColorTheme,
+    loopback_port: Option<u16>,
+) -> String {
+    let rewritten = if let Some(port) = loopback_port {
+        let base = format!("http://127.0.0.1:{port}/__res/");
+        raw_html
+            .replace("http://oxide-webview.localhost/", &base)
+            .replace("https://oxide-webview.localhost/", &base)
+            .replace("oxide-webview://localhost/", &base)
+    } else {
+        raw_html.to_string()
+    };
+
     let theme_css = build_vscode_theme_css(theme);
     let body_class = match theme.ui_theme.as_str() {
         "vs" => "vscode-light",
@@ -361,23 +550,23 @@ fn prepare_webview_document(raw_html: &str, theme: &ColorTheme) -> String {
         "hc-light" => "vscode-high-contrast-light",
         _ => "vscode-dark",
     };
-    let lower = raw_html.to_ascii_lowercase();
+    let lower = rewritten.to_ascii_lowercase();
     if lower.contains("<html") || lower.contains("<!doctype") {
         let style_tag = format!("<style id=\"oxide-theme-vars\">{theme_css}</style>");
         if let Some(pos) = lower.find("</head>") {
-            let mut out = String::with_capacity(raw_html.len() + style_tag.len() + 4);
-            out.push_str(&raw_html[..pos]);
+            let mut out = String::with_capacity(rewritten.len() + style_tag.len() + 4);
+            out.push_str(&rewritten[..pos]);
             out.push_str(&style_tag);
-            out.push_str(&raw_html[pos..]);
+            out.push_str(&rewritten[pos..]);
             return out;
         }
-        return format!("{style_tag}{raw_html}");
+        return format!("{style_tag}{rewritten}");
     }
     format!(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\
          <style id=\"oxide-theme-vars\">{theme_css}\
          html,body{{margin:0;padding:0;background:#181818;color:#cccccc;font-family:'Segoe UI',sans-serif;}}\
-         </style></head><body class=\"{body_class}\">{raw_html}</body></html>"
+         </style></head><body class=\"{body_class}\">{rewritten}</body></html>"
     )
 }
 
@@ -398,6 +587,7 @@ fn handle_custom_protocol_request(
             .status(StatusCode::OK)
             .header("Content-Type", "text/html; charset=utf-8")
             .header("Cache-Control", "no-store")
+            .header("Access-Control-Allow-Origin", "*")
             .body(std::borrow::Cow::Owned(html.into_bytes()))
             .unwrap_or_else(|_| Response::new(std::borrow::Cow::Borrowed(&[][..])));
     }
@@ -411,6 +601,7 @@ fn handle_custom_protocol_request(
             Ok(bytes) => Response::builder()
                 .status(StatusCode::OK)
                 .header("Content-Type", guess_mime(&fs_path))
+                .header("Access-Control-Allow-Origin", "*")
                 .body(std::borrow::Cow::Owned(bytes))
                 .unwrap_or_else(|_| Response::new(std::borrow::Cow::Borrowed(&[][..]))),
             Err(_) => Response::builder()
@@ -463,5 +654,59 @@ fn guess_mime(path: &std::path::Path) -> &'static str {
         Some("ttf") => "font/ttf",
         Some("json") => "application/json",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn http_get(port: u16, path: &str) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).expect("write");
+        let mut out = String::new();
+        s.read_to_string(&mut out).expect("read");
+        out
+    }
+
+    #[test]
+    fn loopback_server_serves_webview_html_and_enforces_resource_policy() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let allowed_dir = tmp.path().join("ext");
+        std::fs::create_dir_all(&allowed_dir).expect("mkdir");
+        let bridge = allowed_dir.join("bridge.js");
+        std::fs::write(&bridge, "console.log('bridge-ok');").expect("write bridge");
+
+        let docs = Arc::new(RwLock::new(HashMap::new()));
+        let roots = Arc::new(RwLock::new(vec![allowed_dir.clone()]));
+        let port = start_loopback_webview_server(Arc::clone(&docs), Arc::clone(&roots))
+            .expect("loopback port");
+
+        let theme = ColorTheme {
+            id: "dark".into(),
+            label: "Dark".into(),
+            ui_theme: "vs-dark".into(),
+            colors: Default::default(),
+            token_colors: Vec::new(),
+        };
+        let raw_html = "<!DOCTYPE html><html><head></head><body><script src=\"http://oxide-webview.localhost/bridge.js\"></script></body></html>";
+        let prepared = prepare_webview_document(raw_html, &theme, Some(port));
+        assert!(prepared.contains(&format!("http://127.0.0.1:{port}/__res/bridge.js")));
+        docs.write()
+            .expect("docs")
+            .insert("wvview.test".into(), prepared);
+
+        let host_resp = http_get(port, "/__host/wvview.test?v=1");
+        assert!(host_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(host_resp.contains(&format!("http://127.0.0.1:{port}/__res/bridge.js")));
+
+        let res_resp = http_get(port, "/__res/bridge.js");
+        assert!(res_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(res_resp.contains("application/javascript"));
+        assert!(res_resp.contains("bridge-ok"));
+
+        let blocked_resp = http_get(port, "/__res/..%2Fsecret.txt");
+        assert!(blocked_resp.starts_with("HTTP/1.1 403 Forbidden"));
     }
 }
