@@ -26,3 +26,20 @@ At the same time, enterprise users frequently host private internal VSIX registr
 - **Positive**: 100% open-source legally clean distribution, immediate access to thousands of popular VS Code extensions on Open VSX (`rust-analyzer`, `Prettier`, `ESLint`, `GitLens`, `Dracula`, `Vim`, `Go`, `Tailwind`, `Draw.io`, etc.), plus instant support for local `.vsix` sideloading and private corporate mirrors.
 - **Negative**: A small set of closed-source Microsoft-exclusive extensions (e.g., Pylance) are not published on Open VSX; users rely on open-source equivalents (`basedpyright` / `pyright`) or local `.vsix` where their own license permits.
 - **Verification**: Integration tests mocking Open VSX API responses and testing local `.vsix` directory ingestion.
+
+---
+
+## Addendum (2027-01-02 — Phase 21: Configurable Federated Marketplace & User Choice)
+
+In Phase 21 (`T148`–`T150`), users requested direct access to the full ~60,000+ VS Code extension catalog (including extensions such as `anthropic.claude-code` that are published on Visual Studio Marketplace but not yet mirrored to Open VSX) while keeping Open VSX and self-hosted mirrors first-class citizens.
+
+### Updated Decision
+1. **Configurable `RegistrySource` (`extensions.gallery.source`)**:
+   - `all` *(default)*: `FederatedRegistry` queries **Visual Studio Marketplace** (`https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery`) and **Eclipse Open VSX** (`https://open-vsx.org/api`) concurrently, deduplicates by lowercase `publisher.name`, backfills missing icon/README/changelog assets across registries, selects exact platform-targeted `.vsix` builds (`win32-x64` -> universal -> fallback), and transparently handles gzip-encoded CDN `.vsix` streams.
+   - `vscode`: Queries Visual Studio Marketplace only.
+   - `openvsx`: Queries Eclipse Open VSX only (strict 100% open-source / ToS-neutral mode).
+   - Custom URL (`https://...`): Queries a private enterprise Open VSX or VS Gallery mirror.
+2. **Honest Identity & ToS Transparency**:
+   - `VsMarketplaceRegistry` identifies itself honestly via `User-Agent: OxideCode/<version>` (zero Microsoft client spoofing, zero bundled proprietary keys).
+   - The UI displays the exact registry source (`VS Marketplace` vs `Open VSX`) in both CLI search output and the Extension Detail tab, and lets users switch instantly between `All`, `VS Code Marketplace`, and `Open VSX Registry` from the Extensions sidebar Filter menu, `settings.json` (`"extensions.gallery.source"`), or CLI (`--source` / `OXIDE_REGISTRY_SOURCE`).
+   - Proprietary Microsoft-exclusive extensions (e.g., `ms-python.vscode-pylance`) remain governed by Microsoft's own extension license and Marketplace Terms of Use; users who require strict Open VSX compliance can set `"extensions.gallery.source": "openvsx"` at any time.
