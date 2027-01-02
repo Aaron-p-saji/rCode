@@ -26,8 +26,9 @@ pub use handler::{
 };
 pub use manifest::{VsCodeContributes, VsCodePackageJson, VsixManifestMetadata};
 pub use registry::{
-    detect_target_platform, ExtensionRegistry, OpenVsxRegistry, RegistryExtensionMeta,
-    RegistrySearchItem, DEFAULT_OPEN_VSX_URL,
+    detect_target_platform, merge_federated_search_results, ExtensionRegistry, FederatedRegistry,
+    OpenVsxRegistry, RegistryExtensionMeta, RegistrySearchItem, RegistrySource,
+    VsMarketplaceRegistry, DEFAULT_OPEN_VSX_URL, DEFAULT_VS_MARKETPLACE_URL,
 };
 pub use rvx::{
     CompatibilityVerdict, CompiledContributes, ConversionReport, RvxManifest, RVX_SCHEMA_VERSION,
