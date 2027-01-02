@@ -390,6 +390,12 @@ impl SettingsStore {
         {
             prefs.auto_update_extensions = au;
         }
+        if let Some(gs) = self
+            .get_effective("extensions.gallery.source")
+            .and_then(|v| v.as_str())
+        {
+            prefs.gallery_source = gs.to_string();
+        }
         if let Some(gl) = self
             .get_effective("oxideGit.currentLineBlame.enabled")
             .or_else(|| self.get_effective("gitlens.currentLine.enabled"))
@@ -504,6 +510,10 @@ impl SettingsStore {
         map.insert(
             "extensions.autoUpdate".into(),
             Value::Bool(prefs.auto_update_extensions),
+        );
+        map.insert(
+            "extensions.gallery.source".into(),
+            Value::String(prefs.gallery_source.clone()),
         );
         map.insert(
             "oxideGit.currentLineBlame.enabled".into(),
@@ -727,6 +737,10 @@ fn default_user_settings_map() -> Map<String, Value> {
         serde_json::json!(12.5),
     );
     m.insert("extensions.autoUpdate".into(), Value::Bool(true));
+    m.insert(
+        "extensions.gallery.source".into(),
+        Value::String("all".into()),
+    );
     m
 }
 

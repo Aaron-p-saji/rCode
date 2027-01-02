@@ -48,6 +48,7 @@ pub struct EditorPreferences {
     pub icon_theme: String,
     pub terminal_font_size: f32,
     pub auto_update_extensions: bool,
+    pub gallery_source: String,
     pub gitlens_current_line_blame: bool,
     pub gitlens_heatmap_gutter: bool,
 }
@@ -77,6 +78,7 @@ impl Default for EditorPreferences {
             icon_theme: "vs-seti".into(),
             terminal_font_size: 12.5,
             auto_update_extensions: true,
+            gallery_source: "all".into(),
             gitlens_current_line_blame: true,
             gitlens_heatmap_gutter: false,
         }
@@ -115,6 +117,7 @@ impl EditorPreferences {
                 (self.terminal_font_size - d.terminal_font_size).abs() > 0.01
             }
             "extensions.autoUpdate" => self.auto_update_extensions != d.auto_update_extensions,
+            "extensions.gallery.source" => self.gallery_source != d.gallery_source,
             "oxideGit.currentLineBlame.enabled" | "gitlens.currentLine.enabled" => {
                 self.gitlens_current_line_blame != d.gitlens_current_line_blame
             }
@@ -154,6 +157,7 @@ impl EditorPreferences {
             "workbench.iconTheme" => self.icon_theme = d.icon_theme,
             "terminal.integrated.fontSize" => self.terminal_font_size = d.terminal_font_size,
             "extensions.autoUpdate" => self.auto_update_extensions = d.auto_update_extensions,
+            "extensions.gallery.source" => self.gallery_source = d.gallery_source,
             "oxideGit.currentLineBlame.enabled" | "gitlens.currentLine.enabled" => {
                 self.gitlens_current_line_blame = d.gitlens_current_line_blame
             }
@@ -190,6 +194,7 @@ impl EditorPreferences {
             "files.insertFinalNewline": self.insert_final_newline,
             "terminal.integrated.fontSize": self.terminal_font_size,
             "extensions.autoUpdate": self.auto_update_extensions,
+            "extensions.gallery.source": self.gallery_source,
             "oxideGit.currentLineBlame.enabled": self.gitlens_current_line_blame,
             "oxideGit.blameHeatmap.enabled": self.gitlens_heatmap_gutter,
         });
@@ -283,6 +288,12 @@ impl EditorPreferences {
         }
         if let Some(au) = map.get("extensions.autoUpdate").and_then(|x| x.as_bool()) {
             self.auto_update_extensions = au;
+        }
+        if let Some(gs) = map
+            .get("extensions.gallery.source")
+            .and_then(|x| x.as_str())
+        {
+            self.gallery_source = gs.to_string();
         }
         if let Some(gl) = map
             .get("oxideGit.currentLineBlame.enabled")
@@ -1630,6 +1641,57 @@ impl SettingsViewState {
                                 );
                                 if reset {
                                     prefs.reset_key("extensions.autoUpdate");
+                                }
+                            }
+
+                            let gs_mod = prefs.is_modified("extensions.gallery.source");
+                            if in_cat(SettingsCategory::Extensions)
+                                && setting_matches_query(
+                                    "extensions.gallery.source",
+                                    "Extensions: Gallery Source",
+                                    "Choose extension marketplace registry: All (VS Code + Open VSX), VS Code Marketplace, or Open VSX.",
+                                    &self.search_query,
+                                    gs_mod,
+                                )
+                            {
+                                let mut reset = false;
+                                render_setting_card(
+                                    ui,
+                                    "Extensions:",
+                                    "Gallery Source",
+                                    "Controls which extension registries power Marketplace search & 1-click installs.",
+                                    gs_mod,
+                                    &mut reset,
+                                    palette,
+                                    |ui| {
+                                        let label = match prefs.gallery_source.as_str() {
+                                            "vscode" => "VS Code Marketplace",
+                                            "openvsx" => "Open VSX Registry",
+                                            _ => "All (VS Code + Open VSX)",
+                                        };
+                                        egui::ComboBox::from_id_salt("oxide_setting_gallery_source")
+                                            .selected_text(label)
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(
+                                                    &mut prefs.gallery_source,
+                                                    "all".to_string(),
+                                                    "All (VS Code + Open VSX)",
+                                                );
+                                                ui.selectable_value(
+                                                    &mut prefs.gallery_source,
+                                                    "vscode".to_string(),
+                                                    "VS Code Marketplace",
+                                                );
+                                                ui.selectable_value(
+                                                    &mut prefs.gallery_source,
+                                                    "openvsx".to_string(),
+                                                    "Open VSX Registry",
+                                                );
+                                            });
+                                    },
+                                );
+                                if reset {
+                                    prefs.reset_key("extensions.gallery.source");
                                 }
                             }
 
