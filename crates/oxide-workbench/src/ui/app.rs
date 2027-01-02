@@ -305,6 +305,7 @@ impl OxideDesktopApp {
         }
         let initial_icon_theme = initial_prefs.icon_theme.clone();
         let initial_compact = initial_prefs.compact_density;
+        let initial_gallery_source = initial_prefs.gallery_source.clone();
         let initial_encoding = if initial_prefs.encoding.eq_ignore_ascii_case("utf16le") {
             "UTF-16 LE".to_string()
         } else {
@@ -432,6 +433,8 @@ impl OxideDesktopApp {
             cached_theme_key: None,
             cached_theme_bundle: None,
         };
+        app.marketplace
+            .set_registry_source_str(&initial_gallery_source);
         app.refresh_git_status();
         app.sync_active_editor_from_model();
         app
@@ -1284,6 +1287,7 @@ impl OxideDesktopApp {
         self.terminal_hover_card = None;
         self.scm_commit_dropdown = None;
         self.scm_more_menu = None;
+        self.marketplace.filter_menu_open = false;
         self.scm_file_ctx_menu = None;
         self.header_menu.close();
         self.editor_ctx_menu.close();
@@ -4305,6 +4309,15 @@ impl OxideDesktopApp {
                         SettingsScope::User,
                         "workbench.colorTheme",
                         serde_json::Value::String(theme_id),
+                        &self.workbench,
+                    );
+                }
+                if let Some(source_str) = ext_outcome.set_gallery_source {
+                    self.prefs.gallery_source = source_str.clone();
+                    self.settings_store.set_key(
+                        SettingsScope::User,
+                        "extensions.gallery.source",
+                        serde_json::Value::String(source_str),
                         &self.workbench,
                     );
                 }
@@ -8635,6 +8648,8 @@ impl OxideDesktopApp {
         self.settings_store.hydrate_preferences(&mut self.prefs);
         self.active_icon_theme = self.prefs.icon_theme.clone();
         self.compact_density = self.prefs.compact_density;
+        self.marketplace
+            .set_registry_source_str(&self.prefs.gallery_source);
         if let Some(theme_id) = self.settings_store.configured_color_theme() {
             self.workbench.set_active_theme(&theme_id);
         }
@@ -8662,6 +8677,14 @@ impl OxideDesktopApp {
         if outcome.changed {
             self.active_icon_theme = self.prefs.icon_theme.clone();
             self.compact_density = self.prefs.compact_density;
+            if self
+                .marketplace
+                .set_registry_source_str(&self.prefs.gallery_source)
+            {
+                let q = self.marketplace.search_query.clone();
+                self.marketplace
+                    .trigger_search(q, &self.handler, &self.rt_handle);
+            }
         }
         if let Some(path) = outcome.open_json_file {
             if self.workbench.open_file_from_disk(&path).is_ok() {
@@ -12272,7 +12295,8 @@ impl eframe::App for OxideDesktopApp {
             || self.snap_layouts.open
             || self.notifications_center.drawer_open
             || self.settings_view.is_recording_keybinding()
-            || self.marketplace.inspected_ext_id.is_some();
+            || self.marketplace.inspected_ext_id.is_some()
+            || self.marketplace.filter_menu_open;
         self.native_webviews.sync_frame(
             frame,
             self.active_webview_target.clone(),

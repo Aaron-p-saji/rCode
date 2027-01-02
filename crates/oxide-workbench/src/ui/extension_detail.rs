@@ -63,6 +63,7 @@ pub struct ExtensionDetailTabState {
     pub repository: Option<String>,
     pub license: Option<String>,
     pub categories: Vec<String>,
+    pub registry_name: String,
     pub marketplace_url: String,
     pub icon_url: Option<String>,
     pub local_rvx_dir: Option<PathBuf>,
@@ -124,7 +125,10 @@ impl ExtensionDetailTabState {
             repository,
             license,
             categories,
-            marketplace_url: format!("https://open-vsx.org/extension/{ns}/{name}"),
+            registry_name: "VS Marketplace / Open VSX".to_string(),
+            marketplace_url: format!(
+                "https://marketplace.visualstudio.com/items?itemName={ns}.{name}"
+            ),
             icon_url: None,
             local_rvx_dir: Some(ext.rvx_dir.clone()),
             active_subtab: ExtensionDetailSubTab::Details,
@@ -150,6 +154,8 @@ impl ExtensionDetailTabState {
             t.review_count = item.review_count;
             t.verified = item.verified;
             t.published = item.timestamp.clone();
+            t.registry_name = item.registry_name().to_string();
+            t.marketplace_url = item.marketplace_url();
             t.icon_url = item.icon_url().map(ToString::to_string);
             t
         } else {
@@ -173,6 +179,7 @@ impl ExtensionDetailTabState {
                 repository: None,
                 license: None,
                 categories: Vec::new(),
+                registry_name: item.registry_name().to_string(),
                 marketplace_url: item.marketplace_url(),
                 icon_url: item.icon_url().map(ToString::to_string),
                 local_rvx_dir: None,
@@ -522,9 +529,12 @@ impl ExtensionDetailTabState {
                                                 ui.horizontal(|ui| {
                                                     ui.spinner();
                                                     ui.label(
-                                                        RichText::new("Loading README.md from Open VSX...")
-                                                            .size(12.5)
-                                                            .color(palette.muted_fg),
+                                                        RichText::new(format!(
+                                                            "Loading README.md from {}...",
+                                                            self.registry_name
+                                                        ))
+                                                        .size(12.5)
+                                                        .color(palette.muted_fg),
                                                     );
                                                 });
                                             } else if let Some(md) = &self.readme_md {
@@ -621,7 +631,7 @@ impl ExtensionDetailTabState {
                                             let short = pub_ts.split('T').next().unwrap_or(pub_ts);
                                             meta_kv(ui, "Updated", short, palette);
                                         }
-                                        meta_kv(ui, "Registry", "Open VSX", palette);
+                                        meta_kv(ui, "Registry", &self.registry_name, palette);
 
                                         if !self.categories.is_empty() {
                                             ui.add_space(12.0);
