@@ -11,6 +11,7 @@ description = "Universal Direct-API VS Code Extension Puller, Analyzer & 6-Tier 
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
+flate2.workspace = true
 hex.workspace = true
 oxide-base.workspace = true
 oxide-platform.workspace = true

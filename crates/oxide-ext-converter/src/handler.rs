@@ -4,8 +4,8 @@ use crate::analyzer::{analyze_unpacked_extension, ExecutionTier};
 use crate::deps::{resolve_dependency_order, DependencyGraphPlan};
 use crate::manifest::{VsCodePackageJson, VsixManifestMetadata};
 use crate::registry::{
-    detect_target_platform, ExtensionRegistry, OpenVsxRegistry, RegistrySearchItem,
-    DEFAULT_OPEN_VSX_URL,
+    detect_target_platform, ExtensionRegistry, FederatedRegistry, OpenVsxRegistry,
+    RegistrySearchItem, RegistrySource, VsMarketplaceRegistry, DEFAULT_OPEN_VSX_URL,
 };
 use crate::rvx::{emit_rvx_bundle, ConversionReport, RvxManifest};
 use crate::unpack::{sha256_hex, unpack_vsix_safely, ArchiveLimits};
@@ -22,6 +22,7 @@ use tracing::info;
 pub struct ConverterConfig {
     pub store_dir: PathBuf,
     pub registry_url: String,
+    pub registry_source: RegistrySource,
     pub allow_native_sidecar: bool,
     pub archive_limits: ArchiveLimits,
 }
@@ -31,6 +32,7 @@ impl Default for ConverterConfig {
         Self {
             store_dir: PathBuf::from(".oxide-store/extensions"),
             registry_url: DEFAULT_OPEN_VSX_URL.to_string(),
+            registry_source: RegistrySource::All,
             allow_native_sidecar: true,
             archive_limits: ArchiveLimits::default(),
         }
@@ -97,25 +99,64 @@ impl ExtensionHandler {
         &self.config.store_dir
     }
 
-    /// Searches the configured extension registry (default: Open VSX).
+    fn build_registry(
+        &self,
+        source_override: Option<&RegistrySource>,
+        url_override: Option<&str>,
+    ) -> Result<Box<dyn ExtensionRegistry>, ConverterError> {
+        if let Some(url) = url_override {
+            return build_registry_from_url(url);
+        }
+        let source = source_override.unwrap_or(&self.config.registry_source);
+        match source {
+            RegistrySource::All => {
+                if self.config.registry_url != DEFAULT_OPEN_VSX_URL {
+                    Ok(Box::new(FederatedRegistry::with_open_vsx_url(
+                        &self.config.registry_url,
+                    )?))
+                } else {
+                    Ok(Box::new(FederatedRegistry::default_registries()?))
+                }
+            }
+            RegistrySource::VsMarketplace => {
+                Ok(Box::new(VsMarketplaceRegistry::vs_marketplace_default()?))
+            }
+            RegistrySource::OpenVsx => {
+                Ok(Box::new(OpenVsxRegistry::new(&self.config.registry_url)?))
+            }
+            RegistrySource::Custom(url) => build_registry_from_url(url),
+        }
+    }
+
+    /// Searches the configured extension registry (default: federated VS Marketplace + Open VSX).
     pub async fn search(
         &self,
         query: &str,
         limit: usize,
         registry_override: Option<&str>,
     ) -> Result<Vec<RegistrySearchItem>, ConverterError> {
-        let url = registry_override.unwrap_or(&self.config.registry_url);
-        let reg = OpenVsxRegistry::new(url)?;
+        let reg = self.build_registry(None, registry_override)?;
         reg.search(query, limit).await
     }
 
-    /// Fetches raw bytes of an extension asset (e.g. PNG/JPEG icon) from the registry.
+    /// Searches a specific [`RegistrySource`] (`All`, `VsMarketplace`, `OpenVsx`, or `Custom`).
+    pub async fn search_with_source(
+        &self,
+        query: &str,
+        limit: usize,
+        source: &RegistrySource,
+    ) -> Result<Vec<RegistrySearchItem>, ConverterError> {
+        let reg = self.build_registry(Some(source), None)?;
+        reg.search(query, limit).await
+    }
+
+    /// Fetches raw bytes of an extension asset (e.g. PNG/JPEG icon) from any marketplace CDN.
     pub async fn fetch_asset_bytes(&self, asset_url: &str) -> Result<Vec<u8>, ConverterError> {
         let reg = OpenVsxRegistry::new(&self.config.registry_url)?;
         reg.fetch_asset_bytes(asset_url).await
     }
 
-    /// Fetches UTF-8 text of an extension document (e.g. README.md or CHANGELOG.md) from the registry.
+    /// Fetches UTF-8 text of an extension document (e.g. README.md or CHANGELOG.md) from any marketplace CDN.
     pub async fn fetch_asset_text(&self, asset_url: &str) -> Result<String, ConverterError> {
         let reg = OpenVsxRegistry::new(&self.config.registry_url)?;
         reg.fetch_asset_text(asset_url).await
@@ -157,12 +198,17 @@ impl ExtensionHandler {
         &self,
         request: PullRequest,
     ) -> Result<ConvertedExtension, ConverterError> {
-        let registry_url = request
-            .registry_url
-            .as_deref()
-            .unwrap_or(&self.config.registry_url);
-        let reg = OpenVsxRegistry::new(registry_url)?;
-        self.pull_with_registry(&reg, &request).await
+        self.pull_and_convert_with_source(request, None).await
+    }
+
+    /// Pulls and converts an extension using an explicit [`RegistrySource`] preference.
+    pub async fn pull_and_convert_with_source(
+        &self,
+        request: PullRequest,
+        source_override: Option<&RegistrySource>,
+    ) -> Result<ConvertedExtension, ConverterError> {
+        let reg = self.build_registry(source_override, request.registry_url.as_deref())?;
+        self.pull_with_registry(reg.as_ref(), &request).await
     }
 
     /// Pulls an extension AND recursively resolves all transitive `extensionDependencies` and
@@ -171,12 +217,9 @@ impl ExtensionHandler {
         &self,
         request: PullRequest,
     ) -> Result<PackPullResult, ConverterError> {
-        let registry_url = request
-            .registry_url
-            .as_deref()
-            .unwrap_or(&self.config.registry_url);
-        let reg = OpenVsxRegistry::new(registry_url)?;
-        self.pull_with_dependencies_using(&reg, &request).await
+        let reg = self.build_registry(None, request.registry_url.as_deref())?;
+        self.pull_with_dependencies_using(reg.as_ref(), &request)
+            .await
     }
 
     /// Transitive pack/dependency pull using any custom [`ExtensionRegistry`].
@@ -404,6 +447,15 @@ impl ExtensionHandler {
             .list_installed()?
             .into_iter()
             .find(|ext| ext.manifest.extension_id.to_ascii_lowercase() == needle))
+    }
+}
+
+fn build_registry_from_url(url: &str) -> Result<Box<dyn ExtensionRegistry>, ConverterError> {
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("extensionquery") || lower.contains("marketplace.visualstudio.com") {
+        Ok(Box::new(VsMarketplaceRegistry::new(url)?))
+    } else {
+        Ok(Box::new(OpenVsxRegistry::new(url)?))
     }
 }
 

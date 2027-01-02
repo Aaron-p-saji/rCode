@@ -6,7 +6,9 @@ mod server;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use oxide_base::{CancellationToken, Uri};
-use oxide_ext_converter::{ConverterConfig, ExtensionHandler, PullRequest, DEFAULT_OPEN_VSX_URL};
+use oxide_ext_converter::{
+    ConverterConfig, ExtensionHandler, PullRequest, RegistrySource, DEFAULT_OPEN_VSX_URL,
+};
 use oxide_platform::{SecretStorageService, StorageService, WorkspaceTrustState};
 use oxide_workbench::{
     bind_main_thread_rpc, start_remote_server, FileWatcherService, OxideWorkbench,
@@ -28,7 +30,7 @@ struct Cli {
     #[arg(long, global = true, default_value = ".oxide-store/extensions")]
     store: PathBuf,
 
-    /// Base URL for Open VSX-compatible extension registry
+    /// Base URL for custom Open VSX or VS Gallery extension registry
     #[arg(
         long,
         global = true,
@@ -36,6 +38,15 @@ struct Cli {
         default_value = DEFAULT_OPEN_VSX_URL
     )]
     registry: String,
+
+    /// Marketplace source: all (VS Code + Open VSX), vscode, openvsx, or a custom URL
+    #[arg(
+        long,
+        global = true,
+        env = "OXIDE_REGISTRY_SOURCE",
+        default_value = "all"
+    )]
+    source: String,
 
     #[command(subcommand)]
     command: Commands,
@@ -132,9 +143,15 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let registry_source = if cli.registry != DEFAULT_OPEN_VSX_URL && cli.source == "all" {
+        RegistrySource::Custom(cli.registry.clone())
+    } else {
+        RegistrySource::parse(&cli.source)
+    };
     let config = ConverterConfig {
         store_dir: cli.store.clone(),
         registry_url: cli.registry.clone(),
+        registry_source,
         ..ConverterConfig::default()
     };
     let handler = Arc::new(ExtensionHandler::new(config)?);
@@ -208,10 +225,12 @@ async fn main() -> Result<()> {
             ExtCommands::Search { query, limit } => {
                 let items = handler.search(&query, limit, None).await?;
                 for item in items {
+                    let src = item.registry_name().to_string();
                     println!(
-                        "{:<40} {:<12} {}",
+                        "{:<40} {:<12} {:<16} {}",
                         item.extension_id(),
                         item.version,
+                        src,
                         item.display_name.unwrap_or_default()
                     );
                 }

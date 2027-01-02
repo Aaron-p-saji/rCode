@@ -20,6 +20,7 @@ use egui::{
 };
 use oxide_ext_converter::{
     ConvertedExtension, ExecutionTier, ExtensionHandler, PullRequest, RegistrySearchItem,
+    RegistrySource,
 };
 use oxide_ext_host::{ExtensionState, LoadedExtension};
 use std::collections::{HashMap, HashSet};
@@ -53,12 +54,15 @@ pub struct ExtensionSidebarOutcome {
     pub open_marketplace_detail: Option<RegistrySearchItem>,
     pub open_gear_menu: Option<(String, Pos2)>,
     pub apply_color_theme: Option<String>,
+    pub set_gallery_source: Option<String>,
 }
 
 /// Stateful controller for the live VS Code Extensions Marketplace sidebar & real icon texture cache.
 pub struct ExtensionsMarketplaceState {
     pub search_query: String,
     pub last_searched: String,
+    pub registry_source: RegistrySource,
+    pub filter_menu_open: bool,
     pub search_in_flight: bool,
     pub search_results: Vec<RegistrySearchItem>,
     pub search_error: Option<String>,
@@ -81,6 +85,8 @@ impl Default for ExtensionsMarketplaceState {
         Self {
             search_query: String::new(),
             last_searched: String::new(),
+            registry_source: RegistrySource::All,
+            filter_menu_open: false,
             search_in_flight: false,
             search_results: Vec::new(),
             search_error: None,
@@ -117,13 +123,40 @@ impl ExtensionsMarketplaceState {
         }
     }
 
+    /// Updates the active gallery source (`"all"`, `"vscode"`, `"openvsx"`, or custom URL).
+    pub fn set_registry_source_str(&mut self, value: &str) -> bool {
+        let next = RegistrySource::parse(value);
+        if next != self.registry_source {
+            self.registry_source = next;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Schedules a debounced marketplace query (300ms after last keystroke — zero Find button).
     pub fn schedule_debounced_search(&mut self) {
         self.debounce_deadline =
             Some(Instant::now() + Duration::from_millis(MARKETPLACE_DEBOUNCE_MS));
     }
 
-    /// Triggers an asynchronous Open VSX marketplace query without blocking UI rendering.
+    /// Evaluates whether the debounced query should fire a remote search without EVER mutating
+    /// `self.search_query` (so trailing spaces typed between words are never erased!).
+    pub fn take_due_debounced_query(&mut self, now: Instant) -> Option<String> {
+        let deadline = self.debounce_deadline?;
+        if now < deadline {
+            return None;
+        }
+        self.debounce_deadline = None;
+        let normalized = self.search_query.trim().to_string();
+        if is_local_only_extension_query(&normalized) || normalized == self.last_searched {
+            return None;
+        }
+        Some(normalized)
+    }
+
+    /// Triggers an asynchronous Marketplace query without blocking UI rendering and without
+    /// mutating the user's live `self.search_query` input buffer.
     pub fn trigger_search(
         &mut self,
         query: String,
@@ -132,21 +165,20 @@ impl ExtensionsMarketplaceState {
     ) {
         let trimmed = query.trim().to_string();
         self.debounce_deadline = None;
-        self.search_query = trimmed.clone();
         self.last_searched = trimmed.clone();
         self.search_error = None;
+        if is_local_only_extension_query(&trimmed) {
+            self.search_in_flight = false;
+            return;
+        }
         self.search_in_flight = true;
 
         let (tx, rx) = mpsc::channel();
         self.search_rx = Some(rx);
         let h = Arc::clone(handler);
-        let q = if trimmed.is_empty() {
-            "theme".to_string()
-        } else {
-            trimmed
-        };
+        let source = self.registry_source.clone();
         rt.spawn(async move {
-            let outcome = match h.search(&q, 20, None).await {
+            let outcome = match h.search_with_source(&trimmed, 30, &source).await {
                 Ok(items) => SearchOutcome::Results(items),
                 Err(err) => SearchOutcome::Error(err.to_string()),
             };
@@ -168,8 +200,12 @@ impl ExtensionsMarketplaceState {
         self.installing_ids.insert(id.clone());
         let tx = self.install_tx.clone();
         let h = Arc::clone(handler);
+        let source = self.registry_source.clone();
         rt.spawn(async move {
-            let outcome = match h.pull_and_convert(PullRequest::by_id(id.clone())).await {
+            let outcome = match h
+                .pull_and_convert_with_source(PullRequest::by_id(id.clone()), Some(&source))
+                .await
+            {
                 Ok(converted) => InstallOutcome::Installed(Box::new(converted)),
                 Err(err) => InstallOutcome::Failed(id, err.to_string()),
             };
@@ -299,16 +335,13 @@ impl ExtensionsMarketplaceState {
 
         if !self.initialized_featured && self.search_results.is_empty() && !self.search_in_flight {
             self.initialized_featured = true;
-            self.trigger_search("theme".into(), handler, rt);
+            // Load popular VS Code + Open VSX extensions with an empty search input (just like VS Code!)
+            self.trigger_search(String::new(), handler, rt);
         }
 
-        // Fire debounced search once user pauses typing for 300ms
-        if let Some(deadline) = self.debounce_deadline {
-            if Instant::now() >= deadline {
-                self.debounce_deadline = None;
-                let q = self.search_query.clone();
-                self.trigger_search(q, handler, rt);
-            }
+        // Fire debounced search once user pauses typing for 300ms (never mutating `self.search_query`!)
+        if let Some(due_query) = self.take_due_debounced_query(Instant::now()) {
+            self.trigger_search(due_query, handler, rt);
         }
 
         // VS Code Sidebar Header (`EXTENSIONS` + Refresh + Clear Search)
@@ -333,7 +366,7 @@ impl ExtensionsMarketplaceState {
                 .clicked()
                 {
                     self.search_query.clear();
-                    self.trigger_search("theme".into(), handler, rt);
+                    self.trigger_search(String::new(), handler, rt);
                 }
                 if icon_button(
                     ui,
@@ -355,6 +388,7 @@ impl ExtensionsMarketplaceState {
 
         // Authentic VS Code Flat Debounced Search Input (ZERO "Find" button!)
         let mut run_search = false;
+        let mut filter_btn_rect = Rect::NOTHING;
         let input_id = ui.make_persistent_id("oxide_marketplace_search_input");
         let is_focused = ui.memory(|m| m.has_focus(input_id));
         let border_col = if is_focused {
@@ -401,19 +435,126 @@ impl ExtensionsMarketplaceState {
                         .clicked()
                     {
                         self.search_query.clear();
-                        self.trigger_search("theme".into(), handler, rt);
+                        self.trigger_search(String::new(), handler, rt);
                     }
-                    let _ = icon_button(
+                    let filter_resp = icon_button(
                         ui,
                         Codicon::Filter,
                         18.0,
                         12.0,
-                        "Filter Extensions (@installed, publisher.ext)",
-                        palette.muted_fg,
+                        "Filter Extensions & Choose Marketplace Source",
+                        if self.filter_menu_open {
+                            Color32::WHITE
+                        } else {
+                            palette.muted_fg
+                        },
                         palette.hover_bg,
                     );
+                    filter_btn_rect = filter_resp.rect;
+                    if filter_resp.clicked() {
+                        self.filter_menu_open = !self.filter_menu_open;
+                    }
                 });
             });
+
+        // Filter & Marketplace Source Dropdown (`All (VS Code + Open VSX)` | `VS Code Marketplace` | `Open VSX` + `@installed`, etc.)
+        if self.filter_menu_open {
+            let popup_pos = pos2(
+                (filter_btn_rect.max.x - 216.0).max(8.0),
+                filter_btn_rect.max.y + 4.0,
+            );
+            let mut close_menu = false;
+            let area = egui::Area::new(egui::Id::new("oxide_extensions_filter_popup"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(popup_pos)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(palette.quick_input_bg)
+                        .stroke(Stroke::new(1.0_f32, palette.input_border))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(4, 4))
+                        .shadow(egui::Shadow {
+                            offset: [0, 4],
+                            blur: 14,
+                            spread: 0,
+                            color: Color32::from_black_alpha(140),
+                        })
+                        .show(ui, |ui| {
+                            ui.set_min_width(210.0);
+                            ui.label(
+                                RichText::new("  MARKETPLACE SOURCE")
+                                    .size(10.0)
+                                    .strong()
+                                    .color(palette.muted_fg),
+                            );
+                            for (key, label) in [
+                                ("all", "All (VS Code + Open VSX)"),
+                                ("vscode", "VS Code Marketplace"),
+                                ("openvsx", "Open VSX Registry"),
+                            ] {
+                                let selected = self.registry_source.as_setting_str() == key;
+                                let prefix = if selected { "✓ " } else { "   " };
+                                let btn = egui::Button::new(
+                                    RichText::new(format!("{prefix}{label}")).size(12.0).color(
+                                        if selected {
+                                            Color32::WHITE
+                                        } else {
+                                            palette.editor_fg
+                                        },
+                                    ),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .min_size(vec2(202.0, 24.0));
+                                if ui.add(btn).clicked() {
+                                    self.set_registry_source_str(key);
+                                    outcome.set_gallery_source = Some(key.to_string());
+                                    run_search = true;
+                                    close_menu = true;
+                                }
+                            }
+                            ui.separator();
+                            ui.label(
+                                RichText::new("  FILTERS")
+                                    .size(10.0)
+                                    .strong()
+                                    .color(palette.muted_fg),
+                            );
+                            for (filter_query, label) in [
+                                ("@popular", "Popular"),
+                                ("@installed", "Installed"),
+                                ("@enabled", "Enabled"),
+                                ("@disabled", "Disabled"),
+                                ("@category:themes", "Category: Themes"),
+                                ("@category:\"programming languages\"", "Category: Languages"),
+                            ] {
+                                let btn = egui::Button::new(
+                                    RichText::new(format!("   {label}"))
+                                        .size(12.0)
+                                        .color(palette.editor_fg),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .min_size(vec2(202.0, 22.0));
+                                if ui.add(btn).clicked() {
+                                    self.search_query = filter_query.to_string();
+                                    run_search = true;
+                                    close_menu = true;
+                                }
+                            }
+                        });
+                });
+            let clicked_outside = ui.ctx().input(|i| {
+                i.key_pressed(Key::Escape)
+                    || (i.pointer.primary_pressed()
+                        && i.pointer.interact_pos().is_some_and(|p| {
+                            !area.response.rect.contains(p) && !filter_btn_rect.contains(p)
+                        }))
+            });
+            if close_menu || clicked_outside {
+                self.filter_menu_open = false;
+            }
+        }
 
         // Slim 2px `#0078D4` animated search progress bar (identical to VS Code!)
         if self.search_in_flight {
@@ -434,11 +575,12 @@ impl ExtensionsMarketplaceState {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             for (label, query) in [
+                ("Popular", ""),
                 ("Themes", "theme"),
                 ("Icons", "icon"),
-                ("Rust", "rust"),
+                ("AI", "claude"),
                 ("Python", "python"),
-                ("Prettier", "prettier"),
+                ("Rust", "rust"),
                 ("Git", "git"),
             ] {
                 let active = self.last_searched.eq_ignore_ascii_case(query);
@@ -523,23 +665,44 @@ impl ExtensionsMarketplaceState {
                 let list_w = ui.available_width().max(140.0);
                 ui.set_max_width(list_w);
 
+                let local_only = is_local_only_extension_query(self.search_query.trim());
+                let filtered_installed: Vec<LoadedExtension> = installed
+                    .iter()
+                    .filter(|ext| {
+                        let is_disabled =
+                            settings_store.is_extension_disabled(&ext.manifest.extension_id);
+                        matches_installed_filter(
+                            &ext.manifest.extension_id,
+                            &ext.manifest.display_name,
+                            &ext.manifest.publisher,
+                            is_disabled,
+                            &self.search_query,
+                        )
+                    })
+                    .cloned()
+                    .collect();
+
                 // --- Section 1: INSTALLED ---
                 egui::CollapsingHeader::new(
-                    RichText::new(format!("INSTALLED ({})", installed.len()))
+                    RichText::new(format!("INSTALLED ({})", filtered_installed.len()))
                         .size(11.0)
                         .strong()
                         .color(palette.muted_fg),
                 )
                 .default_open(true)
                 .show(ui, |ui| {
-                    if installed.is_empty() {
+                    if filtered_installed.is_empty() {
                         ui.label(
-                            RichText::new("No .rvx extensions installed yet.")
-                                .size(11.5)
-                                .color(palette.muted_fg),
+                            RichText::new(if installed.is_empty() {
+                                "No .rvx extensions installed yet."
+                            } else {
+                                "No installed extensions match filter."
+                            })
+                            .size(11.5)
+                            .color(palette.muted_fg),
                         );
                     } else {
-                        let mut sorted = installed.clone();
+                        let mut sorted = filtered_installed;
                         sorted
                             .sort_by(|a, b| a.manifest.display_name.cmp(&b.manifest.display_name));
                         for ext in &sorted {
@@ -562,72 +725,79 @@ impl ExtensionsMarketplaceState {
                     }
                 });
 
-                ui.add_space(4.0);
+                if !local_only {
+                    ui.add_space(4.0);
 
-                // --- Section 2: MARKETPLACE RESULTS ---
-                let mp_header = if self.search_in_flight {
-                    "MARKETPLACE (Searching...)".to_string()
-                } else {
-                    format!("MARKETPLACE ({})", mp_snapshot.len())
-                };
-                egui::CollapsingHeader::new(
-                    RichText::new(mp_header)
-                        .size(11.0)
-                        .strong()
-                        .color(palette.muted_fg),
-                )
-                .default_open(true)
-                .show(ui, |ui| {
-                    if let Some(err) = &self.search_error {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("Search offline/error: {err}"))
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(0xF8, 0x71, 0x71)),
-                            )
-                            .wrap(),
-                        );
-                    } else if self.search_in_flight {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
+                    // --- Section 2: MARKETPLACE RESULTS ---
+                    let mp_header = if self.search_in_flight {
+                        "MARKETPLACE (Searching...)".to_string()
+                    } else if self.last_searched.is_empty() {
+                        format!("POPULAR ({})", mp_snapshot.len())
+                    } else {
+                        format!("MARKETPLACE ({})", mp_snapshot.len())
+                    };
+                    egui::CollapsingHeader::new(
+                        RichText::new(mp_header)
+                            .size(11.0)
+                            .strong()
+                            .color(palette.muted_fg),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        if let Some(err) = &self.search_error {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("Search offline/error: {err}"))
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(0xF8, 0x71, 0x71)),
+                                )
+                                .wrap(),
+                            );
+                        } else if self.search_in_flight {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Searching {}...",
+                                        self.registry_source.display_label()
+                                    ))
+                                    .size(11.5)
+                                    .color(palette.muted_fg),
+                                );
+                            });
+                        } else if mp_snapshot.is_empty() {
                             ui.label(
-                                RichText::new("Querying Open VSX...")
+                                RichText::new("No matching extensions found in Marketplace.")
                                     .size(11.5)
                                     .color(palette.muted_fg),
                             );
-                        });
-                    } else if mp_snapshot.is_empty() {
-                        ui.label(
-                            RichText::new("Type a keyword to search Open VSX.")
-                                .size(11.5)
-                                .color(palette.muted_fg),
-                        );
-                    } else {
-                        for item in &mp_snapshot {
-                            let ext_id = item.extension_id();
-                            let already = installed_ids.contains(&ext_id.to_ascii_lowercase());
-                            let busy = self.installing_ids.contains(&ext_id);
-                            let is_selected =
-                                active_detail_id.is_some_and(|id| id.eq_ignore_ascii_case(&ext_id));
-                            let tex = self.get_icon(&ext_id);
-                            let (inst, open_detail) = render_marketplace_row(
-                                ui,
-                                palette,
-                                item,
-                                already,
-                                busy,
-                                is_selected,
-                                tex,
-                            );
-                            if let Some(req) = inst {
-                                install_request = Some(req);
-                            }
-                            if open_detail {
-                                outcome.open_marketplace_detail = Some(item.clone());
+                        } else {
+                            for item in &mp_snapshot {
+                                let ext_id = item.extension_id();
+                                let already = installed_ids.contains(&ext_id.to_ascii_lowercase());
+                                let busy = self.installing_ids.contains(&ext_id);
+                                let is_selected = active_detail_id
+                                    .is_some_and(|id| id.eq_ignore_ascii_case(&ext_id));
+                                let tex = self.get_icon(&ext_id);
+                                let (inst, open_detail) = render_marketplace_row(
+                                    ui,
+                                    palette,
+                                    item,
+                                    already,
+                                    busy,
+                                    is_selected,
+                                    tex,
+                                );
+                                if let Some(req) = inst {
+                                    install_request = Some(req);
+                                }
+                                if open_detail {
+                                    outcome.open_marketplace_detail = Some(item.clone());
+                                }
                             }
                         }
-                    }
-                });
+                    });
+                }
             });
 
         if let Some(id) = install_request {
@@ -1149,6 +1319,55 @@ pub fn format_downloads(n: u64) -> String {
     }
 }
 
+fn is_local_only_extension_query(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower
+        .split_whitespace()
+        .any(|tok| matches!(tok, "@installed" | "@enabled" | "@disabled"))
+}
+
+fn matches_installed_filter(
+    ext_id: &str,
+    display_name: &str,
+    publisher: &str,
+    is_disabled: bool,
+    raw_query: &str,
+) -> bool {
+    let trimmed = raw_query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut want_enabled = false;
+    let mut want_disabled = false;
+    let mut keywords = Vec::new();
+    for tok in trimmed.split_whitespace() {
+        let lower = tok.to_ascii_lowercase();
+        match lower.as_str() {
+            "@installed" | "@popular" | "@recommended" => {}
+            "@enabled" => want_enabled = true,
+            "@disabled" => want_disabled = true,
+            t if t.starts_with("@category:") || t.starts_with("category:") => {}
+            _ => keywords.push(lower),
+        }
+    }
+    if want_enabled && is_disabled {
+        return false;
+    }
+    if want_disabled && !is_disabled {
+        return false;
+    }
+    if keywords.is_empty() {
+        return true;
+    }
+    let haystack = format!(
+        "{} {} {}",
+        ext_id.to_ascii_lowercase(),
+        display_name.to_ascii_lowercase(),
+        publisher.to_ascii_lowercase()
+    );
+    keywords.iter().all(|kw| haystack.contains(kw))
+}
+
 fn short_tier_label(tier: ExecutionTier) -> &'static str {
     match tier {
         ExecutionTier::Tier0Declarative => "Tier 0 Native",
@@ -1202,5 +1421,63 @@ mod tests {
         }
         let decoded = decode_icon_bytes(&png_bytes).expect("decode valid png");
         assert_eq!(decoded.size, [4, 4]);
+    }
+
+    #[test]
+    fn typing_spaces_and_debounced_search_never_erases_spaces_in_query() {
+        // User types "claude" and search runs
+        let mut state = ExtensionsMarketplaceState {
+            search_query: "claude".to_string(),
+            last_searched: "claude".to_string(),
+            ..Default::default()
+        };
+        // User presses Space so live input is "claude " and debounce timer expires
+        state.search_query.push(' ');
+        state.debounce_deadline = Some(Instant::now() - Duration::from_millis(10));
+        // Debounce sees trimmed == last_searched ("claude"): skips redundant search & keeps space!
+        assert!(state.take_due_debounced_query(Instant::now()).is_none());
+        assert_eq!(state.search_query, "claude ");
+
+        // User types "code" -> live input becomes "claude code", debounce emits "claude code"
+        state.search_query.push_str("code");
+        state.debounce_deadline = Some(Instant::now() - Duration::from_millis(10));
+        assert_eq!(
+            state.take_due_debounced_query(Instant::now()),
+            Some("claude code".to_string())
+        );
+        // Trailing space after multi-word query is also preserved!
+        state.search_query.push(' ');
+        state.debounce_deadline = Some(Instant::now() - Duration::from_millis(10));
+        let due = state.take_due_debounced_query(Instant::now());
+        assert_eq!(due, Some("claude code".to_string()));
+        assert_eq!(state.search_query, "claude code ");
+    }
+
+    #[test]
+    fn local_installed_filters_handle_enabled_disabled_and_keywords() {
+        assert!(is_local_only_extension_query("@installed"));
+        assert!(is_local_only_extension_query("@disabled dracula"));
+        assert!(!is_local_only_extension_query("claude code"));
+        assert!(matches_installed_filter(
+            "anthropic.claude-code",
+            "Claude Code",
+            "anthropic",
+            false,
+            "@enabled claude"
+        ));
+        assert!(!matches_installed_filter(
+            "anthropic.claude-code",
+            "Claude Code",
+            "anthropic",
+            true,
+            "@enabled claude"
+        ));
+        assert!(matches_installed_filter(
+            "anthropic.claude-code",
+            "Claude Code",
+            "anthropic",
+            true,
+            "@disabled"
+        ));
     }
 }

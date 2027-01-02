@@ -1,7 +1,7 @@
 # OxideCode Live Session Handoff (`HANDOFF.md`)
 
-> **Last Updated**: 2027-01-01
-> **Active Phase**: **ALL PHASES (0–20) COMPLETE — Native `wgpu` DirectX 12 Flip-Model SwapChain (Zero WGL Blur) & Two-Stage Maximized Drag-to-Restore + Frameless Non-Client Guard Verified**
+> **Last Updated**: 2027-01-02
+> **Active Phase**: **ALL PHASES (0–21) COMPLETE — Full Federated VS Code Marketplace + Open VSX Catalog & Space-Preserving Extension Search Verified**
 > **Snapshot Archive**:
 > - [`0001-phase0-foundation-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0001-phase0-foundation-handoff.md)
 > - [`0002-phase1-core-editor-and-tier0-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0002-phase1-core-editor-and-tier0-handoff.md)
@@ -23,10 +23,11 @@
 > - [`0018-phase18-antigravity-terminal-splits-and-scm-parity-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0018-phase18-antigravity-terminal-splits-and-scm-parity-handoff.md)
 > - [`0019-phase19-webview-loopback-toast-insets-and-smooth-ui-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0019-phase19-webview-loopback-toast-insets-and-smooth-ui-handoff.md)
 > - [`0020-phase20-wgpu-dx12-and-drag-restore-fix-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0020-phase20-wgpu-dx12-and-drag-restore-fix-handoff.md)
+> - [`0021-phase21-full-vscode-marketplace-and-search-spaces-handoff.md`](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0021-phase21-full-vscode-marketplace-and-search-spaces-handoff.md)
 
 ---
 
-## 1. Completed Milestones Summary (Phases 0–20 on `master`)
+## 1. Completed Milestones Summary (Phases 0–21 on `master`)
 
 - **Phase 0–1**: Layered 8-crate Rust workspace (`#![forbid(unsafe_code)]`), balanced Red-Black `PieceTreeTextBuffer` + UTF-16 index, Multi-cursor, Decorations, Folding, Diff, Dual TextMate/Tree-sitter Highlighter, Virtual `FileService`, Universal `.vsix` -> `.rvx` 6-Tier Converter, Tier 0 AOT asset compiler, transitive Dependency DAG resolver, and local Direct HTTP Handler API.
 - **Phase 2**: GPU Desktop Shell, Ripgrep Workspace Search/Replace, isolated ConPTY/POSIX `PtyHostService` + `vt100`, debounced `FileWatcherService`, `GitScmService`, `redb` `StorageService`, QuickPick, Explorer, and Notifications.
@@ -46,13 +47,14 @@
 - **Phase 18**: **Antigravity Live `jetski-frame` WebView Fix, VS Code Consolas Terminal & Side-by-Side Split Groups, and Exact Source Control Parity (`T139`–`T141`)** ([0018-phase18-antigravity-terminal-splits-and-scm-parity-handoff.md](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0018-phase18-antigravity-terminal-splits-and-scm-parity-handoff.md)): Implemented missing `vscode.env.asExternalUri` + real OS browser `openExternal`, WebView2 `page_ready` message queue + `Cache-Control: no-store`, and `normalize_fs_path` stripping Windows `\\?\` canonical prefixes (fixing Antigravity's stuck `"Setting up Antigravity server..."` screen so it transitions into live `jetski-frame` in ~1s and cleaning PowerShell's prompt); switched Windows monospace font priority to static Regular `Consolas`, added per-cell VT100 ANSI colors, built `TerminalGroupManager` (`ui/terminal_groups.rs`) for true side-by-side Split Terminal Groups with draggable vertical sashes & `┌`/`├`/`└` tree connectors plus direct interactive xterm-style keyboard typing; rebuilt Source Control (`render_git_panel`) to exact VS Code layout with `v Changes` toolbar, branch-aware `Ctrl+Enter` smart commit input, `#0078D4` Split Commit button (`[ ✓ Commit | v ]`), hover section/file actions, right-click SCM file menu, and draggable horizontal Sash resizing `Changes` vs bottom `v Graph`.
 - **Phase 19**: **Loopback `127.0.0.1` WebView2 Origin Fix, Safe Toast Visibility Around Sidebars & Zero-Lag Cached UI + Smooth Menus (`T142`–`T144`)** ([0019-phase19-webview-loopback-toast-insets-and-smooth-ui-handoff.md](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0019-phase19-webview-loopback-toast-insets-and-smooth-ui-handoff.md)): Replaced `http://oxide-webview.localhost` with a pure-Rust loopback-only (`127.0.0.1:0`) HTTP/1.1 host & `WebviewResourcePolicy`-sandboxed asset server + matching `cspSource` (`js_shim.rs`), satisfying `agy.exe`'s `frame-ancestors http://127.0.0.1:*` header and `isAllowedExtensionOrigin()` so Antigravity's live `jetski-frame` renders cleanly; added `compute_toast_safe_insets` (`ui/notifications_center.rs`) so floating toasts automatically clear open right-side sidebars & native WebView2 HWNDs; eliminated ~30 synchronous disk reads, TextMate `ThemeScopeMatcher` recompilation, and repeated manifest/HTML clones per mouse-move frame via O(1) revision caches (`ExtensionHostSupervisor::extensions_revision`, `SettingsStore::revision`, `WebviewPanelStore::panel_count`) and upgraded `HeaderMenuBarState` (`ui/menus.rs`) with zero-stutter pointer hover switching & pinned `submenu_y` anchoring across `File..Help`.
 - **Phase 20**: **Native `wgpu` DirectX 12 Flip-Model SwapChain & Two-Stage Maximized Drag-to-Restore (`T145`–`T147`)** ([0020-phase20-wgpu-dx12-and-drag-restore-fix-handoff.md](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0020-phase20-wgpu-dx12-and-drag-restore-fix-handoff.md)): Replaced legacy OpenGL WGL (`glow`, where `glutin`'s `Surface::resize()` is an empty no-op causing DWM `1.0083x` bilinear blur on Intel Graphics) with `eframe`'s native `wgpu` renderer + `wgpu/dx12` (`AutoVsync`, `desired_maximum_frame_latency = Some(1)`, `RecreateSurface` on `Outdated | Lost`), eliminating drag/unfocus blur completely; replaced direct maximized `ViewportCommand::StartDrag` with a race-free two-stage `RestoreDragPhase` state machine (`WaitingForUnmaximize` -> `WaitingForSettledBounds` -> floating `StartDrag`) plus a `detect_frameless_frame_desync()` guard so dragging down from maximized cleanly restores to `1480x900` under the cursor with 0px clipping on top, left, and right.
+- **Phase 21**: **Full Federated VS Code Marketplace + Open VSX Catalog & Extension Search Space-Erasure Fix (`T148`–`T150`)** ([0021-phase21-full-vscode-marketplace-and-search-spaces-handoff.md](file:///d:/Other%20Proj/rust-vscode/docs/handoff/0021-phase21-full-vscode-marketplace-and-search-spaces-handoff.md), [ADR-0009 Addendum](file:///d:/Other%20Proj/rust-vscode/docs/adr/0009-extension-registry-open-vsx-and-marketplace-tos.md)): Implemented `VsMarketplaceRegistry` (`marketplace.visualstudio.com/_apis/public/gallery/extensionquery`, exact `targetPlatform` selection, `flate2` gzip-magic `.vsix` decompression) and concurrent `FederatedRegistry` merging & deduplicating VS Code Marketplace (60,000+ extensions, e.g., `anthropic.claude-code`, `ms-python.vscode-pylance`, `GitHub.copilot`) with Open VSX; fixed the Extensions search box erasing trailing spaces on every 300ms debounce tick (`trigger_search` no longer overwrites `self.search_query`); wired the Extensions Filter dropdown (`All` / `VS Code Marketplace` / `Open VSX` + `@popular`/`@installed`/`@enabled`/`@disabled`/`@category`), persisted `extensions.gallery.source` in `settings.json` & Settings Editor 2, and added `--source` CLI control.
 
 ---
 
 ## 2. Verification & Launch Commands
 
 ```powershell
-# 1. Run the full 133-test workspace suite:
+# 1. Run the full 138-test workspace suite:
 cargo test --workspace --all-features
 
 # 2. Launch the complete frameless VS Code Dark Modern OxideCode Desktop IDE:

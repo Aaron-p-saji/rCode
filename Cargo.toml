@@ -38,6 +38,7 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
 egui = "0.31"
+flate2 = "1"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 hex = "0.4"
